@@ -708,6 +708,28 @@ planes, then denoises, applies bloom and converts to display colour once.
 Haze and the visible sun follow the individual camera poses. A stationary
 exposure retains the ordinary still path and its sampling settings.
 
+**Default CPU movie denoising**
+
+When CPU tracing and CPU Open Image Denoise are available, a path-traced
+movie at 12–64 spp uses OIDN Balanced for pinhole cameras. This reduces
+isolated bright pixels along thin metal edges and reflections. Only the
+colour network changes. The normal and albedo inputs keep the fast
+prefilter setting. `details.denoiser` reports `oidn-balanced` on success.
+The extra filter work can increase frame time. If the library cannot
+run the network, the renderer retries the original OIDN plan.
+
+Finite-aperture shots retain the original profile. A different network
+can improve still-image error while increasing shimmer in blurred
+highlights. One open lens among the shutter samples is enough to keep
+the original profile for the whole exposure. Stills, sub-12-spp previews,
+the optional CPU temporal filter, and the higher-quality glass path at
+24 spp or more also keep their previous selection.
+
+To reproduce the previous fast network, use `NB_OIDN_QUALITY=fast`.
+Explicit `NB_DENOISER`, `NB_OIDN_DEVICE`, `NB_OIDN_PREFILTER` and
+`NB_OIDN_QUALITY` settings (or their `HB_` counterparts) take precedence.
+These controls are independent of shutter duration and motion steps.
+
 To render part of a shot, add `--mp4-range 17:28` to the command.
 This selects scene frames 17 to 28 inclusive. With a timeline that
 starts at 120, use e.g. `--mp4-range 123:130`. The JSON movie artifact

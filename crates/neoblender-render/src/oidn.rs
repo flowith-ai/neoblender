@@ -9,8 +9,8 @@
 //! Prefilter: "Fast" by default (albedo/normal passed as-is, `cleanAux = false`). Cycles defaults to
 //! "Accurate" (denoise the guides first); on the showcase scenes at 24 spp both give the same PSNR against a
 //! 1024 spp Cycles reference while Fast is ~6x cheaper (180 ms vs 1.2 s at 640x480 on CPU), so it is the
-//! default. `HB_OIDN_PREFILTER=accurate` restores Cycles' behaviour. Network: "fast" for <= 64 spp
-//! (~85 ms, same PSNR as "high" on the showcase scenes), OIDN's "high" above; `HB_OIDN_QUALITY=fast|balanced|high`
+//! default. `HB_OIDN_PREFILTER=accurate` restores Cycles' behaviour. Pinhole CPU movies at 12–64 spp
+//! use "balanced". Stills use "fast" through 64 spp, then OIDN's default. `HB_OIDN_QUALITY=fast|balanced|high`
 //! overrides, `HB_OIDN_DEVICE=metal` tries the GPU device (slow to initialise per process).
 
 #[path = "still_band.rs"]
@@ -1357,5 +1357,15 @@ pub(crate) fn denoise_scaled(
     }
     let mut d = primary.lock().ok()?;
     let kind = d.kind;
+    if policy == OidnDevice::BalancedCpu && kind == "cpu" && key.2 == 4 {
+        // Keep the noisy auxiliary textures. Only the colour network changes.
+        // Older OIDN builds may lack this plan. Retry the ordinary network
+        // under its own cache key before falling back to a different filter.
+        let mut movie = key;
+        movie.2 = 5;
+        if let Some(out) = unsafe { run(&mut d, false, movie, color, albedo, normal, still_seed) } {
+            return Some((out, "oidn-balanced"));
+        }
+    }
     unsafe { run(&mut d, false, key, color, albedo, normal, still_seed) }.map(|v| (v, kind))
 }

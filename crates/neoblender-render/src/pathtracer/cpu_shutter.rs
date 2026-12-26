@@ -261,7 +261,8 @@ pub(super) fn render_poses<'f>(
     let count = poses.len();
     let mut poses = poses.enumerate();
     let Some((prefix, first)) = poses.find(|(_, p)| !crate::video::same_radiance_state(scene, frame, p)) else {
-        return try_trace(scene, frame, opts, false, None, cache).expect("CPU fallback always enabled");
+        return try_trace(scene, frame, opts, false, Some(FilmPass::Movie), cache)
+            .expect("CPU fallback always enabled");
     };
     let spp = opts.samples.max(1);
     let steps = count.min(spp as usize) as u32;
@@ -276,7 +277,8 @@ pub(super) fn render_poses<'f>(
         }
     };
     if steps == 1 {
-        return try_trace(scene, &take(count / 2), opts, false, None, cache).expect("CPU fallback always enabled");
+        return try_trace(scene, &take(count / 2), opts, false, Some(FilmPass::Movie), cache)
+            .expect("CPU fallback always enabled");
     }
     let t0 = Instant::now();
     let (w, h) = (opts.width.max(1), opts.height.max(1));
@@ -293,12 +295,14 @@ pub(super) fn render_poses<'f>(
     let mut lens = defocus::Film::default();
     let mut current = defocus::Film::default();
     let mut opening = coverage::Opening::default();
+    let mut pinhole = true;
     for i in 0..steps {
         // Public callers may supply more poses than samples. Cover the
         // entire exposure instead of silently dropping the final poses.
         let index = ((2 * i as u64 + 1) * count as u64 / (2 * steps as u64)) as usize;
         let pose = take(index);
         let (ctx, rays, aperture, focus) = prepared.prepare(scene, pose, opts, true);
+        pinhole &= aperture == 0.;
         prepare_cpu_tables(ctx);
         transmissive |= ctx.mats.iter().any(|m| m.m.transmission > 1e-4);
         let cam = CpuCam::from_rays(win, &rays, aperture, focus);
@@ -355,6 +359,7 @@ pub(super) fn render_poses<'f>(
         scene.environment.bloom.as_ref(),
         None,
         Some(FilmState {
+            output: Output::for_film(true, "cpu", pinhole),
             lens,
             shutter,
             accumulator: None,
@@ -607,6 +612,27 @@ anim(target, 0..4, to_pos=(.35,0,0), ease="linear")
             }
         }
         assert_eq!(interval(63, 64, u32::MAX).end, u32::MAX);
+    }
+
+    #[test]
+    fn one_open_aperture_keeps_the_original_filter_for_the_whole_exposure() {
+        let scene = scene();
+        let mut opts = options(12);
+        opts.denoise = true;
+        let start = evaluate_frame(&scene, 0.);
+        let end = evaluate_frame(&scene, 4.);
+        let mut open = evaluate_frame(&scene, 2.);
+        open.camera_optics.fstop = Some(2.);
+        let mut cache = Prepared::default();
+        let mut filter = |poses: &[EvaluatedFrame]| render(&scene, &start, poses, &opts, Some(&mut cache)).1.denoiser;
+        let pinhole = filter(&[]);
+        // This also runs on machines without OIDN, or with an explicit filter.
+        assert_eq!(filter(&[start.clone(), end.clone()]), pinhole);
+        assert_ne!(filter(std::slice::from_ref(&open)), "oidn-balanced");
+        for poses in [[open.clone(), end.clone(), end.clone()], [start.clone(), open, end]] {
+            assert_ne!(filter(&poses), "oidn-balanced");
+        }
+        assert_eq!(filter(&[]), pinhole);
     }
 
     #[test]

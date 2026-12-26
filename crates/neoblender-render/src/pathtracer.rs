@@ -5744,6 +5744,7 @@ fn render_pathtrace_traced(
 }
 
 enum FilmPass<'a> {
+    Movie,
     // Only the multi-part Metal caustic pass accumulates independent films.
     #[cfg(target_os = "macos")]
     Mean(&'a mut FilmMean),
@@ -5975,11 +5976,12 @@ fn try_trace(
     if device == RenderDevice::Gpu {
         eprintln!("hb: GPU path tracer needs macOS + Metal or an NVIDIA build (--features cuda); using CPU");
     }
+    let movie = matches!(pass, Some(FilmPass::Movie));
     let (accumulator, history) = match pass {
         #[cfg(target_os = "macos")]
         Some(FilmPass::Mean(mean)) => (Some(mean), None),
         Some(FilmPass::Pair(history)) => (None, Some(history)),
-        None => (None, None),
+        None | Some(FilmPass::Movie) => (None, None),
     };
     let mut observation_ms = 0.;
     let mut lens = defocus::Film::default();
@@ -6062,6 +6064,7 @@ fn try_trace(
             lens,
             accumulator,
             shutter: Vec::new(),
+            output: Output::for_film(movie, used_device, aperture == 0.),
         }),
     );
     if used_device == "optix" && st.denoiser == "optix" {
@@ -7286,6 +7289,7 @@ enum FilterInput {
 
 #[derive(Default)]
 struct FilmState<'a> {
+    output: Output,
     lens: defocus::Film,
     shutter: Vec<u8>,
     accumulator: Option<&'a mut FilmMean>,
@@ -7311,9 +7315,11 @@ fn metal_nn_scaled(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Output {
+    #[default]
     Still,
+    PinholeMovie,
     // Sparse temporal observations share the still colour network.
     TemporalKey,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -7323,6 +7329,25 @@ enum Output {
 }
 
 impl Output {
+    // Changing the OIDN network hurt the stability of small defocused
+    // highlights. Keep the existing still network for the entire exposure
+    // if even one sampled pose has a finite aperture.
+    fn for_film(movie: bool, device: &str, pinhole: bool) -> Self {
+        if movie && device == "cpu" && pinhole {
+            Self::PinholeMovie
+        } else {
+            Self::Still
+        }
+    }
+
+    // A frame in a CPU movie is a final deliverable even at the CLI's
+    // 12-sample default. Avoid changing quick previews or existing quality
+    // and explicit network choices. Keep the policy independent of the
+    // geometry cache and the number of poses in the shutter.
+    fn balanced_movie(self, choice: Denoiser, spp: u32, custom: impl FnOnce() -> bool) -> bool {
+        self == Self::PinholeMovie && choice == Denoiser::Oidn && (12..=64).contains(&spp) && !custom()
+    }
+
     fn edit(quality: bool) -> Self {
         if quality {
             return Self::Quality;
@@ -7353,6 +7378,7 @@ impl Output {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OidnDevice {
     Primary,
+    BalancedCpu,
     Assist,
     PreferMetal,
     PreferMetalCleanGuides,
@@ -7365,6 +7391,44 @@ pub(crate) enum OidnDevice {
     // Keep the normal input, skip its RT prefilter, and prefilter albedo.
     PreferMetalAlbedo,
     Edit,
+}
+
+#[test]
+fn balanced_movie_preserves_stills_preview_budgets_and_overrides() {
+    let movie = Output::for_film(true, "cpu", true);
+    assert!(movie == Output::PinholeMovie);
+    for (is_movie, device, pinhole) in [
+        (false, "cpu", true),
+        (true, "cpu", false),
+        (true, "optix", true),
+        (true, "metal", true),
+    ] {
+        assert!(Output::for_film(is_movie, device, pinhole) == Output::Still);
+    }
+    for spp in [12, 16, 64] {
+        assert!(movie.balanced_movie(Denoiser::Oidn, spp, || false));
+        assert!(!movie.balanced_movie(Denoiser::Oidn, spp, || true));
+        for other in [
+            Output::Still,
+            Output::TemporalKey,
+            Output::Capture,
+            Output::Interactive,
+            Output::Quality,
+        ] {
+            assert!(!other.balanced_movie(Denoiser::Oidn, spp, || false));
+        }
+    }
+    for spp in [1, 4, 11, 65, 128] {
+        assert!(!movie.balanced_movie(Denoiser::Oidn, spp, || false));
+    }
+    for kind in [
+        Denoiser::OidnQuality,
+        Denoiser::MetalNn,
+        Denoiser::Guided,
+        Denoiser::Atrous,
+    ] {
+        assert!(!movie.balanced_movie(kind, 16, || false));
+    }
 }
 
 // Only opt-in, high-quality Metal stills select these guide policies.
@@ -7768,6 +7832,12 @@ fn finish_hdr(
                         neoblender_ir::envvar::var("CORE_LOW_AUX").as_deref() == Ok("1"),
                     )
                 }
+            } else if output.balanced_movie(choice, spp, || {
+                ["DENOISER", "OIDN_QUALITY", "OIDN_DEVICE", "OIDN_PREFILTER"]
+                    .iter()
+                    .any(|key| neoblender_ir::envvar::var_os(key).is_some())
+            }) {
+                OidnDevice::BalancedCpu
             } else if device != "metal" || spp <= GPU_DENOISE_MAX_SPP {
                 OidnDevice::Assist
             } else {
@@ -7785,7 +7855,7 @@ fn finish_hdr(
                 opts.denoise_scale,
                 (output == Output::Still).then_some(opts.seed),
             ) {
-                denoiser = if on.starts_with("oidn-packed-") || on == "oidn-full-joint-metal" {
+                denoiser = if on.starts_with("oidn-packed-") || on == "oidn-full-joint-metal" || on == "oidn-balanced" {
                     on
                 } else if choice == Denoiser::OidnQuality && on == "metal" {
                     "oidn-quality-metal"
@@ -7866,7 +7936,7 @@ fn finish_hdr(
                         eprintln!("nb: guided chroma {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
                     }
                 }
-                if output == Output::Still
+                if matches!(output, Output::Still | Output::PinholeMovie)
                     && transmissive
                     && choice == Denoiser::OidnQuality
                     && spp >= 64
@@ -7933,7 +8003,7 @@ fn finish_hdr(
     if denoiser != "none" && denoise_ms == 0.0 {
         denoise_ms = t1.elapsed().as_secs_f64() * 1000.0;
     }
-    let final_hdr = if output == Output::Still
+    let final_hdr = if matches!(output, Output::Still | Output::PinholeMovie)
         && transmissive
         && spp >= 64
         && (physics_reference() || specialized_transport())
@@ -8008,6 +8078,7 @@ fn finish_render(
         std::borrow::Cow::Owned(std::mem::take(&mut noisy))
     };
     let FilmState {
+        output,
         lens,
         shutter,
         accumulator,
@@ -8019,7 +8090,7 @@ fn finish_render(
         })
     });
     let (mut final_hdr, mut stats) = finish_hdr(
-        Output::Still,
+        output,
         opts,
         win,
         spp,
