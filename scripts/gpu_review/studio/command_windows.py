@@ -30,6 +30,40 @@ def data(path):
     return json.loads(path.read_text())
 
 
+def native_pressure(text, ticket, events):
+    """Classify a stopped sample offline, never override a lease or resume a worker."""
+    if (ticket.get("events") != [] or ticket.get("watchdog") or "diagnostic_error" in ticket
+            or ticket.get("valid") is not False or ticket.get("interrupted") or len(events) < 8):
+        return False
+    cmd, = ticket["commands"]
+    if cmd["rc"] != 1 or cmd["log"] != "native.log":
+        return False
+    message = re.compile(
+        r"^GPU benchmark failed before CPU fallback \(Metal still command (\d+): GPU is busy "
+        r"\(8 consecutive slow Metal commands, last ([0-9.]+) ms\)\. "
+        r"Close other GPU-intensive apps and try again\.\)$", re.M)
+    matches = message.findall(text)
+    if len(matches) != 1:
+        return False
+    clean = message.sub("", text)
+    if re.search(r"GPU (?:failed|hang|benchmark failed|error)|device lost|error/recovery|"
+                 r"CPU fallback|falling back|using CPU|retry|hardware exception|kIOGPU|"
+                 r"out of GPU memory|MTLCommandBufferError|InnocentVictim|ImpactingInteractivity|"
+                 r"Metal command buffer error|NB_(?:REVIEW|OIDN)_(?:BUSY|LIMIT)", clean, re.I):
+        return False
+    last = events[-1]
+    if matches != [(str(last["i"] - 1), f"{last['ms']:.6f}")]:
+        return False
+    totals = re.findall(r"^NB_REVIEW_COMMANDS count=(\d+) peak_ms=([\d.]+) submitted=(\d+)$", text, re.M)
+    tail = events[-8:]
+    yields = re.findall(r"^Metal command slow: ([0-9.]+) ms, target 20 ms, streak (\d+), yield (\d+) ms$", text, re.M)
+    return (totals == [(str(last["i"]), f"{max(r['ms'] for r in events):.6f}", str(last["i"]))]
+            and [e['i'] for e in tail] == list(range(last["i"]-7, last["i"]+1))
+            and all(20 <= e['ms'] < 250 and e['label'].startswith("wf spp ") for e in tail)
+            and yields[-7:] == [(f"{e['ms']:.6f}", str(k+1), str(delay)) for k,(e,delay)
+                                in enumerate(zip(tail[:-1], [0,0,16,32,64,128,250]))])
+
+
 def audit(folder):
     meta = data(folder/"summary.json")
     opened = folder/"first-opening.json"
@@ -120,6 +154,9 @@ def audit(folder):
         if not out['recorded'] or float(out["limits"][-1][0])!=out["recorded"][-1]["ms"]:
             raise ValueError("unknown offending command")
         out["stop"] = out["recorded"][-1]
+    elif native_pressure(text, ticket, out["recorded"]):
+        out["reason"] = "native_pressure"
+        out["stop"] = dict(out["recorded"][-1], load_class=classify(observations, pids, lo, hi))
     elif command['rc']:
         out["stop"] = ticket.get('error')
     return out

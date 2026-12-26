@@ -77,6 +77,8 @@ def scene(root, key):
         stop = windows['stop']
         if not isinstance(stop, dict) and m.get('stop', {}).get('kind') == 'pressure_stop':
             stop = slow[-1] if slow else None
+        if windows.get('reason') == 'native_pressure':
+            row['error'] = 'GPU busy after 8 consecutive trace commands at or above 20 ms'
         row.update(control=control['revision'][:8], pressure=dict(
             total=len(slow), busy=counts['被占用'], quiet=counts['安静时超线'],
             unknown=counts['未能归因'], stop=stop if isinstance(stop, dict) else None))
@@ -108,14 +110,16 @@ def write(root):
             a,b=r['cycles'],r['candidate']
             observed = r.get('pressure', {})
             stop = observed.get('stop') or {}
+            limits = [ms for t in r['tickets'] for ms in t['limit_ms']]
+            failures = [t['last'] for t in r['tickets'] if t['last'] and t['limit_ms']]
             w.writerow([r['name'],r['revision'],'x'.join(map(str,r['res'])),r['seed'],r['cap'],a['ok'],b['ok'],
                         *(side['linear'].get(k) for k in ('noise_pct','nrmse_pct') for side in (a,b)),
                         b['linear'].get('bias_pct'),b['linear'].get('worst_pct'),r['score'],
-                        '|'.join(str(ms) for t in r['tickets'] for ms in t['limit_ms']),r['status'],
+                        stop.get('ms') or '|'.join(map(str,limits)),r['status'],
                         '|'.join(t['name'] for t in r['tickets'] if t['competing']),
-                        '|'.join(t['last'][1] for t in r['tickets'] if t['last'] and t['limit_ms']),
-                        (r['error'] or '').split(', see /')[0],
-                        '|'.join(t['last'][0] for t in r['tickets'] if t['name'].endswith('-candidate')
+                        stop.get('label') or '|'.join(last[1] for last in failures),
+                        (r['error'] or '').split(', see /')[0].split('/Users/')[0],
+                        stop.get('i') or '|'.join(t['last'][0] for t in r['tickets'] if t['name'].endswith('-candidate')
                                  and t['last'] and t['limit_ms'] and float(t['last'][2])==t['limit_ms'][0]),
                         a['mean'], b['mean'],r.get('control'),*(observed.get(k) for k in
                         ('total','busy','quiet','unknown')),stop.get('load_class')])

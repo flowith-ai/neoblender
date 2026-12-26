@@ -47,7 +47,7 @@ def page(root):
         stop = pressure.get('stop')
         if stop:
             if not failure:
-                failure = f"#{stop['i']} · {stop['ms']:.3f} ms"
+                failure = ('连续慢命令 · ' if '8 consecutive' in (r.get('error') or '') else '') + f"#{stop['i']} · {stop['ms']:.3f} ms"
             failure += ' · ' + html.escape(stop['load_class'])
         ids, images = [], []
         for side,title in [('cycles','Cycles 5.3'),('candidate','NeoBlender · Metal ' + rev)]:

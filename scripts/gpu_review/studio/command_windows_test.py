@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from command_windows import audit
+from command_windows import audit, native_pressure
 
 
 class TestWindows(unittest.TestCase):
@@ -67,3 +67,20 @@ class TestWindows(unittest.TestCase):
         self.lease.write_bytes(self.lease.read_bytes() + b' ')
         with self.assertRaisesRegex(ValueError,'successful lease'):
             audit(self.base)
+
+    def test_native_pressure_only_classifies_a_closed_failure(self):
+        ticket = dict(commands=[dict(rc=1,log="native.log")],events=[],valid=False)
+        rows = [dict(i=i, ms=22., label='wf spp 8..9') for i in range(10,18)]
+        log = ''.join(f'Metal command slow: 22.000000 ms, target 20 ms, streak {i+1}, yield {d} ms\n'
+                      for i,d in enumerate([0,0,16,32,64,128,250]))
+        log += ('GPU benchmark failed before CPU fallback (Metal still command 16: GPU is busy '
+                '(8 consecutive slow Metal commands, last 22.000000 ms). '
+                'Close other GPU-intensive apps and try again.)\n'
+                'NB_REVIEW_COMMANDS count=17 peak_ms=22.000000 submitted=17\n')
+        self.assertTrue(native_pressure(log, ticket, rows))
+        for extra in ('device lost','CPU fallback','NB_REVIEW_LIMIT','retry','GPU error/recovery'):
+            self.assertFalse(native_pressure(log+extra,ticket,rows))
+        self.assertFalse(native_pressure(log,dict(ticket,events=['system']),rows))
+        self.assertFalse(native_pressure(log.replace("submitted=17","submitted=18"),ticket,rows))
+        self.assertFalse(native_pressure(log.replace("yield 16","yield 0"),ticket,rows))
+        self.assertFalse(native_pressure(log,ticket,rows[1:]))
