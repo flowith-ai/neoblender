@@ -85,7 +85,9 @@ pub enum VideoMode {
 pub struct VideoOptions {
     /// Shutter duration in frames (`0.0` = sharp instantaneous frame, `0.5` = 180-degree cinema motion blur).
     pub shutter: f32,
-    /// Number of stratified sub-frame steps for object motion blur when `shutter > 0.0`.
+    /// Number of stratified poses for a positive shutter. Zero selects
+    /// one pose per sample up to 16 on CPU, or the usual four GPU poses.
+    /// A positive count overrides this (at most 64 on CPU or 16 on GPU).
     pub motion_steps: u32,
     /// Enable history where supported, and the default CPU four-seed cycle.
     /// For explicit CPU filtering choose [`VideoSampling::CpuReproject`]
@@ -93,11 +95,30 @@ pub struct VideoOptions {
     pub temporal_stability: bool,
 }
 
+impl VideoOptions {
+    // Distribute the sample budget across the whole exposure even at low spp.
+    fn gpu_steps(self, samples: u32) -> usize {
+        self.pose_budget(false).min(samples.max(1) as usize)
+    }
+
+    // Resolve after device selection so automatic CPU fallback has the
+    // same time coverage as an explicit CPU request. The CPU iterator
+    // limits the number of poses to the actual sample budget.
+    fn pose_budget(self, cpu_shutter: bool) -> usize {
+        match (self.motion_steps, cpu_shutter) {
+            (0, true) => 16,
+            (0, false) => 4,
+            (n, true) => n.min(64) as usize,
+            (n, false) => n.min(16) as usize,
+        }
+    }
+}
+
 impl Default for VideoOptions {
     fn default() -> Self {
         Self {
             shutter: 0.0,
-            motion_steps: 4,
+            motion_steps: 0,
             temporal_stability: true,
         }
     }
@@ -175,8 +196,8 @@ pub fn render_video_mp4(
             .unwrap_or(0.0),
         motion_steps: neoblender_ir::envvar::var("MOTION_STEPS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4),
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(0, |steps| steps.max(1)),
         temporal_stability: neoblender_ir::envvar::var("TEMPORAL").map_or(true, |v| v != "0"),
     };
     render_video_mp4_with_options(scene, frames, None, width, height, mode, opts, out_path).map(|_| ())
@@ -225,7 +246,7 @@ impl GpuShutter {
         let width = options.shutter.clamp(0., 1.);
         let duration = width.to_string().parse::<f64>().unwrap_or(f64::from(width));
         let limit = samples.clamp(1, 16) as usize;
-        let steps = (options.motion_steps as usize).clamp(1, limit);
+        let steps = options.gpu_steps(samples);
         let mut cuts = Vec::new();
         if duration > 1e-4 {
             let id = scene.cameras.first().map_or("main", |cam| cam.id.as_str());
@@ -1070,8 +1091,6 @@ fn render_clip(
         }
         VideoMode::PathTrace { samples, denoise } => {
             let shutter = vopts.shutter.clamp(0.0, 1.0) as f64;
-            // Allocate samples over the entire exposure even when spp < motion_steps.
-            let m_steps = vopts.motion_steps.clamp(1, 16).min(samples.max(1)) as usize;
             let pipeline = neoblender_ir::envvar::var("ANIM_PIPELINE").map_or(true, |s| s != "0");
             let mode = neoblender_ir::envvar::var("ANIM_GPU_PIPELINE").unwrap_or_else(|_| "auto".into());
             let readback_batch = matches!(mode.as_str(), "1" | "batch" | "overlap");
@@ -1140,6 +1159,9 @@ fn render_clip(
             }
             // Auto also uses the CPU fallback if no incremental GPU session was created.
             let mut cpu_shutter = shutter > 1e-4 && !renderer.stats.used_gpu;
+            // Keep the full CPU budget even after a mid-clip Auto fallback.
+            let cpu_steps = vopts.pose_budget(true);
+            let gpu_steps = vopts.gpu_steps(samples);
             // Display history stays ordered on one post queue (or the CPU consumer). Two scene
             // slots can have GPU commands outstanding; the event-dependent NN
             // queue reads only an owned accumulation lease. The bounded channel
@@ -1283,7 +1305,7 @@ fn render_clip(
                     let (cam_end_owned, subframes): (Option<EvaluatedFrame>, Vec<EvaluatedFrame>) =
                         if !cpu_shutter && shutter > 1e-4 {
                             if let Some(ev_fn) = eval_at {
-                                let steps = camera_steps.get(i).copied().unwrap_or(m_steps);
+                                let steps = camera_steps.get(i).copied().unwrap_or(gpu_steps);
                                 let (mut ends, subs) = gpu_shutter_poses(fr.frame, camera_duration, steps, ev_fn);
                                 let end = ends.pop();
                                 renderer.shutter_camera_ends = ends;
@@ -1332,8 +1354,7 @@ fn render_clip(
                                 eprintln!("nb: GPU shutter failed ({error}), using CPU for remaining exposures");
                                 cpu_shutter = true;
                                 renderer.switch_shutter_to_cpu(i);
-                                let poses =
-                                    cpu_poses(fr, next_fr, eval_at, shutter, vopts.motion_steps as usize, samples);
+                                let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
                                 renderer.trace_exposure(scene, fr, poses.map(std::borrow::Cow::Owned), sample_index)
                             }
                             Err(error) => {
@@ -1352,7 +1373,7 @@ fn render_clip(
                     } else if cpu_shutter {
                         // Ready frames have no GPU post queue. The CPU finish
                         // step already applied the single display transform.
-                        let poses = cpu_poses(fr, next_fr, eval_at, shutter, vopts.motion_steps as usize, samples);
+                        let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
                         renderer.trace_exposure(scene, fr, poses.map(std::borrow::Cow::Owned), sample_index)
                     } else if pipeline || paired {
                         renderer.trace_frame(scene, fr, cam_end_owned.as_ref(), &subframes, sample_index)
@@ -1951,6 +1972,50 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
         assert_eq!(end.frame, 0.5);
         assert_eq!(end.camera_pos[0], 2.);
         assert_eq!(end.camera_optics.lens_mm, Some(50.));
+    }
+
+    #[test]
+    fn automatic_shutter_covers_the_exposure_and_preserves_explicit_steps() {
+        let frame = EvaluatedFrame::default();
+        let at = |frame| EvaluatedFrame {
+            frame,
+            ..Default::default()
+        };
+        let opts = VideoOptions {
+            shutter: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(opts.pose_budget(false), 4);
+        // A zero sentinel must not collapse a default GPU exposure to a single
+        // pose in the separate cut planner. The step at 0.25 divides the frame.
+        let cut = lens_cut_scene(0.25);
+        for (spp, expected) in [(2, 2), (4, 4), (16, 4)] {
+            assert_eq!(opts.gpu_steps(spp), expected);
+            assert_eq!(GpuShutter::new(&cut, spp, opts).steps_at(0.), Ok(expected));
+        }
+        for (choice, spp, count) in [
+            (0, 1, 1),
+            (0, 12, 12),
+            (0, 16, 16),
+            (0, 128, 16),
+            (4, 16, 4),
+            (12, 2, 2),
+            (48, 64, 48),
+            (100, 128, 64),
+        ] {
+            let v = VideoOptions {
+                motion_steps: choice,
+                ..opts
+            };
+            let poses = cpu_poses(&frame, None, Some(&at), 0.5, v.pose_budget(true), spp);
+            assert_eq!(poses.len(), count);
+            for (i, p) in poses.enumerate() {
+                assert_eq!(p.frame, 0.5 * (i as f64 + 0.5) / count as f64);
+            }
+            if choice > 0 {
+                assert_eq!(v.pose_budget(false), choice.min(16) as usize);
+            }
+        }
     }
 
     #[test]

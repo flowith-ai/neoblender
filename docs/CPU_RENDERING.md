@@ -691,11 +691,16 @@ At frame 10 the CPU evaluates the camera and geometry at 10.0625,
 indices. The 12 paths per pixel cover half a frame. The default shutter
 is zero. Studio movies use an instantaneous pose.
 
-The CPU defaults to 4 steps and supports up to 64, capped by the number
-of samples. GPU sessions retain the 16-step limit. The CPU evaluates
-one pose at a time. More steps reduce visible bands on fast edges at
-the cost of more pose evaluations and scene preparation. For motion
-that spans many pixels, increase both the step count and the samples.
+Omit `--motion-steps` to spread the CPU sample budget across up to
+16 evenly spaced midpoints. The example then uses 12 poses at one
+sample each. This reduces repeated edges on fast rotors without
+adding paths. Extra poses cost more scene evaluations and preparation.
+Use `--motion-steps 4` to reproduce the previous timing pattern.
+The CPU evaluates one pose at a time and accepts up to 64 steps, capped
+by the sample count. GPU sessions still default to four and accept
+up to 16. In Rust, `VideoOptions::default().motion_steps` is now zero
+for automatic selection. Explicit CLI counts must remain positive.
+
 One step gives a sharp midpoint pose. A moving exposure uses fixed
 sampling. Even when the sample counts differ by one, each step receives
 the same time weight. The renderer mixes linear radiance and guide

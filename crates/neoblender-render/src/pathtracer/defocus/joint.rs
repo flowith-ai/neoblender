@@ -65,7 +65,7 @@ pub(super) fn apply(filter: &Filter<'_>, color: &mut [Rgb], albedo: &[Rgb], norm
                     lum: luma(color[i]),
                     weights: &kernel.weights,
                     blend: kernel.blend,
-                    scale: filter.precision * kernel.guide_scale,
+                    scale: filter.joint_precision(kernel, i, albedo, normal),
                     pending: [0.; 4],
                 };
             }

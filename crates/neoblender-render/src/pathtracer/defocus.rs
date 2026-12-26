@@ -106,10 +106,10 @@ impl Record for Band<'_> {
     }
 }
 
-// Pilot (5), joint pass (9) and a final one-pixel symmetric pair.
+// Pilot (5), cross-axis guide (1), joint pass (9) and final pair (1).
 // The same dependency radius applies in x and y, including a crop.
-pub(crate) const SUPPORT: u32 = 15;
-pub(crate) const REVISION: u32 = 4;
+pub(crate) const SUPPORT: u32 = 16;
+pub(crate) const REVISION: u32 = 5;
 type Rgb = [f32; 3];
 
 #[derive(Clone, Copy)]
@@ -117,6 +117,7 @@ struct Kernel {
     blend: f32,
     pair: f32,
     guide_scale: f32,
+    mixed_scale: f32,
     reach: usize,
     weights: [f32; 10],
 }
@@ -129,6 +130,9 @@ impl Kernel {
             // passes. Preserve the distinct normals it needs in small pupils.
             let r = code.abs_diff(127) as f32 / 8.;
             kernel.guide_scale = 1. + 5. * ((r - 1.75) / 0.75).clamp(0., 1.) * ((5.5 - r) * 0.5).clamp(0., 1.);
+            // Keep sharp pixels and the wide-pupil reconstruction unchanged.
+            let mixed = (r - 1.75).clamp(0., 1.) * ((7.25 - r) / 1.5).clamp(0., 1.);
+            kernel.mixed_scale = 1. - 0.9 * mixed;
         }
         kernel
     }
@@ -158,12 +162,14 @@ impl Kernel {
         for (j, w) in weights.iter_mut().enumerate().take(reach + 1).skip(1) {
             *w = (-0.5 * (j * j) as f32 / (sigma * sigma)).exp();
         }
+        // In large circles of confusion a single material may cover
+        // only a small part of the pupil. Trust its noisy mean less.
+        let guide_scale = 1. - 0.5 * ((r - 5.5) / 3.5).clamp(0., 1.);
         Self {
             blend,
             pair: (r - 1.5).clamp(0., 1.),
-            // In large circles of confusion a single material may cover
-            // only a small part of the pupil. Trust its noisy mean less.
-            guide_scale: 1. - 0.5 * ((r - 5.5) / 3.5).clamp(0., 1.),
+            guide_scale,
+            mixed_scale: guide_scale,
             reach,
             weights,
         }
@@ -189,6 +195,29 @@ struct Filter<'a> {
 }
 
 impl Filter<'_> {
+    // The normal boost helps on a single surface, but amplifies stochastic
+    // coverage where an aperture straddles two materials. Estimate that
+    // coverage from the *unchanged* pilot in both axes, once per centre.
+    #[inline]
+    fn joint_precision(&self, kernel: &Kernel, i: usize, albedo: &[Rgb], normal: &[Rgb]) -> f32 {
+        if kernel.mixed_scale == kernel.guide_scale {
+            return self.precision * kernel.guide_scale;
+        }
+        let w = self.width;
+        let x = i % w;
+        // A change explained by geometry (e.g. ridges) is still useful.
+        // Compare mean squared changes in the same units as the range
+        // weights, 1/32 albedo and 1/6 normal, over four neighbours.
+        let diff = |j| 256. * distance(albedo[i], albedo[j]) - 9. * distance(normal[i], normal[j]);
+        let sum = if x > 0 { diff(i - 1) } else { 0. }
+            + if x + 1 < w { diff(i + 1) } else { 0. }
+            + if i >= w { diff(i - w) } else { 0. }
+            + if i + w < albedo.len() { diff(i + w) } else { 0. };
+        // Keep full gain up to 1/4 range, fading it out by 1/2 range.
+        let t = ((sum - 0.0625) / 0.1875).clamp(0., 1.);
+        self.precision * (kernel.guide_scale + (kernel.mixed_scale - kernel.guide_scale) * t)
+    }
+
     fn pass<const JOINT: bool, const X: bool>(&self, dst: &mut [Rgb], src: &[Rgb], albedo: &[Rgb], normal: &[Rgb]) {
         let w = self.width;
         let (len, step) = if X { (w, 1) } else { (src.len() / w, w) };
@@ -201,6 +230,11 @@ impl Filter<'_> {
                     *out = c;
                     continue;
                 }
+                let precision = if JOINT {
+                    self.joint_precision(kernel, i, albedo, normal)
+                } else {
+                    0.
+                };
                 let pos = if X { x } else { y };
                 let start = pos.saturating_sub(kernel.reach);
                 let end = (pos + kernel.reach).min(len - 1);
@@ -223,7 +257,7 @@ impl Filter<'_> {
                         let delta = 1024. * distance(albedo[i], albedo[j])
                             + 36. * distance(normal[i], normal[j])
                             + 2.25 * lum * lum;
-                        let range = 1. + self.precision * kernel.guide_scale * delta;
+                        let range = 1. + precision * delta;
                         weight /= range * range;
                     }
                     for ch in 0..3 {
@@ -469,11 +503,53 @@ mod tests {
     }
 
     #[test]
+    fn only_mixed_materials_lose_gain_inside_the_pupil() {
+        let filter = Filter {
+            width: 3,
+            radius: &[151; 9],
+            kernels: std::array::from_fn(|i| Kernel::joint(i, 1., true)),
+            precision: 1.,
+        };
+        let flat = [[0.; 3]; 9];
+        let mut mixed = flat;
+        mixed[1][0] = 0.05;
+        let mut ridges = flat;
+        ridges[1][1] = -0.3;
+
+        // Perpendicular neighbours count as well. The same observed
+        // material change across a normal discontinuity keeps its detail.
+        for code in [103, 151] {
+            let k = &filter.kernels[code];
+            assert_eq!(filter.joint_precision(k, 4, &flat, &flat), 6.);
+            assert!(filter.joint_precision(k, 4, &mixed, &flat) < 1.);
+            assert_eq!(filter.joint_precision(k, 4, &mixed, &ridges), 6.);
+            // Index 3 is in the next row, not the right neighbour of 2.
+            let mut edge = flat;
+            edge[3][0] = 1.;
+            assert_eq!(filter.joint_precision(k, 2, &edge, &flat), 6.);
+        }
+        for k in [
+            filter.kernels[127],
+            filter.kernels[207],
+            filter.kernels[255],
+            Kernel::joint(151, 1., false),
+        ] {
+            assert_eq!(filter.joint_precision(&k, 4, &mixed, &flat), k.guide_scale);
+        }
+    }
+
+    #[test]
     fn declared_halo_reproduces_a_cropped_resolve() {
         let (w, h) = (79, 64);
         let n = w * h;
         let pad = SUPPORT as usize;
-        let r: Vec<_> = (0..n).map(|i| if i % 13 == 0 { 139 } else { 250 }).collect();
+        let r: Vec<_> = (0..n)
+            .map(|i| match i % 13 {
+                0 => 139,
+                1..=5 => 176,
+                _ => 250,
+            })
+            .collect();
         let film: Vec<_> = (0..n).map(|i| [(i * 313 % 991) as f32 / 991.; 3]).collect();
         let mut big = [film.clone(), film.clone(), film];
         let rect = |i: usize| (i / 43 + 8) * w + i % 43 + 17;

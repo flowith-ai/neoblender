@@ -700,7 +700,7 @@ fn eval_with_sheet(
     let mut mp4_out: Option<String> = None;
     let mut mp4_pathtrace = false;
     let mut shutter = 0.0f32;
-    let mut motion_steps = 4u32;
+    let mut motion_steps: Option<u32> = None;
     let mut no_temporal = false;
     let mut temporal_filter = None;
     let mut width = 800u32;
@@ -814,7 +814,7 @@ fn eval_with_sheet(
                 i += 2;
             }
             "--motion-steps" if i + 1 < args.len() => {
-                motion_steps = parse_value(&args[i], &args[i + 1])?;
+                motion_steps = Some(parse_value(&args[i], &args[i + 1])?);
                 i += 2;
             }
             flag @ ("--temporal-filter" | "--temporal-filter=centered") => {
@@ -970,7 +970,7 @@ fn eval_with_sheet(
     if width == 0
         || height == 0
         || samples == Some(0)
-        || motion_steps == 0
+        || motion_steps == Some(0)
         || !shutter.is_finite()
         || !exposure.is_finite()
         || frame.is_some_and(|f| !f.is_finite())
@@ -1129,7 +1129,7 @@ fn eval_with_sheet(
     }
     let vopts = VideoOptions {
         shutter,
-        motion_steps,
+        motion_steps: motion_steps.unwrap_or_default(),
         temporal_stability: !no_temporal,
     };
     // Validate exactly the policy passed to the encoder, including GPU seeds and
@@ -2008,7 +2008,8 @@ USAGE:
       --temporal-filter=centered  Use both adjacent frames (one-frame delay, CPU only)
       --no-temporal          Disable temporal processing and use independent CPU seeds
       --shutter F            Path-traced exposure in frames, 0 to 1 (default 0)
-      --motion-steps N       Poses per exposure, sharing samples (default 4, CPU up to 64, GPU up to 16)
+      --motion-steps N       Poses per exposure, sharing samples (CPU up to 64, GPU up to 16)
+                             Default on CPU is one per sample up to 16. GPU defaults to 4.
     --blend <out.blend>    Compile to 100% native .blend via persistent Blender 5.x daemon
     --cycles <out.png>     Render via persistent Blender 5.x Cycles (Metal GPU / OIDN)
     --eevee <out.png>      Render via persistent Blender 5.x EEVEE
