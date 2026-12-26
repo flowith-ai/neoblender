@@ -64,6 +64,15 @@ def native_pressure(text, ticket, events):
                                 in enumerate(zip(tail[:-1], [0,0,16,32,64,128,250]))])
 
 
+def interval_seconds(spans):
+    """Union of recorded GPU intervals, without double counting overlap."""
+    total = end = 0
+    for a, b in sorted(spans):
+        total += max(0, b-max(end, a))
+        end = max(end, b)
+    return total / 1e9
+
+
 def audit(folder):
     meta = data(folder/"summary.json")
     opened = folder/"first-opening.json"
@@ -128,6 +137,8 @@ def audit(folder):
     mids = [s["begin"]["uptime_ns"] + s["end"]["uptime_ns"] for s in samples]
     if mids != sorted(mids):
         raise ValueError("unordered GPU samples")
+    single = []
+    short = []
     out["slow"] = []
     for n, label, ms in stages:
         pid, i, start, end, completed = clocks_by_id[n]
@@ -146,10 +157,16 @@ def audit(folder):
         row = dict(i=int(n), label=label, ms=float(ms), nearby_load_pct=nearest["utilization"],
                    sample_offset_ms=round((middle-(lo+hi)/2)/1e6,3),
                    submissions_ms={k:sorted(v) for k,v in seen.items()})
+        if re.search(r"-stage[0-9]+-y[0-9]+x1-segment", label):
+            single.append((lo, hi))
+            if 10 <= float(ms) < 100:
+                short.append((lo, hi))
         if float(ms) >= 100:
             row["load_class"] = classify(observations, pids, lo, hi)
             out["slow"].append(row)
         out["recorded"].append(row)
+    out["one_row"] = dict(count=len(single), seconds=interval_seconds(single),
+                          below_count=len(short), below_seconds=interval_seconds(short))
     if out['limits']:
         if not out['recorded'] or float(out["limits"][-1][0])!=out["recorded"][-1]["ms"]:
             raise ValueError("unknown offending command")

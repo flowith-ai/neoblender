@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from command_windows import audit, native_pressure
+from command_windows import audit, native_pressure, interval_seconds
 
 
 class TestWindows(unittest.TestCase):
@@ -84,3 +84,19 @@ class TestWindows(unittest.TestCase):
         self.assertFalse(native_pressure(log.replace("submitted=17","submitted=18"),ticket,rows))
         self.assertFalse(native_pressure(log.replace("yield 16","yield 0"),ticket,rows))
         self.assertFalse(native_pressure(log,ticket,rows[1:]))
+
+    def test_one_row_intervals_include_overlap_once(self):
+        self.assertEqual(interval_seconds([(2,4),(6,10),(1,3),(1,2)]),7e-9)
+        self.assertEqual(interval_seconds([]),0)
+        self.log.write_text(self.log.read_text().replace("instanced-blas-11","instanced-order-f0-pass4-stage10-y343x1-segment0"))
+        lease = json.loads(self.lease.read_text())
+        lease['files'][self.log.name] = hashlib.sha256(self.log.read_bytes()).hexdigest()
+        self.lease.write_text(json.dumps(lease))
+        self.update_stop()
+        self.assertEqual(audit(self.base)['one_row'], dict(count=1, seconds=.125, below_count=0, below_seconds=0))
+
+    def update_stop(self):
+        path = self.base / "summary.json"
+        summary = json.loads(path.read_text())
+        summary["stop"]["sha256"] = hashlib.sha256(self.lease.read_bytes()).hexdigest()
+        path.write_text(json.dumps(summary))

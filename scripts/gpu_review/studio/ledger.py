@@ -73,6 +73,8 @@ def scene(root, key):
             raise ValueError('missing Cycles control')
         windows = audit(path)
         slow = windows.get('slow', [])
+        row["slow"] = [{k:e[k] for k in ("i","label","ms","load_class") if k in e} for e in slow]
+        row["one_row"] = windows.get("one_row")
         counts = Counter(x['load_class'] for x in slow)
         stop = windows['stop']
         if not isinstance(stop, dict) and m.get('stop', {}).get('kind') == 'pressure_stop':

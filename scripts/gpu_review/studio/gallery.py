@@ -1,5 +1,6 @@
 """Build a private, offline review. Only complete films with verified PNG checksums qualify."""
 import html
+import csv
 import json
 from pathlib import Path
 import shutil
@@ -84,6 +85,9 @@ def page(root):
         if pressure:
             issue += (f" 达到 100 ms 的命令共 {pressure['total']} 条，其中被占用 {pressure['busy']} 条，"
                       f"安静时超线 {pressure['quiet']} 条，未能归因 {pressure['unknown']} 条。")
+        if 'expiry' in r and (single := r.get('one_row')) and single['count']:
+            issue += (f" 单行提交的已记录区间合计 {single['seconds']:.2f} 秒，其中"
+                      f" {single['below_count']:,} 条在 10 至 100 ms 之间，共 {single['below_seconds']:.2f} 秒。")
         if r.get('expiry',{}).get('last'):
             event = r['expiry']['last']
             issue += f" 最后记录 {html.escape(event['label'])} · {event['ms']:.3f} ms。"
@@ -119,6 +123,23 @@ def page(root):
                   '换到低负载窗口，两组共 68 条命令完成。以下只用于诊断，不计入成片成绩。</p>'
                   '<a href="compare.svg" target="_blank" rel="noopener">'
                   '<img style="width:100%;height:auto;background:white" src="compare.svg" alt="两组相同网格的 13 对命令时长"></a>')
+    if reuse:
+        ordered = sorted(((r['name'],t) for r in rows for t in r['slow']),
+                         key=lambda pair: (pair[1]['load_class']!='安静时超线',-pair[1]['ms']))
+        detail = []
+        with (out/'commands.csv').open('w',encoding='utf-8-sig',newline='') as f:
+            writer=csv.writer(f)
+            writer.writerow(['scene','command','gpu_ms','classification','stage'])
+            for name,e in ordered:
+                writer.writerow([name,e['i'],e['ms'],e['load_class'],e['label']])
+                detail.append(f"<tr><td>{name}</td><td>#{e['i']}</td><td>{e['ms']:.3f}</td>"
+                              f"<td>{html.escape(e['load_class'])}</td><td>{html.escape(e['label'])}</td></tr>")
+        movie += ('<div class="row"><h2>达到 100 ms 的命令</h2><a href="commands.csv" download>下载逐条记录 ↓</a></div>'
+                  '<p>先列安静时超线的命令，再按耗时排序。单行耗时按记录的 GPU 时间区间合并去重，'
+                  '未记下的短命令不作推算。单票到期前最后一条记录只标识进度。</p>'
+                  f'<details open><summary>共 {len(ordered)} 条</summary><div class="scroll" style="max-height:440px">'
+                  '<table><thead><tr><th>场景</th><th>命令</th><th>GPU ms</th><th>占用判定</th><th>阶段</th></tr></thead>'
+                  f'<tbody>{"".join(detail)}</tbody></table></div></details>')
     version = json.loads((root/'package.json').read_text())['revisions']['candidate'][:8]
     body=Path(__file__).with_name('gallery.html').read_text()
     scope = ('前十景按原清单保留。Speaker 另列，检查接触阴影。')
@@ -128,6 +149,8 @@ def page(root):
                  "被占用表示观测窗口内其他客户端 GPU 时间超过 25%，无法据此认定某个程序导致延迟。"
                  "计数含达到硬停线的命令。")
         limits = '单条 100 ms 记录　／　250 ms 硬停　／　连续 8 条慢命令停止'
+    if not any(row['candidate']['ok'] for row in rows):
+        body = body.replace('同一机位，逐景看成片', '五景采图记录')
     for k,s in {'SCOPE':scope,'LIMITS':limits,'NAV':''.join(nav),'PANELS':''.join(panels),'ROWS':''.join(scores),'MOVIE':movie,
                 'CAPTION':html.escape(notes.get('caption','')),'REV':version}.items():
         body=body.replace('@@'+k+'@@',s)
