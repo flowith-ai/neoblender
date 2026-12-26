@@ -79,6 +79,9 @@ def scene(root, key):
             stop = slow[-1] if slow else None
         if windows.get('reason') == 'native_pressure':
             row['error'] = 'GPU busy after 8 consecutive trace commands at or above 20 ms'
+        if m.get('stop', {}).get('kind') == 'watchdog':
+            row['error'] = 'FIFO ticket exhausted'
+            row['expiry'] = dict(held=windows['ticket_s'], last=next(reversed(windows['recorded']), {}))
         row.update(control=control['revision'][:8], pressure=dict(
             total=len(slow), busy=counts['被占用'], quiet=counts['安静时超线'],
             unknown=counts['未能归因'], stop=stop if isinstance(stop, dict) else None))
@@ -105,11 +108,14 @@ def write(root):
         w.writerow(('scene','revision','resolution','seed','cap','cycles_complete','neo_complete','cycles_noise_pct',
                     'neo_noise_pct','cycles_nrmse_pct','neo_nrmse_pct','neo_energy_pct','neo_worst_rgb_pct',
                     'quality_pass','stopped_ms','state','contested_tickets','candidate_stages','error','candidate_stop_command','cycles_mean_spp','neo_mean_spp',
-                    'control_revision','at_least_100_ms','busy','quiet_over_100','unknown_load','stop_load'))
+                    'control_revision','at_least_100_ms','busy','quiet_over_100','unknown_load','stop_load',
+                    'lease_expiry_s','last_recorded_i_at_expiry','last_recorded_label_at_expiry','last_recorded_ms_at_expiry'))
         for r in rows:
             a,b=r['cycles'],r['candidate']
             observed = r.get('pressure', {})
             stop = observed.get('stop') or {}
+            expiry = r.get('expiry', {})
+            last_seen = expiry.get('last', {})
             limits = [ms for t in r['tickets'] for ms in t['limit_ms']]
             failures = [t['last'] for t in r['tickets'] if t['last'] and t['limit_ms']]
             w.writerow([r['name'],r['revision'],'x'.join(map(str,r['res'])),r['seed'],r['cap'],a['ok'],b['ok'],
@@ -122,7 +128,8 @@ def write(root):
                         stop.get('i') or '|'.join(t['last'][0] for t in r['tickets'] if t['name'].endswith('-candidate')
                                  and t['last'] and t['limit_ms'] and float(t['last'][2])==t['limit_ms'][0]),
                         a['mean'], b['mean'],r.get('control'),*(observed.get(k) for k in
-                        ('total','busy','quiet','unknown')),stop.get('load_class')])
+                        ('total','busy','quiet','unknown')),stop.get('load_class'),expiry.get('held'),
+                        last_seen.get('i'),last_seen.get('label'),last_seen.get('ms')])
 
 
 if __name__ == '__main__':

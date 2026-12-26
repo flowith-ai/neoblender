@@ -37,6 +37,15 @@ class CaptureTable(unittest.TestCase):
         self.assertTrue(result['cycles']['ok'])
         self.assertEqual(result['pressure'], dict(total=4,busy=2,quiet=1,unknown=1,stop=stops[-1]))
 
+    def test_ticket_expiry_never_blames_the_last_logged_command(self):
+        self.summary.write_text(json.dumps(dict(self.record, stop=dict(kind="watchdog"))))
+        event = dict(i=99, ms=15, label='order')
+        with patch.object(ledger, 'audit', return_value=dict(
+                ticket_s=564, stop="watchdog", recorded=[event])):
+            result = ledger.scene(self.root, 'spring')
+        self.assertIsNone(result["pressure"]["stop"])
+        self.assertEqual(result["expiry"], dict(held=564,last=event))
+
     def test_reject_inconsistent_controls(self):
         for update in [dict(timing_valid=True),dict(scene='monster'),dict(control_origin={}),
                        dict(rounds=[dict(arms=dict(cycles=dict(self.control,png_sha256='0'*64)))])]:

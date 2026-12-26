@@ -49,6 +49,11 @@ def page(root):
             if not failure:
                 failure = ('连续慢命令 · ' if '8 consecutive' in (r.get('error') or '') else '') + f"#{stop['i']} · {stop['ms']:.3f} ms"
             failure += ' · ' + html.escape(stop['load_class'])
+        if 'expiry' in r:
+            expiry = r['expiry']
+            failure = f"单票到期 · {expiry['held']:.2f} s"
+            if expiry['last']:
+                failure += f" · 最后记录 #{expiry['last']['i']}"
         ids, images = [], []
         for side,title in [('cycles','Cycles 5.3'),('candidate','NeoBlender · Metal ' + rev)]:
             src = root / r['batch'] / key / 'capture/round-1' / side / 'frame.png'
@@ -79,6 +84,9 @@ def page(root):
         if pressure:
             issue += (f" 达到 100 ms 的命令共 {pressure['total']} 条，其中被占用 {pressure['busy']} 条，"
                       f"安静时超线 {pressure['quiet']} 条，未能归因 {pressure['unknown']} 条。")
+        if r.get('expiry',{}).get('last'):
+            event = r['expiry']['last']
+            issue += f" 最后记录 {html.escape(event['label'])} · {event['ms']:.3f} ms。"
         stages = [x for x in r['tickets'] if x['limit_ms']]
         if stages:
             t=stages[0]
