@@ -52,3 +52,18 @@ class TestWindows(unittest.TestCase):
             self.track.write_text(json.dumps(dict(self.sample, **change)))
             with self.assertRaises(ValueError):
                 audit(self.base)
+
+    def test_completed_ticket_and_observer_cannot_change(self):
+        summary = self.base / 'summary.json'
+        proof = dict(sha256=hashlib.sha256(self.lease.read_bytes()).hexdigest(),
+                     observations_sha256=hashlib.sha256(self.track.read_bytes()).hexdigest())
+        meta = json.loads(summary.read_text())
+        meta.pop('stop')
+        summary.write_text(json.dumps(dict(meta,tickets={'test-candidate':proof})))
+        self.assertEqual(audit(self.base)['observer_sha256'], proof['observations_sha256'])
+        self.track.write_bytes(self.track.read_bytes() + b' ')
+        with self.assertRaisesRegex(ValueError,'observations'):
+            audit(self.base)
+        self.lease.write_bytes(self.lease.read_bytes() + b' ')
+        with self.assertRaisesRegex(ValueError,'successful lease'):
+            audit(self.base)

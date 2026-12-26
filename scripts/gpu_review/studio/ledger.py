@@ -3,6 +3,8 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+from collections import Counter
+from command_windows import audit, SCENES as PRIORITY
 import re
 import sys
 
@@ -63,6 +65,21 @@ def scene(root, key):
             raise ValueError('film changed ' + str(dest))
         row[side] = dict(sha=sha, ok=bool(sha and sha==a.get('png_sha256') and a.get('status')=='captured'),
                          linear=a.get('linear',{}), mean=a.get('controls',{}).get('actual_mean_spp'))
+    if m.get('visual_audit'):
+        if m.get('timing_valid') is not False or m.get('scene') != key:
+            raise ValueError('invalid visual-only record')
+        control = m['control_origin']
+        if not control['revision'] or not control['summary_sha256'] or not row['cycles']['ok']:
+            raise ValueError('missing Cycles control')
+        windows = audit(path)
+        slow = windows.get('slow', [])
+        counts = Counter(x['load_class'] for x in slow)
+        stop = windows['stop']
+        if not isinstance(stop, dict) and m.get('stop', {}).get('kind') == 'pressure_stop':
+            stop = slow[-1] if slow else None
+        row.update(control=control['revision'][:8], pressure=dict(
+            total=len(slow), busy=counts['被占用'], quiet=counts['安静时超线'],
+            unknown=counts['未能归因'], stop=stop if isinstance(stop, dict) else None))
     return row
 
 
@@ -71,7 +88,8 @@ def write(root):
     chosen = root / 'captures.json'
     batches = json.loads(chosen.read_text()) if chosen.exists() else {}
     rows = []
-    for key in SCENES:
+    selected = PRIORITY if set(batches) == set(PRIORITY) else SCENES
+    for key in selected:
         batch = batches.get(key, 'work')
         if not re.fullmatch(r'work(?:-[0-9a-f]{8})?', batch):
             raise ValueError('invalid batch')
@@ -84,9 +102,12 @@ def write(root):
         w=csv.writer(f)
         w.writerow(('scene','revision','resolution','seed','cap','cycles_complete','neo_complete','cycles_noise_pct',
                     'neo_noise_pct','cycles_nrmse_pct','neo_nrmse_pct','neo_energy_pct','neo_worst_rgb_pct',
-                    'quality_pass','stopped_ms','state','contested_tickets','candidate_stages','error','candidate_stop_command','cycles_mean_spp','neo_mean_spp'))
+                    'quality_pass','stopped_ms','state','contested_tickets','candidate_stages','error','candidate_stop_command','cycles_mean_spp','neo_mean_spp',
+                    'control_revision','at_least_100_ms','busy','quiet_over_100','unknown_load','stop_load'))
         for r in rows:
             a,b=r['cycles'],r['candidate']
+            observed = r.get('pressure', {})
+            stop = observed.get('stop') or {}
             w.writerow([r['name'],r['revision'],'x'.join(map(str,r['res'])),r['seed'],r['cap'],a['ok'],b['ok'],
                         *(side['linear'].get(k) for k in ('noise_pct','nrmse_pct') for side in (a,b)),
                         b['linear'].get('bias_pct'),b['linear'].get('worst_pct'),r['score'],
@@ -96,7 +117,8 @@ def write(root):
                         (r['error'] or '').split(', see /')[0],
                         '|'.join(t['last'][0] for t in r['tickets'] if t['name'].endswith('-candidate')
                                  and t['last'] and t['limit_ms'] and float(t['last'][2])==t['limit_ms'][0]),
-                        a['mean'], b['mean']])
+                        a['mean'], b['mean'],r.get('control'),*(observed.get(k) for k in
+                        ('total','busy','quiet','unknown')),stop.get('load_class')])
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-"""Build a private, offline review. Only checksummed, same-run complete PNGs qualify."""
+"""Build a private, offline review. Only complete films with verified PNG checksums qualify."""
 import html
 import json
 from pathlib import Path
@@ -16,6 +16,9 @@ def page(root):
     notes = json.loads((root/'notes.json').read_text()) if (root/'notes.json').exists() else {}
     rows = json.loads((root/'ledger.json').read_text())
     nav, panels, scores = [], [], []
+    reuse = any('control' in r for r in rows)
+    if reuse and len({r.get('control') for r in rows}) != 1:
+        raise ValueError('mixed control batches')
     selected = next((r['scene'] for r in rows if r['candidate']['ok'] and r['cycles']['ok']), 'spring')
     for r in rows:
         key = r['scene']
@@ -40,6 +43,12 @@ def page(root):
                 stage = ('底层建树' if last[1].startswith('instanced-blas-') else
                          '路径追踪' if last[1].startswith('wf spp ') else '命令触限')
                 failure = f'{stage} · #{int(last[0])} · {float(last[2]):.3f} ms'
+        pressure = r.get('pressure', {})
+        stop = pressure.get('stop')
+        if stop:
+            if not failure:
+                failure = f"#{stop['i']} · {stop['ms']:.3f} ms"
+            failure += ' · ' + html.escape(stop['load_class'])
         ids, images = [], []
         for side,title in [('cycles','Cycles 5.3'),('candidate','NeoBlender · Metal ' + rev)]:
             src = root / r['batch'] / key / 'capture/round-1' / side / 'frame.png'
@@ -67,6 +76,9 @@ def page(root):
         def flag(x):
             return '✓' if x else '—'
         issue = html.escape(info.get('text',''))
+        if pressure:
+            issue += (f" 达到 100 ms 的命令共 {pressure['total']} 条，其中被占用 {pressure['busy']} 条，"
+                      f"安静时超线 {pressure['quiet']} 条，未能归因 {pressure['unknown']} 条。")
         stages = [x for x in r['tickets'] if x['limit_ms']]
         if stages:
             t=stages[0]
@@ -101,7 +113,14 @@ def page(root):
                   '<img style="width:100%;height:auto;background:white" src="compare.svg" alt="两组相同网格的 13 对命令时长"></a>')
     version = json.loads((root/'package.json').read_text())['revisions']['candidate'][:8]
     body=Path(__file__).with_name('gallery.html').read_text()
-    for k,s in {'NAV':''.join(nav),'PANELS':''.join(panels),'ROWS':''.join(scores),'MOVIE':movie,
+    scope = ('前十景按原清单保留。Speaker 另列，检查接触阴影。')
+    limits = 'Neo 单条命令须低于 100 ms'
+    if reuse:
+        scope = (f"本轮五景的 Cycles 图来自 {rows[0]['control']} 批次。已逐项校验镜头、输入、输出哈希与采样参数。"
+                 "被占用表示观测窗口内其他客户端 GPU 时间超过 25%，无法据此认定某个程序导致延迟。"
+                 "计数含达到硬停线的命令。")
+        limits = '单条 100 ms 记录　／　250 ms 硬停　／　连续 8 条慢命令停止'
+    for k,s in {'SCOPE':scope,'LIMITS':limits,'NAV':''.join(nav),'PANELS':''.join(panels),'ROWS':''.join(scores),'MOVIE':movie,
                 'CAPTION':html.escape(notes.get('caption','')),'REV':version}.items():
         body=body.replace('@@'+k+'@@',s)
     shutil.copyfile(root/'scores.csv', out/'scores.csv')

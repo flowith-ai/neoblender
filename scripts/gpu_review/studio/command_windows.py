@@ -4,6 +4,7 @@ Uses relative offsets only. A busy interval is not proof of preemption.
 """
 from pathlib import Path
 from collections import defaultdict
+from bisect import bisect_left, bisect_right
 import hashlib
 import json
 import re
@@ -48,6 +49,9 @@ def audit(folder):
     evidence = meta.get("stop", {})
     if evidence.get("ticket") == ticket["ticket"] and evidence.get("sha256") != out["lease_sha256"]:
         raise ValueError("changed lease")
+    proof = meta.get("tickets", {}).get(ticket["ticket"])
+    if proof and proof["sha256"] != out["lease_sha256"]:
+        raise ValueError("changed successful lease")
     if not out['workers']:
         out['stop'] = ticket.get('error')
         return out
@@ -70,6 +74,8 @@ def audit(folder):
                rc=command["rc"], registered_competitors=sorted(set(n for i,n in ticket["competitors"])),
                device=re.findall(r"NB_REVIEW_DEVICE rt=1 limit_ms=100 name=(.+?) registry=", text),
                limits=re.findall(r"NB_REVIEW_LIMIT ms=([0-9.]+) status=(\d+)", text))
+    if proof and "observations_sha256" in proof and proof["observations_sha256"] != out["observer_sha256"]:
+        raise ValueError("changed GPU observations")
     registries = set(re.findall(r"NB_REVIEW_DEVICE rt=1 limit_ms=100 name=.+? registry=(\d+)", text))
     if clocks and (len(registries) != 1 or any(str(s['registry']) not in registries for s in samples)):
         raise ValueError("monitor and renderer device mismatch")
@@ -80,6 +86,14 @@ def audit(folder):
     if clocks_by_id.keys() != {s[0] for s in stages}:
         raise ValueError("unpaired stage clock")
     pids = {command["pid"]} | {int(c[0]) for c in clocks}
+    # Keep late observations of old submissions. Index the submission time,
+    # not the time ioreg returned the latest counter value.
+    arrivals = sorted((c['lastSubmittedTime'], group(c)) for s in samples for c in s["clients"]
+                      if c['pid'] is not None and c['pid'] not in pids and c.get('lastSubmittedTime'))
+    times = [t for t, _ in arrivals]
+    mids = [s["begin"]["uptime_ns"] + s["end"]["uptime_ns"] for s in samples]
+    if mids != sorted(mids):
+        raise ValueError("unordered GPU samples")
     out["slow"] = []
     for n, label, ms in stages:
         pid, i, start, end, completed = clocks_by_id[n]
@@ -89,12 +103,11 @@ def audit(folder):
         if not samples[0]['begin']['uptime_ns'] <= lo <= hi <= samples[-1]['end']['uptime_ns']:
             raise ValueError("command outside observation period")
         seen = defaultdict(set)
-        for sample in samples:
-            for client in sample["clients"]:
-                t = client.get("lastSubmittedTime") or 0
-                if client['pid'] is not None and client['pid'] not in pids and lo <= t <= hi:
-                    seen[group(client)].add(round((t-lo)/1e6,3))
-        nearest = min(samples, key=lambda s: abs(s["begin"]["uptime_ns"]+s["end"]["uptime_ns"]-lo-hi))
+        for t, label_group in arrivals[bisect_left(times, lo):bisect_right(times, hi)]:
+            seen[label_group].add(round((t-lo)/1e6,3))
+        pos = bisect_left(mids, lo+hi)
+        ix = min(range(max(pos-1, 0), min(pos+1, len(mids))), key=lambda i: abs(mids[i]-lo-hi))
+        nearest = samples[ix]
         middle = (nearest["begin"]["uptime_ns"]+nearest["end"]["uptime_ns"])/2
         row = dict(i=int(n), label=label, ms=float(ms), nearby_load_pct=nearest["utilization"],
                    sample_offset_ms=round((middle-(lo+hi)/2)/1e6,3),

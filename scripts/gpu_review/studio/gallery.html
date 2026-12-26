@@ -9,9 +9,9 @@
 <p>双列数值按 Cycles / Neo 排列。点击场景切换对照，点成片查看原尺寸。局部按图像像素取样，左右同步滚动。</p>
 <div class="scroll"><table><thead><tr><th>场景</th><th>版本</th><th>分辨率</th><th>完整图</th><th>噪声残差</th><th>归一化误差</th><th>Neo 能量偏差</th><th>最大通道偏差</th><th>画质</th><th>候选停止处</th></tr></thead><tbody>@@ROWS@@</tbody></table></div>
 <details open><summary>怎样判定</summary>
-<p>两边按原工程匹配相机、光程、合成和色彩管理，开启自适应采样与降噪。使用同一份独立高采样 Cycles 线性参考计算误差。噪声仅扣除每通道的全局均值差，保留局部误差。两边整图能量偏差绝对值不超过 2%，单通道不超过 3%，Neo 噪声和归一化误差均不高于当轮 Cycles，且预先指定的局部均通过，才标记通过。</p>
-<p>前十景按原清单保留。Speaker 另列，检查接触阴影。空位表示没有可核验的本轮成片。“—” 表示缺失或不适用。采图票的用时不作速度对比。</p></details>
-@@MOVIE@@<footer>Blender 5.3.0 · 02f0899d78e3　／　Metal RT　／　每票 570 秒　／　Neo 单条命令须低于 100 ms</footer>
+<p>两边按原工程匹配相机、光程、合成和色彩管理，开启自适应采样与降噪。使用同一份独立高采样 Cycles 线性参考计算误差。噪声仅扣除每通道的全局均值差，保留局部误差。两边整图能量偏差绝对值不超过 2%，单通道不超过 3%，Neo 噪声和归一化误差均不高于配对 Cycles，且预先指定的局部均通过，才标记通过。</p>
+<p>@@SCOPE@@空位表示没有可核验的本轮成片。“—” 表示缺失或不适用。采图票的用时不作速度对比。</p></details>
+@@MOVIE@@<footer>Blender 5.3.0 · 02f0899d78e3　／　Metal RT　／　每票 570 秒　／　@@LIMITS@@</footer>
 </main><script>
 const all=(s,p=document)=>Array.from(p.querySelectorAll(s))
 function paint(s){
