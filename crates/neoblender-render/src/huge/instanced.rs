@@ -1337,15 +1337,11 @@ fn render_inner<'scope>(
         }
         let ms = (times[1] - times[0]) * 1000.;
         let mut next = throttle.get();
-        if pressure
+        let slow = pressure
             .borrow_mut()
             .observe(times, crate::metal_budget::LIMIT_MS)
-            .map_err(|e| format!("instanced Metal command #{}{}: {e}", count + 1, location()))?
-        {
-            next.reduce();
-        } else {
-            next.recover(ms);
-        }
+            .map_err(|e| format!("instanced Metal command #{}{}: {e}", count + 1, location()))?;
+        next.observe(ms, slow);
         throttle.set(next);
         metal_commands.set((
             count + 1,
@@ -1442,8 +1438,7 @@ fn render_inner<'scope>(
         desc.setGeometryDescriptors(Some(&NSArray::from_retained_slice(&[geo])));
         desc.setUsage(MTLAccelerationStructureUsage::PreferFastBuild);
         let sizes = d.accelerationStructureSizesWithDescriptor(&desc);
-        // Retain the exact BLAS slices and their indices. After pressure
-        // retire each remaining build separately, never replaying a slice.
+        // Shrink the batch, never the individual BLAS slices or their indices.
         if throttle.get().flush(load) {
             submit(&mut batch, load, &mut blas, &mut peak)?;
             load = build_budget::Batch::default();
@@ -1571,6 +1566,8 @@ fn render_inner<'scope>(
             let mut cb = queue.commandBuffer().ok_or("texture command")?;
             let mut blit = cb.blitCommandEncoder().ok_or("texture blit")?;
             let mut offset = 0;
+            let multiple = group.len() > 1;
+            let mut command_bytes = 0;
             let mut textures = group.into_iter().peekable();
             while let Some(t) = textures.next() {
                 let desc = MTLTextureDescriptor::new();
@@ -1593,7 +1590,11 @@ fn render_inner<'scope>(
                 // original staging span, including across a new command.
                 let mut y = 0;
                 while y < t.height {
-                    let rows = throttle.get().strip_rows(row, t.height)?;
+                    let rows = if multiple {
+                        t.height
+                    } else {
+                        throttle.get().strip_rows(row, t.height)?
+                    };
                     let height = rows.min(t.height - y);
                     if let Some(file) = stream.as_mut() {
                         // The preceding strip has retired before we reuse the
@@ -1617,11 +1618,14 @@ fn render_inner<'scope>(
                             MTLOrigin { x: 0, y, z: 0 },
                         );
                     }
-                    let flush = y + height < t.height || (throttle.get().active() && textures.peek().is_some());
+                    command_bytes += row * height;
+                    let flush = y + height < t.height
+                        || (throttle.get().active() && textures.peek().is_some() && command_bytes >= bytes.div_ceil(2));
                     if flush {
                         blit.endEncoding();
                         cb.setLabel(Some(&NSString::from_str(&format!("instanced-texture-{batch}-row{y}"))));
                         complete(&cb)?;
+                        command_bytes = 0;
                         cb = queue.commandBuffer().ok_or("texture command")?;
                         blit = cb.blitCommandEncoder().ok_or("texture blit")?;
                     }
@@ -1854,6 +1858,7 @@ fn render_inner<'scope>(
         }
     };
     let mut submissions = Vec::new();
+    let mut resumed_groups = Vec::new();
     let mut submission_ms = Vec::new();
     let mut handoff = vec![];
     let mut probes = vec![];
@@ -1868,6 +1873,52 @@ fn render_inner<'scope>(
     // on the next scanline. Limit expanded lanes before the scheduler has
     // feedback, and keep the final full-frame film work in its own command.
     let dense_scene = !profile && (c.corners >= 4_000_000 || c.points >= 1_000_000 || instance_count >= 65_536);
+    // NB_FOOTPRINT keeps per-lane trace results separate from history.
+    // Only this adaptive production path has a verified replay boundary.
+    let replayable = reconstruction.is_some()
+        && estimate.is_some()
+        && !profile
+        && !split
+        && !debug_interval
+        && !optical_tree
+        && updates.is_none();
+    type QueuedBand = (Obj<dyn MTLCommandBuffer>, u32, u32, usize, u32, usize);
+    let guard = |slot: usize| {
+        // SAFETY: callers fence every command writing this slot before reading it.
+        unsafe { faults[slot].contents().as_ptr().cast::<u32>().read() }
+    };
+    let check_wave = |slot: usize, pixels: u32, totals: Option<&mut [u32]>| -> Result<()> {
+        if let Some((active, ..)) = &continuations {
+            // SAFETY: callers retire this slot before validating its counters.
+            let n = unsafe { std::slice::from_raw_parts(active[slot].contents().as_ptr().cast::<u32>(), stages + 1) };
+            if n[stages] != 0 || n[1..].windows(2).any(|p| p[0] < p[1]) || n[1] > pixels * group {
+                return Err("invalid continuation counts".into());
+            }
+            if let Some(totals) = totals {
+                for (count, alive) in totals.iter_mut().zip(&n[1..stages]) {
+                    *count += alive;
+                }
+            }
+        }
+        Ok(())
+    };
+    // One later band can already be on the queue. A second fault is
+    // fatal even if the first one was a desktop interruption.
+    let drain = |queued: &mut Option<QueuedBand>| -> Result<()> {
+        if let Some((cb, .., pixels, slot)) = queued.take() {
+            retire(&cb)?;
+            let flags = guard(slot);
+            if flags != 0 {
+                return Err(format!("instance walk guard {flags:#x}"));
+            }
+            check_wave(slot, pixels, None)?;
+        }
+        Ok(())
+    };
+    let abort = |error: String, queued: &mut Option<QueuedBand>| match drain(queued) {
+        Ok(()) => error,
+        Err(other) => format!("{error}, queued band also failed: {other}"),
+    };
     let mut timestamps = Vec::new();
     let mut camera_target = 0.;
     let mut frame_updates = Vec::new();
@@ -1984,6 +2035,13 @@ fn render_inner<'scope>(
             // A wave owns its bounded queues through the last bounce.
             let mut counts_by_depth = vec![0u32; stages - 1];
             let dispatch_rows = h * bands_per_row;
+            // Do not stack a stage cut on a row trial from Bands. Only
+            // queues intrinsically limited to 1-2 rows use stage trials.
+            let row_capacity = if dense_scene {
+                rows.min(build_budget::trace_rows(w, dispatch_lanes))
+            } else {
+                rows
+            };
             camera.start_group(dispatch_rows, false);
             let widths = if sparse { active_widths.as_slice() } else { &[] };
             let mut next_row = 0;
@@ -1993,15 +2051,39 @@ fn render_inner<'scope>(
             // bands of a group. Commit the next band before waiting on the
             // previous one, so the GPU never idles while this thread wakes,
             // reads counts and encodes. Sizing lags by one measured band.
-            let mut overlap =
+            let pipelined =
                 wave && !deferred && !split && !profile && !debug_interval && !dense_scene && continuations.is_some();
-            let mut inflight: Option<(Obj<dyn MTLCommandBuffer>, u32, u32, usize, u32, usize)> = None;
+            let mut serial_tail = false;
+            let mut inflight: Option<QueuedBand> = None;
             let mut sequence = 0usize;
-            loop {
+            let mut retry = build_budget::Retry::new(replayable);
+            let mut interrupted = None;
+            let mut resumed = None;
+            let logical_start = (submissions.len(), rows_per_band.len());
+            'bands: loop {
+                if let Some((error, failed)) = interrupted.take() {
+                    drain(&mut inflight).map_err(|other| format!("{error}, queued band also failed: {other}"))?;
+                    let cap = retry.interrupt(failed).map_err(|why| format!("{error}: {why}"))?;
+                    // No history, filtered guides, path statistics, adaptive
+                    // counts or half estimates have been touched. Stage zero
+                    // overwrites scratch at the same absolute sample IDs.
+                    // Rebuild both camera and visibility from the beginning,
+                    // including their counters and deferred walk segments.
+                    resumed = Some((cap, submissions.split_off(logical_start.0)));
+                    submission_ms.truncate(logical_start.0);
+                    rows_per_band.truncate(logical_start.1);
+                    counts_by_depth.fill(0);
+                    next_row = 0;
+                    next_shadow = if deferred { 0 } else { h };
+                    bands = 0;
+                    sequence = 0;
+                    serial_tail = true;
+                    std::thread::yield_now();
+                }
                 // A second band may already be on the queue when we
                 // observe pressure. Retire that slot before switching to
                 // serial dispatch, without advancing either cursor again.
-                overlap &= !throttle.get().active();
+                let mut overlap = pipelined && !serial_tail && !throttle.get().active();
                 let more = next_row < dispatch_rows || next_shadow < h;
                 if !more && inflight.is_none() {
                     break;
@@ -2028,9 +2110,7 @@ fn render_inner<'scope>(
                         } else {
                             wanted
                         };
-                        // Diagnostic replay indexes one complete ray bank.
-                        // Production kernels address each row absolutely.
-                        let wanted = if profile { wanted } else { throttle.get().rows(wanted) };
+                        let wanted = retry.limit(build_budget::Work { rows: wanted, stages }).rows;
                         let (height, pixels) = if widths.is_empty() || phase != 0 {
                             let count = wanted.min(rows);
                             (count, w * count)
@@ -2038,13 +2118,23 @@ fn render_inner<'scope>(
                             bands::fit(widths, first_row, wanted, rows * w)
                         };
                         if height == 0 {
-                            return Err("wave queue cannot fit one row".into());
+                            return Err(abort("wave queue cannot fit one row".into(), &mut inflight));
                         }
                         *cursor += height;
                         (first_row, height, pixels)
                     };
-                    bands += u32::from(phase == 0);
                     let last = next_row == dispatch_rows && next_shadow == h;
+                    if replayable && last && overlap {
+                        // Do not let a queued reconstruction race an error in
+                        // the preceding band. Retire it before the final band.
+                        serial_tail = true;
+                        overlap = false;
+                        if inflight.is_some() {
+                            next_row = first_row;
+                            continue;
+                        }
+                    }
+                    bands += u32::from(phase == 0);
                     let slot = if overlap { sequence % 2 } else { 0 };
                     sequence += 1;
                     if let Some((active, ..)) = &continuations {
@@ -2054,11 +2144,17 @@ fn render_inner<'scope>(
                         }
                     }
                     let walk = walks.as_ref().filter(|_| phase == 0);
+                    let desktop = std::cell::Cell::new(false);
+                    let encoded = std::cell::Cell::new(0usize);
+                    let finish = |cb: &ProtocolObject<dyn MTLCommandBuffer>| {
+                        complete(cb).inspect_err(|_| desktop.set(crate::metal_budget::interrupted(cb)))
+                    };
                     let mut submit = |segment: u32| {
                         autoreleasepool(|_| -> Result<(Option<Obj<dyn MTLCommandBuffer>>, f64)> {
                             let mut cb = queue.commandBuffer().ok_or("frame")?;
                             let steps = if phase == 0 { stages } else { 1 };
                             let has_film = last && (reconstruction.is_some() || fold.is_some());
+                            encoded.set(0);
                             let label = |cb: &ProtocolObject<dyn MTLCommandBuffer>, name: &str, stage: usize| {
                                 cb.setLabel(Some(&NSString::from_str(&format!(
                                     "instanced-{name}-f{i}-pass{pass}-stage{stage}-y{first_row}x{height}-segment{segment}"
@@ -2068,7 +2164,8 @@ fn render_inner<'scope>(
                             let mut boundary =
                                 |cb: &mut Obj<dyn MTLCommandBuffer>, name: &str, stage: usize| -> Result<()> {
                                     label(cb, name, stage);
-                                    let span = complete(cb)?;
+                                    let span = finish(cb)?;
+                                    encoded.set(0);
                                     let ms = (span[1] - span[0]) * 1000.;
                                     if split {
                                         timestamps.push(json!([i, pass, phase, stage, name, ms]));
@@ -2112,9 +2209,6 @@ fn render_inner<'scope>(
                                     };
                                     e.dispatchThreads_threadsPerThreadgroup(simd, simd);
                                     e.endEncoding();
-                                    if throttle.get().stages(dense_scene) == 1 {
-                                        boundary(&mut cb, "queue_length", stage)?;
-                                    }
                                     let e = cb.computeCommandEncoder().ok_or("reorder")?;
                                     e.setComputePipelineState(sort);
                                     unsafe {
@@ -2133,7 +2227,7 @@ fn render_inner<'scope>(
                                 );
                                     }
                                     e.endEncoding();
-                                    if split || throttle.get().stages(dense_scene) == 1 {
+                                    if split {
                                         boundary(&mut cb, "order", stage)?;
                                     }
                                 }
@@ -2257,12 +2351,13 @@ fn render_inner<'scope>(
                                     );
                                 }
                                 enc.endEncoding();
+                                encoded.set(encoded.get() + 1);
                                 let more_stages = stage + 1 < steps;
-                                let limit = throttle.get();
+                                let limit = retry.limit(throttle.get().trace(row_capacity, steps, dense_scene));
                                 if (more_stages || has_film)
                                     && (split
-                                        || (stage + 1).is_multiple_of(limit.stages(dense_scene))
-                                        || (!more_stages && (dense_scene || limit.active())))
+                                        || (more_stages && encoded.get() >= limit.stages)
+                                        || (!more_stages && (replayable || dense_scene || throttle.get().active())))
                                 {
                                     boundary(&mut cb, if phase == 1 { "visibility" } else { "trace_shade" }, stage)?;
                                 }
@@ -2270,6 +2365,7 @@ fn render_inner<'scope>(
                             // Neighbouring filter footprints can straddle a band edge.
                             // Reconstruct exactly once from the complete sample group.
                             if let (true, Some((weights, accumulated, kernel))) = (last, &reconstruction) {
+                                retry.publish();
                                 let params = [w, h, sample, spp, seed, nlights, 0, 0, 0];
                                 let mut enc = cb.computeCommandEncoder().ok_or("reconstruct")?;
                                 enc.setComputePipelineState(kernel);
@@ -2374,7 +2470,7 @@ fn render_inner<'scope>(
                                 enc.endEncoding();
                             }
                             peak = peak.max(d.currentAllocatedSize());
-                            let end_name = if has_film && (split || dense_scene || throttle.get().active()) {
+                            let end_name = if has_film && encoded.get() == 0 {
                                 "film"
                             } else if phase == 1 {
                                 "visibility"
@@ -2386,7 +2482,7 @@ fn render_inner<'scope>(
                                 cb.commit();
                                 return Ok((Some(cb), subtotal));
                             }
-                            let span = complete(&cb)?;
+                            let span = finish(&cb)?;
                             let ms = (span[1] - span[0]) * 1000.;
                             if split {
                                 timestamps.push(json!([i, pass, phase, steps, end_name, ms]));
@@ -2401,15 +2497,27 @@ fn render_inner<'scope>(
                             // SAFETY: the sole previous writer has completed.
                             unsafe { pending.contents().as_ptr().cast::<u32>().write(0) };
                         }
-                        let (committed, ms) = submit(segment)?;
+                        let (committed, ms) = match submit(segment) {
+                            Ok(receipt) => receipt,
+                            Err(error) if desktop.get() && guard(slot) == 0 => {
+                                interrupted = Some((
+                                    error,
+                                    build_budget::Work {
+                                        rows: height,
+                                        stages: encoded.get(),
+                                    },
+                                ));
+                                continue 'bands;
+                            }
+                            Err(error) => return Err(abort(error, &mut inflight)),
+                        };
                         if let Some(cb) = committed {
                             // Only the previous band can still be running. It
                             // is retired, checked and recorded below.
                             retired = inflight.replace((cb, first_row, height, phase, pixels, slot));
                             break;
                         }
-                        // SAFETY: submit waits for all encoders which reference the shared word.
-                        let flags = unsafe { faults[slot].contents().as_ptr().cast::<u32>().read() };
+                        let flags = guard(slot);
                         if flags != 0 {
                             diagnostics();
                             return Err(format!(
@@ -2438,25 +2546,24 @@ fn render_inner<'scope>(
                     retired = inflight.take();
                 }
                 if let Some((cb, first_row, height, phase, pixels, slot)) = retired {
-                    let span = retire(&cb).map_err(|error| {
-                        // A hard stop cannot cancel a buffer already on the
-                        // queue. Fence it before releasing shared storage.
-                        if let Some((queued, ..)) = inflight.take() {
-                            if let Err(other) = retire(&queued) {
-                                return format!("{error}, queued band also failed: {other}");
-                            }
+                    let span = match retire(&cb) {
+                        Ok(span) => span,
+                        Err(error) if crate::metal_budget::interrupted(&cb) && guard(slot) == 0 => {
+                            // Overlap is limited to unsplit, full camera waves.
+                            interrupted = Some((error, build_budget::Work { rows: height, stages }));
+                            continue 'bands;
                         }
-                        error
-                    })?;
+                        Err(error) => return Err(abort(error, &mut inflight)),
+                    };
                     let ms = (span[1] - span[0]) * 1000.;
                     // SAFETY: only the retired band writes this slot. The
                     // following band uses the other one until its own fence.
-                    let flags = unsafe { faults[slot].contents().as_ptr().cast::<u32>().read() };
+                    let flags = guard(slot);
                     if flags != 0 {
                         diagnostics();
-                        return Err(format!(
+                        return Err(abort(format!(
                             "instance walk guard {flags:#x} frame {i} group {pass} phase {phase} rows {first_row}+{height} segment 0"
-                        ));
+                        ), &mut inflight));
                     }
                     submissions.push((i, pass, phase, first_row, height, 0, ms));
                     submission_ms.push(ms);
@@ -2494,17 +2601,7 @@ fn render_inner<'scope>(
                 if phase == 1 {
                     shadow += measured;
                 }
-                if let Some((active, ..)) = &continuations {
-                    let n = unsafe {
-                        std::slice::from_raw_parts(active[slot].contents().as_ptr().cast::<u32>(), stages + 1)
-                    };
-                    if n[stages] != 0 || n[1..].windows(2).any(|p| p[0] < p[1]) || n[1] > pixels * group {
-                        return Err("invalid continuation counts".into());
-                    }
-                    for (count, alive) in counts_by_depth.iter_mut().zip(&n[1..stages]) {
-                        *count += alive;
-                    }
-                }
+                check_wave(slot, pixels, Some(&mut counts_by_depth)).map_err(|e| abort(e, &mut inflight))?;
             }
             if wave && !split && !profile {
                 bands_per_group.push(bands);
@@ -2527,6 +2624,11 @@ fn render_inner<'scope>(
             }
             if wave && sample == 0 {
                 stream_counts.push(counts_by_depth);
+            }
+            if let Some((cap, discarded)) = resumed {
+                eprintln!("nb: resumed interrupted Metal pass frame={i} pass={pass} sample={sample}");
+                resumed_groups.push(json!({"frame":i, "pass":pass, "sample":sample,
+                    "rows":cap.rows, "stages":cap.stages, "discarded_submissions":discarded}));
             }
             if sample == 0 || (sample + group) % 8 == 0 {
                 eprintln!("samples {} GPU {busy:.1} ms", sample + group);
@@ -2699,6 +2801,9 @@ fn render_inner<'scope>(
     // The scalar reports the peak. Exact per-pass boundaries are recorded
     // alongside the command timestamps, in frame, sample and row order.
     report["submissions"] = json!(submissions);
+    if !resumed_groups.is_empty() {
+        report["resumed_groups"] = json!(resumed_groups);
+    }
     report["wave_bands"] = json!(bands_per_group.iter().max().copied().unwrap_or(h.div_ceil(rows)));
     if wave && !split && !profile {
         report["wave_target_ms"] = json!(camera_target);

@@ -1196,7 +1196,7 @@ struct AdaptiveGpu {
     bright_glass: bool,
     error_aware: bool,
     indices: Option<Buffer>,
-    // Diagnostic readback only. Keep the device's actual index buffer private.
+    // Diagnostic readback only. The active list is immutable during a trace.
     index_readback: Option<Buffer>,
     half_sum: Buffer,
     active: Buffer,
@@ -1252,6 +1252,11 @@ impl AdaptiveGpu {
         } else {
             build()?
         };
+        let shared = |bytes| {
+            g.dev
+                .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+                .ok_or("adaptive shared buffer")
+        };
         let private = |bytes| {
             g.dev
                 .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModePrivate)
@@ -1269,9 +1274,11 @@ impl AdaptiveGpu {
             stable_glass: false,
             bright_glass: false,
             error_aware: false,
-            indices: compact.then(|| private(npx * 4)).transpose()?,
+            // The host can checkpoint the exact strip (including its class A
+            // sum) while the serial trace queue is idle. No extra GPU copies.
+            indices: compact.then(|| shared(npx * 4)).transpose()?,
             index_readback: None,
-            half_sum: private(npx * 16)?,
+            half_sum: shared(npx * 16)?,
             own: private(npx * 4)?,
             active: buf_with(&g.dev, &vec![1u32; npx]).ok_or("adaptive mask")?,
             // [live, reverse leftmost, one past rightmost, decision flags]
@@ -4114,6 +4121,323 @@ fn gpu_elapsed(cbs: &[Retained<ProtocolObject<dyn MTLCommandBuffer>>], mut prior
     ms
 }
 
+#[test]
+fn interrupted_still_rejects_bad_active_ranges_and_accepts_a_split_first_pass() {
+    let mut backup = StripBackup::default();
+    assert!(backup.allow(0, 2, true));
+    assert_eq!(backup.rows(0, 2), 1);
+    assert!(!backup.allow(0, 2, true));
+
+    let mut planes = [[[9; 4]; 4]; 3];
+    let original = planes;
+    let mut limits = [2; 4];
+    for (first, count, ids) in [(2, 2, [1, 0, 3]), (1, 2, [0, 4, 2]), (usize::MAX, 1, [0, 1, 2])] {
+        let [c, a, n] = &mut planes;
+        assert!(!backup.transfer(true, first, count, [c, a, n, &mut []], Some(&ids), &mut limits));
+        assert_eq!(planes, original);
+        assert_eq!(limits, [2; 4]);
+    }
+}
+
+#[test]
+fn interrupted_still_strip_restores_all_camera_planes_and_counts_exactly_once() {
+    // A partial completion can write different prefixes of different
+    // planes. Include the class A sum and a non-contiguous active list.
+    for packed in [false, true] {
+        let mut original = [[[0u32; 4]; 24]; 4];
+        for (i, pixel) in original.iter_mut().flatten().enumerate() {
+            *pixel = [i as u32, u32::MAX, 11, 80];
+        }
+        let mut planes = original;
+        let mut limits = [5, 1, 7, 0];
+        let ids = [20u32, 2, 17, 1, 8, 10, 16, 9, 11, 5, 7, 4, 3, 15];
+        let indices = packed.then_some(ids.as_slice());
+        let index = |i: usize| if packed { ids[i] as usize } else { i };
+        let mut backup = StripBackup::default();
+        let transfer =
+            |save: bool, backup: &mut StripBackup, planes: &mut [[[u32; 4]; 24]; 4], limits: &mut [u32; 4]| {
+                let [c, a, n, half] = planes;
+                backup.transfer(save, 2, 10, [c, a, n, half], indices, limits)
+            };
+        assert!(transfer(true, &mut backup, &mut planes, &mut limits));
+        for (p, buf) in planes.iter_mut().enumerate() {
+            for i in 2..(5 + p) {
+                buf[index(i)] = [77; 4];
+            }
+        }
+        limits[2] += 19;
+        assert!(backup.allow(80, 5, true));
+        assert!(transfer(false, &mut backup, &mut planes, &mut limits));
+        assert_eq!(planes, original);
+        assert_eq!(limits, [5, 1, 7, 0]);
+        assert_eq!(backup.rows(80, 8), 2);
+        assert_eq!(backup.rows(80, 1), 1);
+        let mut first = 0;
+        while first < 5 {
+            let count = backup.rows(80, 5 - first);
+            for i in 2 + first * 2..2 + (first + count) * 2 {
+                planes[1][index(i)][3] += 1;
+            }
+            first += count;
+        }
+        assert_eq!(planes[1].iter().filter(|v| v[3] == 81).count(), 10);
+        assert!(!backup.allow(80, 2, true));
+        assert_eq!(backup.rows(81, 8), 8);
+        assert!(!backup.allow(81, 8, false));
+        assert!(!backup.allow(81, 1, true));
+        assert!(backup.allow(81, 8, true));
+    }
+}
+
+/// A still's one in-flight strip can add into any prefix of any plane
+/// before failure. Undo it byte-for-byte before re-encoding the same draws.
+/// Retain one allocation across strips and one interruption per sample pass.
+#[derive(Default)]
+struct StripBackup {
+    values: Vec<[u32; 4]>,
+    limits: [u32; 4],
+    reduced: Option<(u32, usize)>,
+    interruption: Option<(usize, String)>,
+}
+
+impl Drop for StripBackup {
+    fn drop(&mut self) {
+        // A later encoder allocation can fail before another command is
+        // submitted. Preserve the original error on that exit as well.
+        if let Some((_, error)) = &self.interruption {
+            eprintln!("nb: unrecovered Metal pass: {error}");
+        }
+    }
+}
+
+impl StripBackup {
+    fn completed(&mut self, end: u32) {
+        if let (Some((start, _)), Some((command, _))) = (self.reduced.take(), self.interruption.take()) {
+            eprintln!("nb: resumed interrupted Metal pass samples={start}..{end} trace_command={command}");
+        }
+    }
+
+    fn rows(&self, start: u32, rows: usize) -> usize {
+        self.reduced
+            .filter(|&(s, _)| s == start)
+            .map_or(rows, |(_, cap)| cap.min(rows))
+    }
+
+    fn allow(&mut self, start: u32, rows: usize, interrupted: bool) -> bool {
+        if !interrupted || rows < 2 || self.reduced.is_some_and(|(s, _)| s == start) {
+            return false;
+        }
+        self.reduced = Some((start, rows / 2));
+        true
+    }
+
+    fn transfer(
+        &mut self,
+        save: bool,
+        first: usize,
+        count: usize,
+        planes: [&mut [[u32; 4]]; 4],
+        indices: Option<&[u32]>,
+        limits: &mut [u32; 4],
+    ) -> bool {
+        let n = planes[0].len();
+        let Some(end) = first.checked_add(count) else {
+            return false;
+        };
+        let active = if let Some(ids) = indices {
+            let Some(ids) = ids.get(first..end) else { return false };
+            if ids.iter().any(|&i| i as usize >= n) {
+                return false;
+            }
+            Some(ids)
+        } else if end <= n {
+            None
+        } else {
+            return false;
+        };
+        let num = if planes[3].is_empty() { 3 } else { 4 };
+        if count > (128 << 20) / 16 / num || planes[..num].iter().any(|plane| plane.len() != n) {
+            return false;
+        }
+        let len = num * count;
+        if save {
+            if self
+                .values
+                .try_reserve_exact(len.saturating_sub(self.values.len()))
+                .is_err()
+            {
+                return false;
+            }
+            self.values.resize(len, [0; 4]);
+            self.limits = *limits;
+        } else {
+            if self.values.len() != len {
+                return false;
+            }
+            *limits = self.limits;
+        }
+        for (i, plane) in planes.into_iter().take(num).enumerate() {
+            let stored = &mut self.values[i * count..(i + 1) * count];
+            if let Some(ids) = active {
+                for (value, &index) in stored.iter_mut().zip(ids) {
+                    let slot = &mut plane[index as usize];
+                    if save {
+                        *value = *slot;
+                    } else {
+                        *slot = *value;
+                    }
+                }
+            } else if save {
+                stored.copy_from_slice(&plane[first..end]);
+            } else {
+                plane[first..end].copy_from_slice(stored);
+            }
+        }
+        true
+    }
+}
+
+/// A strip's persistent writes. All other wavefront state on eligible
+/// paths is scratch regenerated by wf_init/raygen. No host slice survives
+/// across a GPU submission.
+struct StillStrip<'a> {
+    acc: &'a AccPool,
+    mask: Option<&'a AdaptiveGpu>,
+    controls: &'a Buffer,
+    offset: usize,
+    npx: usize,
+    live: Option<usize>,
+    first: usize,
+    count: usize,
+    rows: usize,
+    start: u32,
+}
+
+impl StillStrip<'_> {
+    fn save(&self, backup: &mut StripBackup, passes: &Passes<'_>, eligible: bool) -> bool {
+        eligible && self.rows > 1 && backup.reduced.is_none() && passes.can_checkpoint() && self.transfer(backup, true)
+    }
+
+    fn transfer(&self, backup: &mut StripBackup, save: bool) -> bool {
+        let n = self.npx;
+        // The first sample overwrites all four planes, even if the same
+        // address was written by an interrupted command. Never read old
+        // uninitialized film storage. Only the counters need restoration.
+        let initial = self.start == 0;
+        let readable = |buf: &Buffer, bytes: usize| {
+            buf.storageMode() == MTLStorageMode::Shared
+                && buf.length() >= bytes
+                && buf.contents().as_ptr().cast::<u32>().is_aligned()
+        };
+        if n == 0
+            || n > isize::MAX as usize / 16
+            || self.live.is_some_and(|live| initial || live > n)
+            || self
+                .first
+                .checked_add(self.count)
+                .is_none_or(|end| end > self.live.unwrap_or(n))
+            || self.offset % 4 != 0
+            || !readable(self.controls, self.offset.saturating_add(16))
+            || [&self.acc.acc_c, &self.acc.acc_a, &self.acc.acc_n]
+                .into_iter()
+                .any(|b| !readable(b, n * 16))
+            || (self.controls.contents() == self.acc.acc_c.contents() && self.offset < n * 16)
+            || self.mask.is_some_and(|m| !readable(&m.half_sum, n * 16))
+        {
+            return false;
+        }
+        let ids = if let Some(live) = self.live {
+            let Some(buf) = self.mask.and_then(|a| a.indices.as_ref()) else {
+                return false;
+            };
+            if !readable(buf, live * 4) {
+                return false;
+            }
+            // SAFETY: the active list was produced at the previous full-pass
+            // fence. Its next writer runs only after all strips succeed.
+            Some(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u32>(), live) })
+        } else {
+            None
+        };
+        // SAFETY: the caller holds the exclusive still pool lease and has
+        // retired every submitted writer. The three film buffers and class A
+        // plane are distinct. Counters are either in a separate control block
+        // or in acc_c's aligned tail, past the n pixels. All are shared.
+        unsafe {
+            let limits = &mut *self
+                .controls
+                .contents()
+                .as_ptr()
+                .cast::<u8>()
+                .add(self.offset)
+                .cast::<[u32; 4]>();
+            if initial {
+                if save {
+                    backup.limits = *limits
+                } else {
+                    *limits = backup.limits
+                }
+                return true;
+            }
+            let view = |b: &Buffer| std::slice::from_raw_parts_mut(b.contents().as_ptr().cast::<[u32; 4]>(), n);
+            let half = if let Some(m) = self.mask {
+                view(&m.half_sum)
+            } else {
+                &mut []
+            };
+            backup.transfer(
+                save,
+                self.first,
+                self.count,
+                [
+                    view(&self.acc.acc_c),
+                    view(&self.acc.acc_a),
+                    view(&self.acc.acc_n),
+                    half,
+                ],
+                ids,
+                limits,
+            )
+        }
+    }
+
+    fn recover(
+        &self,
+        backup: &mut StripBackup,
+        saved: bool,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        error: String,
+        passes: &mut Passes<'_>,
+    ) -> Result<(), String> {
+        if let Some((_, original)) = backup.interruption.take() {
+            return Err(format!("{original}; smaller strip also failed: {error}"));
+        }
+        if !crate::metal_budget::interrupted(cb) {
+            return Err(error);
+        }
+        if !saved
+            || !passes.can_checkpoint()
+            || !backup.allow(self.start, self.rows, true)
+            || !self.transfer(backup, false)
+        {
+            return Err(format!(
+                "{error}; no safe smaller strip or recovery already used at sample {}",
+                self.start
+            ));
+        }
+        eprintln!(
+            "nb: restored interrupted strip at sample {} pixel {}, reducing {} rows to {}",
+            self.start,
+            self.first,
+            self.rows,
+            self.rows / 2
+        );
+        backup.interruption = Some((passes.discard_interrupted(), error));
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        Ok(())
+    }
+}
+
 /// Raw fixed-sample references can run for minutes. Preserve *sums*, not
 /// averages or tone-mapped frames, at completed pass boundaries. Storage is
 /// private to this invocation, so an intervening render may use the pool.
@@ -6288,6 +6612,17 @@ fn render_attempt(
     let mut eye_checks = Vec::new();
     let batch;
     let mut s0 = progress.start;
+    let mut backup = StripBackup::default();
+    // Only the ordinary film and class A sums have a complete undo log.
+    // Never replay diagnostics, additive group layers, guide moments or
+    // partial prefixes that own other mutable state.
+    let recoverable_film = plan.is_none()
+        && !guide
+        && !histogram
+        && path_bytes == 0
+        && !profile_passes
+        && diagnostic.is_none()
+        && params.guide_mode & 0x100 == 0;
     // Do not split a pass: reduction order must be independent of the
     // checkpoint period and consistent between a crop and its full film.
     let stop = if progress.stride == 0 {
@@ -6815,6 +7150,14 @@ fn render_attempt(
         } else {
             None
         };
+        let recoverable_grid = recoverable_film
+            && !train
+            && !walk
+            && !studio
+            && guide.is_none()
+            && transport.is_none()
+            && flight_history.is_none()
+            && specular_budget.is_none();
         let ctrl = if let Some(map) = guide {
             params.guide_mode |= 2;
             map.build(g, sc, params)?
@@ -6888,15 +7231,17 @@ fn render_attempt(
             && neoblender_ir::envvar::var("CORE_JOIN_CHECK").as_deref() == Ok("1");
         // On ordinary opaque films the last strip and its short
         // convergence check can retire together on one fence.
-        let join = serial_join
-            || (!serial_tiles
-                && !profile_passes
-                && diagnostic.is_none()
-                && !has_transmission
-                && !has_transparent
-                && !has_volume
-                && adaptive_gpu.is_some());
-        let overlap = serial_join && neoblender_ir::envvar::var("CORE_OVERLAP").as_deref() == Ok("1");
+        // A full-film mask update cannot share a retryable strip's commit.
+        let join = !recoverable_grid
+            && (serial_join
+                || (!serial_tiles
+                    && !profile_passes
+                    && diagnostic.is_none()
+                    && !has_transmission
+                    && !has_transparent
+                    && !has_volume
+                    && adaptive_gpu.is_some()));
+        let overlap = join && serial_join && neoblender_ir::envvar::var("CORE_OVERLAP").as_deref() == Ok("1");
         let split_gap = overlap && neoblender_ir::envvar::var("CORE_DEADLINE").as_deref() == Ok("1");
         if overlap {
             passes.overlap_encoding(split_gap);
@@ -6996,6 +7341,9 @@ fn render_attempt(
         } else {
             crate::metal_budget::Budget::wave(has_transmission || has_volume || has_transparent)
         };
+        if guarded_glass {
+            scheduler.use_glass_target();
+        }
         let mut budget = scheduler.paths(1);
         let mut floor = budget;
         let mut increases = 0_u32;
@@ -7022,7 +7370,7 @@ fn render_attempt(
             params.transport.packet_shift = if coherent { packets } else { 0 };
             // Freeze the depth across a pass, even if the previous
             // strip made the serial scheduler change its row budget.
-            if next_row == 0 {
+            if next_row == 0 && backup.reduced.is_none() {
                 pass_cap = budget.min(need_paths);
             }
             let samples = if pack_opaque {
@@ -7097,7 +7445,7 @@ fn render_attempt(
             // Convergence and checkpoints can only observe a complete pass.
             let depth = params.sample_count as usize;
             if guarded_glass {
-                scheduler.restrict(crate::metal_still::glass_tile_cap(budget, s0));
+                scheduler.restrict(crate::metal_still::glass_tile_cap(path_cap, s0));
             }
             // Strip the expanded queue, never the convergence or reduction group.
             // A dense strip reuses its queue for every command. The time
@@ -7106,12 +7454,14 @@ fn render_attempt(
             if serial_tiles && budget > path_cap {
                 return Err("one row exceeds the serial path limit".to_owned());
             }
-            budget = passes.pressure.bound(budget, w as usize * depth);
+            let scheduled = budget;
+            budget = passes.pressure.bound(scheduled, w as usize * depth);
             let rows = if packed {
                 crate::metal_still::compact_rows(w as usize, lanes - next_row * w as usize, depth, budget)?
             } else {
                 crate::metal_still::trace_rows(w as usize, total_rows - next_row, depth, budget)?
             };
+            let rows = backup.rows(s0, rows);
             params.replay_offset = next_row as u32;
             if tiled {
                 // Compact launches store their active count in this slot.
@@ -7220,7 +7570,9 @@ fn render_attempt(
             // persistent per-path record is the ordinary WfOut.
             if !studio {
                 let wfc = wfc.unwrap();
-                if s0 == 0 && first_row == 0 {
+                // The beam prepass has retired independently before the
+                // trace. Never repeat it after a first-strip interruption.
+                if s0 == 0 && first_row == 0 && backup.reduced.is_none() {
                     if let Some(b) = &beam {
                         for start in (0..b.count).step_by(b.batch) {
                             b.encode(
@@ -7606,7 +7958,7 @@ fn render_attempt(
                 },
                 if coherent { strip } else { tg8 },
             );
-            if let Some(c) = &camera {
+            if let Some(c) = camera.as_ref().filter(|_| !recoverable_grid) {
                 c.encode(
                     &enc,
                     &params,
@@ -7667,13 +8019,30 @@ fn render_attempt(
                 );
             }
             let begin_commit = clock.then(std::time::Instant::now);
+            let film = StillStrip {
+                acc: acc_ref,
+                mask: adaptive_gpu.as_ref(),
+                controls: &controls,
+                offset,
+                npx,
+                live: packed.then_some(live),
+                first: first_row * w as usize,
+                count: paths / depth,
+                rows,
+                start: s0,
+            };
+            let saved = film.save(&mut backup, &passes, recoverable_grid && !coherent);
             cb.commit();
             if let Some(t) = begin_commit {
                 commit_ms += t.elapsed().as_secs_f64() * 1000.;
             }
             let begin_wait = clock.then(std::time::Instant::now);
             let idle = passes.idle;
-            passes.submitted_grid(cb, soft_ms, paths)?;
+            if let Err(error) = passes.submitted_grid(cb, soft_ms, paths) {
+                film.recover(&mut backup, saved, &command, error, &mut passes)?;
+                next_row = first_row;
+                continue;
+            }
             if let Some(t) = begin_wait {
                 wait_ms += (t.elapsed().saturating_sub(passes.idle - idle)).as_secs_f64() * 1000.;
             }
@@ -7709,13 +8078,7 @@ fn render_attempt(
                     glass_refill.1 = glass_refill.1.max(paths);
                     glass_refill.2 = glass_refill.2.max(elapsed);
                 }
-                let updated = if guarded_glass && elapsed > 4. {
-                    scheduler.restrict((budget / 2).max(w as usize * 8));
-                    scheduler.paths(1)
-                } else {
-                    scheduler.after(budget, w as usize * depth, paths, elapsed)
-                };
-                let updated = passes.pressure.bound(updated, w as usize * depth);
+                let updated = scheduler.after(scheduled, w as usize * depth, paths, elapsed);
                 floor = floor.min(updated);
                 increases += u32::from(updated > budget);
                 budget = updated;
@@ -7729,10 +8092,30 @@ fn render_attempt(
                 params.pad_g[0] = 0;
             }
             s0 = pass_end;
-            if camera.as_ref().is_some_and(|c| c.plan.check(s0)) {
+            backup.completed(s0);
+            if let Some(c) = camera.as_ref().filter(|c| c.plan.check(s0)) {
+                if recoverable_grid {
+                    // This check writes every class-A decision and active bit.
+                    // Start it only after all trace strips have retired.
+                    let cb = trace_command()?;
+                    cb.setLabel(Some(&NSString::from_str("still camera filter")));
+                    let enc = cb.computeCommandEncoder().ok_or("camera encoder")?;
+                    c.encode(
+                        &enc,
+                        &params,
+                        h as usize,
+                        &acc_c,
+                        &acc_a,
+                        adaptive_gpu.as_ref().unwrap(),
+                        beam.as_ref().map(|b| &b.film),
+                    );
+                    enc.endEncoding();
+                    passes.before_commit();
+                    cb.commit();
+                    passes.submitted(cb)?;
+                }
                 // A later dilation may revive individual pixels. No pixel
                 // can revive when the complete filtered mask is empty.
-                command.waitUntilCompleted();
                 let active = &adaptive_gpu.as_ref().unwrap().active;
                 // SAFETY: the command has completed. The mask owns one shared entry per pixel.
                 let pixels = unsafe { std::slice::from_raw_parts(active.contents().as_ptr().cast::<u32>(), npx) };
@@ -7918,6 +8301,7 @@ fn render_attempt(
                     .bound(scheduler.paths(stride).min(band as usize * stride), stride)
                     / stride;
                 let rows = band.min(dispatch_rows - first).min(capacity as u32);
+                let rows = backup.rows(params.sample_start, rows as usize) as u32;
                 params.sample_group = first;
                 let cb = trace_command()?;
                 if core || dbg {
@@ -7999,6 +8383,21 @@ fn render_attempt(
                 );
                 enc.endEncoding();
                 let command = cb.clone();
+                let lanes = if packed { live } else { npx };
+                let first_pixel = first as usize * w as usize;
+                let film = StillStrip {
+                    acc: acc_ref,
+                    mask: adaptive_gpu.as_ref(),
+                    controls: &controls,
+                    offset,
+                    npx,
+                    live: packed.then_some(live),
+                    first: first_pixel,
+                    count: (rows as usize * w as usize).min(lanes - first_pixel),
+                    rows: rows as usize,
+                    start: params.sample_start,
+                };
+                let saved = film.save(&mut backup, &passes, recoverable_film && params.replay_offset == 0);
                 cb.commit();
                 let paths = stride * rows as usize;
                 let soft_ms = if texture_bands {
@@ -8006,7 +8405,10 @@ fn render_attempt(
                 } else {
                     crate::metal_budget::LIMIT_MS
                 };
-                passes.submitted_grid(cb, soft_ms, paths)?;
+                if let Err(error) = passes.submitted_grid(cb, soft_ms, paths) {
+                    film.recover(&mut backup, saved, &command, error, &mut passes)?;
+                    continue;
+                }
                 let elapsed = 1000. * (command.GPUEndTime() - command.GPUStartTime());
                 scheduler.observe(paths, elapsed);
                 first += rows;
@@ -8016,6 +8418,7 @@ fn render_attempt(
                     bounds.2 = bounds.2.max(elapsed);
                 }
             }
+            backup.completed(s0);
             params.sample_group = 0;
             params.pad_g[0] = 0;
             if check_now(s0) {

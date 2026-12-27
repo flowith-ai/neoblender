@@ -7,9 +7,42 @@
 pub(crate) const SERIAL_PATHS: usize = 1 << 16;
 pub(crate) const LIMIT_MS: f64 = 100.0;
 
-// Project stop threshold after a completed interval, not a Metal watchdog.
-// Rationale and measured counterexamples: docs/metal-command-pressure.md.
-pub(crate) const HARD_MS: f64 = 250.0;
+// A status error may leave arbitrary partial writes. Only a caller with
+// a clean replay boundary may use this classification. Never infer a
+// desktop interruption from latency or a generic driver timeout.
+fn desktop_interruption(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    let mut callbacks = description
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|name| name.starts_with("kIOGPUCommandBufferCallbackError"));
+    callbacks.next() == Some("kIOGPUCommandBufferCallbackErrorImpactingInteractivity")
+        && callbacks.next().is_none()
+        && ![
+            "device removed",
+            "device lost",
+            "gpu hang",
+            "innocentvictim",
+            "page fault",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn interrupted(cb: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>) -> bool {
+    use objc2_metal::{MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus};
+    if cb.status() != MTLCommandBufferStatus::Error {
+        return false;
+    }
+    let Some(error) = cb.error() else {
+        return false;
+    };
+    // SAFETY: this framework constant is a process-lifetime NSString.
+    let metal = unsafe { objc2_metal::MTLCommandBufferErrorDomain };
+    &*error.domain() == metal
+        && error.code() == MTLCommandBufferError::Internal.0 as isize
+        && desktop_interruption(&error.localizedDescription().to_string())
+}
 
 /// Keep one instance per submission stream. Check command status first.
 /// Work sizing remains local to each path so this never increases a cap.
@@ -45,19 +78,14 @@ impl Pressure {
         if !ms.is_finite() || ms <= 0. {
             return Err(format!("invalid Metal command duration {ms} ms"));
         }
-        if ms >= HARD_MS {
-            return Err(format!("Metal command took {ms:.6} ms (safety stop at {HARD_MS} ms). Close other GPU-intensive apps and try again."));
-        }
         if ms < soft_ms.min(LIMIT_MS) {
             self.consecutive = 0;
             return Ok(None);
         }
         self.consecutive = self.consecutive.saturating_add(1);
-        match self.consecutive {
-            1 | 2 => Ok(Some(0)),
-            n @ 3..=7 => Ok(Some((16 << (n - 3)).min(250))),
-            n => Err(format!("GPU is busy ({n} consecutive slow Metal commands, last {ms:.6} ms). Close other GPU-intensive apps and try again.")),
-        }
+        // Yield on a streak, but never turn valid work into an error or
+        // let exponential backoff consume the rest of the frame.
+        Ok(Some(if self.consecutive < 2 { 0 } else { 2 }))
     }
 }
 
@@ -65,8 +93,10 @@ pub(crate) struct Budget {
     cap: usize,
     goal: f64,
     next: usize,
-    // Recovery and emitter queues already have tighter limits. Respect
-    // their four-full-bands growth gate and latch a stall until frame end.
+    // `next` is the nominal grant. A trial never permanently lowers it.
+    trial: Option<f64>,
+    cooldown: u8,
+    // Guarded queues have separate growth and refill ceilings.
     guarded: bool,
     grow: bool,
     fast: u8,
@@ -78,6 +108,8 @@ impl Budget {
             next: start.min(cap),
             cap,
             goal,
+            trial: None,
+            cooldown: 0,
             guarded: false,
             grow: true,
             fast: 0,
@@ -88,8 +120,13 @@ impl Budget {
         Self {
             guarded: true,
             grow,
-            ..Self::new(cap, cap, 4.)
+            ..Self::new(cap, cap, 6.)
         }
+    }
+
+    pub(crate) fn use_glass_target(&mut self) {
+        debug_assert!(self.guarded);
+        self.goal = 4.;
     }
 
     pub(crate) fn wave(transmission: bool) -> Self {
@@ -107,7 +144,13 @@ impl Budget {
     }
 
     pub(crate) fn paths(&self, stride: usize) -> usize {
-        self.next.max(stride)
+        if self.trial.is_some() {
+            // One halving only. Never turn a viable two-row launch into
+            // a one-row launch, even for a wide film or sample group.
+            (self.next / 2).max(stride.saturating_mul(2)).min(self.next).max(stride)
+        } else {
+            self.next.max(stride)
+        }
     }
 
     pub(crate) fn restrict(&mut self, cap: usize) {
@@ -115,7 +158,9 @@ impl Budget {
     }
 
     pub(crate) fn after(&mut self, current: usize, row: usize, paths: usize, ms: f64) -> usize {
-        self.restrict(current);
+        if self.trial.is_none() || current < self.paths(row) {
+            self.restrict(current);
+        }
         self.observe(paths, ms);
         self.paths(row)
     }
@@ -125,14 +170,27 @@ impl Budget {
             self.next = self.next.min(1 << 15);
             self.fast = 0;
             self.grow = false;
+            self.trial = None;
             return;
         }
         let fit = (paths as f64 * self.goal / ms) as usize;
+        if let Some(before) = self.trial.take() {
+            // A command remained expensive even after the reduction. This
+            // is consistent with contention, but not evidence of its cause.
+            // Pause and restore the nominal size before more submissions.
+            if ms >= before {
+                std::thread::yield_now();
+            }
+            self.cooldown = if ms >= before { 6 } else { 2 };
+            return;
+        }
+        self.cooldown = self.cooldown.saturating_sub(1);
         if self.guarded {
-            if ms > 6. {
+            if ms > self.goal {
                 self.fast = 0;
-                self.grow &= ms < 10.;
-                self.restrict((self.next / 2).max(32_768));
+                if self.cooldown == 0 && self.next > 32_768 {
+                    self.trial = Some(ms);
+                }
             } else if self.grow && self.next < self.cap && paths * 4 >= self.next * 3 && ms <= 2.5 {
                 self.fast += 1;
                 if self.fast == 4 {
@@ -143,7 +201,9 @@ impl Budget {
                 self.fast = 0;
             }
         } else if ms > self.goal * 1.12 {
-            self.next = fit.max(1).min(self.next);
+            if self.cooldown == 0 {
+                self.trial = Some(ms);
+            }
         } else if self.grow && ms < self.goal * 0.82 && paths >= self.next * 3 / 4 {
             // A partial tail and an almost empty active list never provide
             // evidence to double the size of a full command.
@@ -226,11 +286,16 @@ impl Bands {
 
     pub(crate) fn next(&self, first: u32, remaining: u32) -> u32 {
         let max_rows = remaining.min((self.rate.paths(self.stride) / self.stride) as u32);
+        // An old slow row must not defeat a restored nominal grant. Do
+        // not stack another history reduction on the half-size probe.
+        if self.rate.trial.is_some() || self.rate.cooldown != 0 {
+            return max_rows;
+        }
         let mut predicted = 0.;
         for i in 0..max_rows {
             predicted += f64::from(self.history[(first + i) as usize]);
             if predicted > self.target() * 1.1 {
-                return i.max(1);
+                return i.max(2).min(max_rows);
             }
         }
         max_rows
@@ -242,7 +307,7 @@ impl Bands {
         let paths = rows as usize * self.stride;
         // A wide full row can occupy barely over half of a path budget.
         // Use the launchable (whole row) budget to judge a full band.
-        if paths <= self.rate.next && self.rate.next - paths < self.stride {
+        if self.rate.trial.is_none() && paths <= self.rate.next && self.rate.next - paths < self.stride {
             self.rate.restrict(paths);
         }
         self.rate.observe(paths, ms);
@@ -252,6 +317,59 @@ impl Bands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_desktop_can_finish_without_a_single_row_spiral() {
+        let mut p = Pressure::default();
+        let mut bands = Bands::camera(1080, 4320, true, false, false);
+        for pass in 0..4 {
+            let mut y = 0;
+            let mut commands = 0;
+            while y < 1080 {
+                let n = bands.next(y, 1080 - y);
+                let ms = if pass == 0 && y == 0 { 1508. } else { 115. };
+                assert!(p.step(ms, LIMIT_MS).is_ok());
+                assert!(n >= (1080 - y).min(2));
+                assert!(n * 4320 <= 393216);
+                bands.record(y, n, ms);
+                y += n;
+                commands += 1;
+            }
+            assert_eq!(y, 1080);
+            assert!(commands < 240, "never stay at the trial width");
+        }
+    }
+
+    #[test]
+    fn a_failed_reduction_reverts_even_before_the_desktop_clears() {
+        let mut bands = Bands::camera(1080, 1024, true, false, false);
+        let start = bands.next(0, 1080);
+        let mut y = 0;
+        for ms in [40., 41., 38., 35., 11., 10., 9.] {
+            let n = bands.next(y, 1080 - y);
+            if ms == 41. {
+                assert!(n < start);
+            } else if ms <= 38. {
+                assert!(n >= start);
+            }
+            bands.record(y, n, ms);
+            y += n;
+        }
+        assert!(bands.next(0, 1080) >= start);
+    }
+
+    #[test]
+    fn glass_probes_respect_the_tighter_target_and_the_live_queue_ceiling() {
+        let mut g = Budget::guarded(65536, false);
+        g.use_glass_target();
+        let probe = g.after(65536, 2048, 65536, 5.);
+        assert_eq!(probe, 32768);
+        assert_eq!(g.after(probe, 2048, probe, 5.), 65536);
+        g.restrict(16384);
+        for _ in 0..32 {
+            assert!(g.after(16384, 2048, 16384, 50.) <= 16384);
+        }
+    }
 
     #[test]
     fn slow_completion_keeps_the_remaining_work_but_uses_smaller_groups() {
@@ -283,8 +401,6 @@ mod tests {
             Ok([1., 0.9]),
             Ok([1., f64::NAN]),
             Ok([f64::INFINITY, f64::INFINITY]),
-            Ok([1., 1.25]),
-            Ok([1., 1.5]),
         ] {
             let mut pressure = Pressure::default();
             let mut issued = 0;
@@ -301,19 +417,36 @@ mod tests {
     }
 
     #[test]
-    fn pressure_yields_then_recovers_or_stops_without_sleeping_in_tests() {
-        let mut p = Pressure::default();
-        assert_eq!(p.step(99., 100.).unwrap(), None);
-        assert_eq!(p.step(100., 100.).unwrap(), Some(0));
-        assert_eq!(p.step(125., 100.).unwrap(), Some(0));
-        assert_eq!(p.step(125., 100.).unwrap(), Some(16));
-        assert_eq!(p.step(125., 100.).unwrap(), Some(32));
-        assert_eq!(p.step(4., 100.).unwrap(), None);
-        for ms in [0, 0, 16, 32, 64, 128, 250] {
-            assert_eq!(p.step(120., 100.).unwrap(), Some(ms));
+    fn only_the_exact_interactivity_callback_qualifies() {
+        let marker = "kIOGPUCommandBufferCallbackErrorImpactingInteractivity";
+        assert!(desktop_interruption(&format!("interrupted ({marker})")));
+        for msg in [
+            "timeout",
+            "GPU hang",
+            "device lost",
+            "kIOGPUCommandBufferCallbackErrorHang",
+            "kIOGPUCommandBufferCallbackErrorInnocentVictim",
+        ] {
+            assert!(!desktop_interruption(msg));
+            if msg != "timeout" {
+                assert!(!desktop_interruption(&format!("{marker} {msg}")));
+            }
         }
-        assert!(p.step(120., 100.).unwrap_err().contains("GPU is busy"));
-        for ms in [f64::NAN, f64::INFINITY, -1., 0., 250., 500.] {
+        assert!(!desktop_interruption(&format!("{marker}Extra")));
+    }
+
+    #[test]
+    fn pressure_yields_without_rejecting_completed_work() {
+        for goal in [12., 20., 100.] {
+            let mut p = Pressure::default();
+            assert_eq!(p.step(goal, goal).unwrap(), Some(0));
+            for ms in [125., 250., 500., 1508., 30_000.].into_iter().cycle().take(500) {
+                assert_eq!(p.step(ms, goal).unwrap(), Some(2));
+            }
+            assert_eq!(p.step(4., goal).unwrap(), None);
+            assert_eq!(p.step(500., goal).unwrap(), Some(0));
+        }
+        for ms in [f64::NAN, f64::INFINITY, -1., 0.] {
             assert!(Pressure::default().step(ms, 12.).is_err());
         }
     }
@@ -365,7 +498,7 @@ mod tests {
         b.observe(start, 3.);
         assert_eq!(b.paths(100), 2 * start);
         b.observe(2 * start, 90.);
-        assert!(b.paths(100) < start);
+        assert_eq!(b.paths(100), start);
         for bad in [0., -1., f64::NAN, f64::INFINITY] {
             b.observe(start, bad);
             assert_eq!(b.paths(100), 1 << 15);

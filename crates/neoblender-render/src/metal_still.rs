@@ -619,8 +619,12 @@ pub(super) fn trace_rows(width: usize, remaining: usize, samples: usize, budget:
 fn tile_budget_only_raises_with_sustained_headroom() {
     for enabled in [false, true] {
         let mut b = crate::metal_budget::Budget::guarded(131072, enabled);
-        let mut cur = b.after(131072, 1280, 122880, 7.1);
-        assert_eq!(cur, 65536);
+        let probe = b.after(131072, 1280, 122880, 7.1);
+        assert_eq!(probe, 65536);
+        assert_eq!(b.after(probe, 1280, 61440, 7.2), 131072);
+        // A real queue ceiling remains in force after the transient trial.
+        let mut cur = 65536;
+        b.restrict(cur);
         for n in 0..24 {
             assert_eq!(b.after(cur, 1280, if n % 4 == 3 { 1024 } else { 61440 }, 1.2), cur);
         }
@@ -635,7 +639,8 @@ fn tile_budget_only_raises_with_sustained_headroom() {
         assert_eq!(cur, if enabled { 131072 } else { 65536 });
         cur = b.after(cur, 1280, cur, 12.);
         for _ in 0..20 {
-            assert_eq!(b.after(cur, 1280, cur, 1.), cur);
+            cur = b.after(cur, 1280, cur, 1.);
+            assert!(cur <= if enabled { 131072 } else { 65536 });
         }
         assert_eq!(b.after(32768, 1280, 30720, 9.), 32768);
     }
@@ -687,29 +692,36 @@ pub(super) struct Attempt {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct StillPressure {
     monitor: crate::metal_budget::Pressure,
-    cap: Option<usize>,
-    pending: u32,
+    probe: Option<usize>,
+    cooldown: u8,
 }
 
 impl StillPressure {
     pub(super) fn observe(&mut self, times: [f64; 2], soft_ms: f64, work: usize) -> Result<(), String> {
-        if self.monitor.observe(times, soft_ms)? {
-            if work == 0 {
-                self.pending = self.pending.saturating_add(1);
-            } else {
-                self.cap = Some((self.cap.unwrap_or(work).min(work) / 2).max(1));
-            }
-        }
+        let slow = self.monitor.observe(times, soft_ms)?;
+        self.record(slow, work);
         Ok(())
     }
 
-    pub(super) fn bound(&mut self, budget: usize, stride: usize) -> usize {
-        if self.pending != 0 {
-            let paths = self.cap.unwrap_or(budget).min(budget);
-            self.cap = Some(paths.checked_shr(self.pending).unwrap_or(0).max(1));
-            self.pending = 0;
+    // Try one smaller grid. If it is also slow, let the normal predictor
+    // run for a few commands before probing again. In particular, never
+    // halve the probe itself or make its size the scheduler's new ceiling.
+    fn record(&mut self, slow: bool, work: usize) {
+        if work != 0 && self.probe.take().is_some() {
+            self.cooldown = if slow { 8 } else { 0 };
+        } else if self.cooldown != 0 {
+            self.cooldown -= u8::from(work != 0);
+        } else if slow && self.probe.is_none() {
+            self.probe = Some(work);
         }
-        budget.min(self.cap.unwrap_or(budget).max(stride))
+    }
+
+    pub(super) fn bound(&mut self, budget: usize, stride: usize) -> usize {
+        let Some(work) = self.probe.as_mut() else { return budget };
+        if *work == 0 {
+            *work = budget;
+        }
+        budget.min((*work / 2).max(stride.saturating_mul(2)))
     }
 }
 
@@ -1122,6 +1134,22 @@ impl<'a> Passes<'a> {
         Ok(())
     }
 
+    /// A save or restore may touch shared film storage only between
+    /// isolated commands, after the last submitted writer has retired.
+    pub(super) fn can_checkpoint(&self) -> bool {
+        self.limit == 1 && self.checked == self.commands.len()
+    }
+
+    /// Only after a failed, isolated trace has retired. Exclude its invalid
+    /// clock from the successful-command profile, keeping the attempt count.
+    pub(super) fn discard_interrupted(&mut self) -> usize {
+        debug_assert_eq!(self.limit, 1);
+        debug_assert_eq!(self.checked, self.commands.len());
+        self.commands.pop();
+        self.checked = self.commands.len();
+        self.total
+    }
+
     /// A bounded auxiliary tile must retire before the next tile can reuse
     /// its queue or the film. Preserve trace pacing and retained timestamps.
     /// A failed guide must never schedule another attempt on this device.
@@ -1222,7 +1250,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn still_pressure_only_reduces_future_work_and_keeps_complete_rows() {
+    fn still_pressure_probes_once_and_preserves_original_limits() {
         for soft_ms in [GLASS_SOFT_MS, TRACE_SOFT_MS, crate::metal_budget::LIMIT_MS] {
             let mut pressure = StillPressure::default();
             assert_eq!(pressure.bound(65_536, 2048), 65_536);
@@ -1231,11 +1259,22 @@ mod tests {
                 .unwrap();
             assert_eq!(pressure.bound(65_536, 2048), 16_384);
             assert_eq!(pressure.bound(8192, 2048), 8192);
-            assert_eq!(pressure.bound(65_536, 20_000), 20_000);
+            assert_eq!(pressure.bound(65_536, 20_000), 40_000);
             pressure.observe([2., 2.001], soft_ms, 1024).unwrap();
-            assert_eq!(pressure.bound(65_536, 2048), 16_384);
-            pressure.observe([3., 3.11], soft_ms, 12_288).unwrap();
-            assert_eq!(pressure.bound(65_536, 2048), 6144);
+            assert_eq!(pressure.bound(65_536, 2048), 65_536);
+            // A busy desktop can slow even tiny grids. A slow probe must
+            // not cause another cut to that already smaller grid.
+            for i in 0..24 {
+                let work = pressure.bound(65_536, 2048);
+                assert!(matches!(work, 32_768 | 65_536));
+                pressure.record(true, work);
+                if work == 32_768 {
+                    assert_eq!(pressure.bound(65_536, 2048), 65_536);
+                }
+                if i == 0 {
+                    assert_eq!(pressure.bound(65_536, 2048), 32_768);
+                }
+            }
         }
     }
 
@@ -1245,7 +1284,9 @@ mod tests {
         pressure.observe([1., 1.11], 100., 0).unwrap();
         assert_eq!(pressure.bound(8192, 512), 4096);
         assert_eq!(pressure.bound(16384, 512), 4096);
-        for invalid in [[0., 1.], [1., 1.], [2., 1.], [1., f64::NAN], [1., 1.25]] {
+        pressure.observe([1., 1.31], 100., 4096).unwrap();
+        assert_eq!(pressure.bound(8192, 512), 8192);
+        for invalid in [[0., 1.], [1., 1.], [2., 1.], [1., f64::NAN]] {
             assert!(pressure.observe(invalid, 100., 1024).is_err());
         }
     }
@@ -1263,8 +1304,10 @@ mod tests {
             assert!(!queue.must_drain(1));
             assert_eq!(queue.must_drain(3), core);
             let mut isolated = Passes::new(&ordinary, false, false, false);
+            assert!(!isolated.can_checkpoint());
             isolated.isolate();
             assert!(isolated.must_drain(1));
+            assert!(isolated.can_checkpoint());
             let guarded = Passes::new(&ordinary, false, false, true);
             assert!(guarded.must_drain(1));
             assert!(guarded.pacing.is_some());

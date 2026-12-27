@@ -1,5 +1,5 @@
-//! Bound the input to each build before encoding. A completed command's
-//! elapsed time can stop subsequent work, but cannot undo that command.
+//! Bound work before encoding. A slow completion can change the next
+//! submission, never the identity or order of the samples being rendered.
 use super::{MTLAccelerationStructureInstanceDescriptor as Descriptor, Result, Shape};
 use std::{collections::BTreeMap, ops::Range};
 
@@ -27,54 +27,117 @@ pub(super) fn upload_rows(row: usize) -> Result<usize> {
 /// sample lanes and row addresses remain fixed throughout a render.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Throttle {
-    shift: u32,
-    fast: u8,
+    trial: Option<f64>,
+    cooldown: u8,
 }
 
 impl Throttle {
-    pub fn reduce(&mut self) {
-        self.shift = (self.shift + 1).min(31);
-        self.fast = 0;
-    }
-
-    // A stall in preparation must not force single-row, single-stage
-    // submissions for an entire film. Restore one level only after 32
-    // cheap completions. The original per-command limits still apply.
-    pub fn recover(&mut self, ms: f64) {
-        if !self.active() || ms > 6. {
-            self.fast = 0;
+    // One smaller command, never a ratchet. A busy desktop is not
+    // evidence that the next 32 commands must all be tiny.
+    pub fn observe(&mut self, ms: f64, slow: bool) {
+        if let Some(before) = self.trial.take() {
+            if ms >= before {
+                std::thread::yield_now();
+            }
+            self.cooldown = if ms >= before { 6 } else { 2 };
             return;
         }
-        self.fast += 1;
-        if self.fast == 32 {
-            self.shift -= 1;
-            self.fast = 0;
+        self.cooldown = self.cooldown.saturating_sub(1);
+        if slow && self.cooldown == 0 {
+            self.trial = Some(ms);
         }
     }
 
     pub fn active(self) -> bool {
-        self.shift != 0
+        self.trial.is_some()
     }
 
     pub fn flush(self, batch: Batch) -> bool {
-        self.active() && batch.builds != 0
-    }
-
-    pub fn rows(self, requested: u32) -> u32 {
-        (requested >> self.shift).max(1)
+        self.active()
+            && (batch.builds >= BUILDS / 2
+                || batch.scratch >= SCRATCH / 2
+                || batch.triangles * (SEGMENTS / TRIANGLES) + batch.segments >= SEGMENTS / 2)
     }
 
     pub fn strip_rows(self, pitch: usize, height: usize) -> Result<usize> {
-        Ok((upload_rows(pitch)?.min(height) >> self.shift).max(1))
+        let rows = upload_rows(pitch)?.min(height);
+        Ok(if self.active() && rows > 2 {
+            rows.div_ceil(2)
+        } else {
+            rows
+        })
     }
 
-    pub fn stages(self, dense: bool) -> usize {
-        match (dense, self.shift) {
-            (false, 0) => usize::MAX,
-            (false, 1) | (true, 0) => 4,
-            (false, 2) | (true, 1) => 2,
-            _ => 1,
+    pub fn trace(self, rows: u32, steps: usize, dense: bool) -> Work {
+        let stages = if dense { steps.min(4) } else { steps };
+        // Bands owns the row trial. Only split stages when that dimension
+        // has no headroom. A hard one-row queue remains a one-row queue.
+        if self.active() && rows <= 2 {
+            Work {
+                rows,
+                stages: stages.div_ceil(2),
+            }
+        } else {
+            Work { rows, stages }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Work {
+    pub rows: u32,
+    pub stages: usize,
+}
+
+/// A retry belongs to exactly one sample group. Once reconstruction
+/// starts it may have updated persistent pixels, even on command failure.
+pub(super) struct Retry {
+    scratch_only: bool,
+    cap: Option<Work>,
+}
+
+impl Retry {
+    pub fn new(scratch_only: bool) -> Self {
+        Self {
+            scratch_only,
+            cap: None,
+        }
+    }
+
+    pub fn publish(&mut self) {
+        self.scratch_only = false;
+    }
+
+    pub fn interrupt(&mut self, failed: Work) -> Result<Work> {
+        if !self.scratch_only || failed.rows == 0 || failed.stages == 0 {
+            return Err("no clean pre-reconstruction boundary".into());
+        }
+        if self.cap.is_some() {
+            return Err("sample group already retried".into());
+        }
+        let cap = if failed.rows > 2 {
+            Work {
+                rows: failed.rows.div_ceil(2),
+                ..failed
+            }
+        } else if failed.stages > 1 {
+            // Never spread a one-row tail to the rest of the frame.
+            Work {
+                rows: 2,
+                stages: failed.stages.div_ceil(2),
+            }
+        } else {
+            return Err("no smaller safe row or stage batch".into());
+        };
+        self.cap = Some(cap);
+        Ok(cap)
+    }
+
+    pub fn limit(&self, work: Work) -> Work {
+        self.cap.map_or(work, |cap| Work {
+            rows: work.rows.min(cap.rows),
+            stages: work.stages.min(cap.stages),
+        })
     }
 }
 
@@ -235,21 +298,22 @@ mod tests {
         let mut load = Batch::default();
         assert!(!load.push(shape(1024, 0), 64).unwrap());
         assert!(!limit.flush(load));
-        assert_eq!(limit.rows(7), 7);
         assert_eq!(limit.strip_rows(1024, 12).unwrap(), 12);
-        assert_eq!(limit.stages(true), 4);
-        limit.reduce();
+        assert_eq!(limit.trace(7, 13, true), Work { rows: 7, stages: 4 });
+        limit.observe(131., true);
+        assert!(!limit.flush(load));
+        for _ in 1..4 {
+            assert!(!load.push(shape(1024, 0), 64).unwrap());
+        }
         assert!(limit.flush(load));
         assert!(!limit.flush(Batch::default()));
-        assert_eq!(limit.rows(7), 3);
+        assert_eq!(limit.trace(7, 13, true), Work { rows: 7, stages: 4 });
+        assert_eq!(limit.trace(2, 13, true), Work { rows: 2, stages: 2 });
+        assert_eq!(limit.trace(1, 13, false), Work { rows: 1, stages: 7 });
+        assert_eq!(limit.trace(2, 1, false), Work { rows: 2, stages: 1 });
         assert_eq!(limit.strip_rows(1024, 12).unwrap(), 6);
-        assert_eq!(limit.stages(true), 2);
-        assert_eq!(limit.stages(false), 4);
-        for _ in 0..40 {
-            limit.reduce();
-        }
-        assert_eq!(limit.rows(7), 1);
-        assert_eq!(limit.stages(false), 1);
+        assert_eq!(limit.strip_rows(1024, 3).unwrap(), 2);
+        assert_eq!(limit.strip_rows(1024, 2).unwrap(), 2);
         assert_eq!(limit.strip_rows(UPLOAD, 19).unwrap(), 1);
         assert!(limit.strip_rows(UPLOAD + 1, 1).is_err());
         let plan = Meshes::new(&[shape(8193, 0)]).unwrap();
@@ -258,25 +322,91 @@ mod tests {
     }
 
     #[test]
-    fn recovery_requires_a_sustained_run_and_never_exceeds_the_requested_budget() {
+    fn pressure_expires_even_if_every_command_is_busy() {
         let mut t = Throttle::default();
-        t.reduce();
-        t.reduce();
-        for _ in 0..31 {
-            t.recover(1.);
+        t.observe(155., true);
+        assert_eq!(t.trace(2, 8, false).stages, 4);
+        t.observe(155., true);
+        assert_eq!(t.trace(2, 8, false).stages, 8);
+        let mut trials = 0;
+        for _ in 0..40 {
+            let prior = t.active();
+            t.observe(115., true);
+            assert!(!(prior && t.active()));
+            trials += u32::from(t.active());
         }
-        t.recover(7.);
-        for _ in 0..31 {
-            t.recover(1.);
-        }
-        assert_eq!(t.rows(128), 32);
-        t.recover(1.);
-        assert_eq!(t.rows(128), 64);
-        for _ in 0..256 {
-            t.recover(1.);
-        }
+        assert!((4..=7).contains(&trials));
+        let mut t = Throttle::default();
+        t.observe(145., true);
+        t.observe(120., true);
         assert!(!t.active());
-        assert_eq!(t.rows(128), 128);
+    }
+
+    #[test]
+    fn retry_only_once_before_footprint_reconstruction_with_real_headroom() {
+        let failed = Work { rows: 7, stages: 4 };
+        assert!(Retry::new(false).interrupt(failed).is_err());
+        assert!(Retry::new(true).interrupt(Work { rows: 8, stages: 0 }).is_err());
+        let mut film = Retry::new(true);
+        film.publish();
+        assert!(film.interrupt(failed).is_err());
+        let mut retry = Retry::new(true);
+        let cap = retry.interrupt(failed).unwrap();
+        assert_eq!(cap, Work { rows: 4, stages: 4 });
+        assert_eq!(retry.limit(Work { rows: 64, stages: 9 }), cap);
+        assert_eq!(retry.limit(Work { rows: 1, stages: 1 }), Work { rows: 1, stages: 1 });
+        assert!(retry.interrupt(failed).is_err());
+        for rows in 1..=2 {
+            assert!(Retry::new(true).interrupt(Work { rows, stages: 1 }).is_err());
+            let cap = Retry::new(true).interrupt(Work { rows, stages: 3 }).unwrap();
+            assert_eq!(cap, Work { rows: 2, stages: 2 });
+        }
+    }
+
+    #[test]
+    fn retry_rebuilds_every_active_lane_before_one_publish() {
+        // A failure after camera writes or partial visibility must consume
+        // neither another adaptive draw nor another round of accumulation.
+        for fail_after in [1, 5, 9, 15] {
+            let mut retry = Retry::new(true);
+            let mut counts = [4, 0, 8, 4, 4, 0, 4, 8];
+            let mut film = [0; 8];
+            let mut scratch = [0; 8];
+            let mut fail = Some(fail_after);
+            'attempt: loop {
+                let cap = retry.limit(Work { rows: 4, stages: 1 });
+                let mut done = 0;
+                for phase in 0..=1 {
+                    for start in (0..8).step_by(cap.rows as usize) {
+                        for p in start..(start + cap.rows as usize).min(8) {
+                            if counts[p] != 0 {
+                                if phase == 0 {
+                                    scratch[p] = counts[p];
+                                } else {
+                                    scratch[p] += 1;
+                                }
+                            }
+                            done += 1;
+                            if fail == Some(done) {
+                                retry.interrupt(cap).unwrap();
+                                fail = None;
+                                continue 'attempt;
+                            }
+                        }
+                    }
+                }
+                retry.publish();
+                for p in 0..8 {
+                    if counts[p] != 0 {
+                        counts[p] += 4;
+                        film[p] += scratch[p];
+                    }
+                }
+                break;
+            }
+            assert_eq!(counts, [8, 0, 12, 8, 8, 0, 8, 12]);
+            assert_eq!(film, [5, 0, 9, 5, 5, 0, 5, 9]);
+        }
     }
 
     #[test]
@@ -291,7 +421,7 @@ mod tests {
                 spans.extend(y..y + n);
                 y += n;
                 if y <= 3 * (UPLOAD / pitch) {
-                    limit.reduce();
+                    limit.observe(120., true);
                 }
             }
             assert!(spans.into_iter().eq(0..height));
