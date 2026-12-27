@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 
 import reuse_controls as rc
 from reuse_controls import CONTEXT, p, s
@@ -34,6 +35,8 @@ def options(argv=None):
     cli.add_argument("--source", type=Path, default=SOURCE, help="sealed work-cbc69aa5 directory")
     cli.add_argument("--inputs", type=Path, default=INPUTS, help="registered blas-probe directory")
     cli.add_argument("--spp", type=int, choices=(16, 96), default=16)
+    cli.add_argument("--finish-by", type=int, help="optional earlier worker cutoff (Unix seconds)")
+    cli.add_argument("--wait-free", type=int, default=0, help="wait outside FIFO for other active workers, in seconds")
     cli.add_argument("--offline", action="store_true", help="verify the setup without taking a ticket")
     cli.set_defaults(scene="monster")
     return cli.parse_args(argv)
@@ -253,6 +256,17 @@ def prepare(opt, scratch):
     return ctx, report, job
 
 
+def shorten(ticket, deadline):
+    if deadline is None:
+        return
+    # Never extend the ordinary FIFO deadline, even if admission took
+    # longer than the worker allowance. Keep six seconds for cleanup.
+    remaining = deadline - time.time() - 6
+    check(remaining > 0, "capture deadline passed before first command")
+    ticket.stop = min(ticket.stop, time.monotonic() + remaining)
+    ticket.meta["earlier_deadline"] = deadline
+
+
 def capture(ctx, out, job, report):
     scratch = Path(job["out"])
     settings = report["settings"]
@@ -261,6 +275,7 @@ def capture(ctx, out, job, report):
     done = False
     try:
         with queue.take(LABEL) as ticket:
+            shorten(ticket, report.get("finish_by"))
             with s.Monitor(monitor, interval=.15):
                 binary = scratch / "artifacts/candidate/instanced"
                 check(digest(binary) == report["binary"]["sha256"] and digest(p.BLENDER) == settings["blender_sha256"]
@@ -319,6 +334,28 @@ def validate_frame(out, report, log, post, control):
     report.update(status="captured", sampling=info, trace_peak_ms=peak, actual_mean_spp=info["means"][0])
 
 
+def wait_free(path, seconds):
+    """Stage inputs before waiting. Take no ticket until the public check is clear.
+    Queue.take independently checks admission again after acquiring the lock.
+    """
+    if not seconds:
+        return
+    check(0 < seconds <= 3600, "out of range")
+    lease = p.studio_fifo(CONTEXT)
+    end = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < end:
+        p.check_space(path)
+        active = lease.competitors()
+        if last != active:
+            print(time.strftime("%T"), "before FIFO", active, flush=True)
+            last = active
+        if not active:
+            return
+        time.sleep(.25)
+    raise TimeoutError("no admission, no ticket requested")
+
+
 def run(opt):
     out = opt.batch / opt.side
     check(opt.batch.is_absolute() and out.resolve() == out and not out.exists()
@@ -333,6 +370,10 @@ def run(opt):
         if opt.offline:
             print(opt.side, opt.spp, "preflight only", report.get("binary"), flush=True)
             return
+        wait_free(parent, getattr(opt, "wait_free", 0))
+        if getattr(opt, "finish_by", None) is not None:
+            report["finish_by"] = opt.finish_by
+            check(time.time()+6 < opt.finish_by, "deadline before FIFO")
         out.mkdir(parents=True, exist_ok=False)
         write(out / "summary.json", report)
         try:

@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from monster_pair import GPU, INPUTS, SOURCE, observe
+from monster_pair import GPU, INPUTS, SOURCE, observe, wait_free, shorten
 import reuse_controls as rc
 from reuse_controls import CONTEXT, PHONE, p, prod, s
 from plan import check, data, digest, write
@@ -29,6 +29,8 @@ def options(argv=None):
     cli.add_argument("--batch", type=Path, required=True)
     cli.add_argument("--artifacts", type=Path, help="absolute path to metal-pair")
     cli.add_argument("--spp", type=int, default=16, choices=(16, 96))
+    cli.add_argument("--finish-by", type=int, help="optional earlier worker cutoff (Unix seconds)")
+    cli.add_argument("--wait-free", type=int, default=0, help="wait outside FIFO for other active workers, in seconds")
     cli.add_argument("--offline", action="store_true")
     opt = cli.parse_args(argv)
     if opt.scene == "phone":
@@ -122,6 +124,7 @@ class CaptureQueue(p.CheckedQueue):
         done = False
         try:
             with super().take(label) as t:
+                shorten(t, r.get("finish_by"))
                 with nullcontext() if display else s.Monitor(track, interval=.15):
                     yield OneShot(t, tag)
                     done = True
@@ -348,6 +351,8 @@ def main(argv=None):
         out.mkdir(parents=True, exist_ok=False)
         try:
             ctx = prepare(opt, out, Path(tmp), report)
+            wait_free(out, getattr(opt, "wait_free", 0))
+            report["finish_by"] = getattr(opt, "finish_by", None)
             capture(ctx, out, report)
         except BaseException as exc:
             report.update(status="stopped", error=str(exc), stop=rc.stopped(out, exc))

@@ -19,6 +19,20 @@ NB_REVIEW_AUDIT slow=1
 
 
 class Audit(unittest.TestCase):
+    def test_staging_never_takes_a_place_or_extends_a_lease(self):
+        with patch.object(pair.p, "studio_fifo") as api, patch.object(pair.p, "check_space"), patch.object(pair.time, "sleep"):
+            api.return_value.competitors.side_effect = [[(420, "Blender")], []]
+            pair.wait_free(Path("."), 4)
+            api.return_value.Queue.assert_not_called()
+        with patch.object(pair.time, "time", return_value=100), patch.object(pair.time, "monotonic", return_value=20):
+            t = SimpleNamespace(stop=584, meta={})
+            pair.shorten(t, 2000)
+            self.assertEqual(t.stop, 584)
+            pair.shorten(t, 140)
+            self.assertEqual(t.stop, 54)
+            with self.assertRaises(ValueError):
+                pair.shorten(t, 105)
+
     def test_observation_is_not_a_time_limit(self):
         result = pair.observe(LOG)
         self.assertEqual(result["peak_ms"], 303)
