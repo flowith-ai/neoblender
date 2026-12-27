@@ -72,14 +72,14 @@ An exploratory run compared NeoBlender 16 High with Cycles 12 High on the next f
 
 ## Scripts and geometry
 
-| Script | Neo | Blender fresh / warm | Ratio |
-|:--|--:|--:|--:|
-| [Five-hole plate](inputs/hs01_plate_holes.py) | **48.5** | 764.6 / 220.6 | 15.75× |
-| [Snowman](inputs/sc05_snowman.py) | **48.0** | 608.4 / 59.1 | 12.67× |
-| [Product setup](inputs/ml01_product_shot.py) | 47.7 | 589.2 / **38.6** | 12.35× |
-| [Aligned shelves](inputs/sc02_shelf_align.py) | 47.8 | 579.3 / **32.1** | 12.13× |
-| [Beveled block](inputs/hs02_rounded_block.py) | 46.4 | 575.7 / **28.3** | 12.40× |
-| [Cube](inputs/cube.py) | 46.1 | 574.1 / **27.3** | 12.45× |
+| Script and speedup | Neo | Blender fresh / warm |
+|:--|--:|--:|
+| [Five-hole plate](inputs/hs01_plate_holes.py) · 15.75× | **48.5** | 764.6 / 220.6 |
+| [Snowman](inputs/sc05_snowman.py) · 12.67× | **48.0** | 608.4 / 59.1 |
+| [Product setup](inputs/ml01_product_shot.py) · 12.35× | 47.7 | 589.2 / **38.6** |
+| [Aligned shelves](inputs/sc02_shelf_align.py) · 12.13× | 47.8 | 579.3 / **32.1** |
+| [Beveled block](inputs/hs02_rounded_block.py) · 12.40× | 46.4 | 575.7 / **28.3** |
+| [Cube](inputs/cube.py) · 12.45× | 46.1 | 574.1 / **27.3** |
 
 Times are in milliseconds. The ratio compares fresh launches. Each script resets the scene and writes `output.glb`. Each job ran six times with `--native-only` and three times in a fresh background Blender. The order alternated. Three other Blender processes each ran three rounds. The in-process timer included script loading, reset, modeling and export. We discarded each process’s warm-up round. Fresh-process times include startup with normal OS file caching.
 

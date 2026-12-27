@@ -6,7 +6,7 @@
 
 ## 跑分
 
-2026 年 12 月 21 日，Mac mini M4 Pro，Metal 对 Metal。以下是旧版 `9ef956ac` 的热帧结果，和上面的 CPU 计时分开看。
+2026 年 12 月 21 日，Mac mini M4 Pro，Metal 对 Metal。以下为旧版 `9ef956ac` 的热帧结果。档案中的“同画质”指通过表内的图像误差门槛。两边采用相同采样设置的对照见[独立 CPU 测试](../../benchmarks/2026-12-27/README.zh-CN.md)。
 
 | 场景组 | 结果 |
 |:--|:--|

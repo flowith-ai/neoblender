@@ -104,21 +104,21 @@ We ran **137 processes** on one 64 GB Mac mini M4 Pro. The tests compare [NeoBle
 **[Compare at 3× or 6×](docs/benchmarks/2026-12-27/compare.html)** · After cloning, open `docs/benchmarks/2026-12-27/compare.html` locally and drag the divider. GitHub shows the HTML source.
 
 <table>
-  <tr><th width="50%">NeoBlender · CPU</th><th width="50%">Cycles · CPU</th></tr>
+  <tr><th width="50%">NeoBlender</th><th width="50%">Cycles</th></tr>
   <tr><td colspan="2" align="center"><b>Amber · F20</b> &nbsp; · &nbsp; 1.55×</td></tr>
   <tr>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/amber-n128.png"><img src="docs/benchmarks/2026-12-27/images/amber-n128.png" width="100%" alt="NeoBlender · Silver camera, leather grain and lens reflections"></a><br><b>17.78 s</b> · 528 MiB</td>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/amber-c128.png"><img src="docs/benchmarks/2026-12-27/images/amber-c128.png" width="100%" alt="Cycles · Silver camera, leather grain and lens reflections"></a><br><b>27.50 s</b> · 1,072 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/amber-n128.png"><img src="docs/benchmarks/2026-12-27/images/amber-n128.png" width="100%" alt="NeoBlender · Silver camera, leather grain and lens reflections"></a><br><b>17.78 s</b><br>528 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/amber-c128.png"><img src="docs/benchmarks/2026-12-27/images/amber-c128.png" width="100%" alt="Cycles · Silver camera, leather grain and lens reflections"></a><br><b>27.50 s</b><br>1,072 MiB</td>
   </tr>
   <tr><td colspan="2" align="center"><b>Zephyr · F20</b> &nbsp; · &nbsp; 1.61×</td></tr>
   <tr>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/zephyr-n128.png"><img src="docs/benchmarks/2026-12-27/images/zephyr-n128.png" width="100%" alt="NeoBlender · Gold grille and orange fan blades"></a><br><b>13.23 s</b> · 528 MiB</td>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/zephyr-c128.png"><img src="docs/benchmarks/2026-12-27/images/zephyr-c128.png" width="100%" alt="Cycles · Gold grille and orange fan blades"></a><br><b>21.25 s</b> · 1,062 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/zephyr-n128.png"><img src="docs/benchmarks/2026-12-27/images/zephyr-n128.png" width="100%" alt="NeoBlender · Gold grille and orange fan blades"></a><br><b>13.23 s</b><br>528 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/zephyr-c128.png"><img src="docs/benchmarks/2026-12-27/images/zephyr-c128.png" width="100%" alt="Cycles · Gold grille and orange fan blades"></a><br><b>21.25 s</b><br>1,062 MiB</td>
   </tr>
   <tr><td colspan="2" align="center"><b>Relay · F30</b> &nbsp; · &nbsp; 1.79×</td></tr>
   <tr>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/relay-n128.png"><img src="docs/benchmarks/2026-12-27/images/relay-n128.png" width="100%" alt="NeoBlender · Silver dial in focus between two soft colored dials"></a><br><b>13.43 s</b> · 531 MiB</td>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/relay-c128.png"><img src="docs/benchmarks/2026-12-27/images/relay-c128.png" width="100%" alt="Cycles · Silver dial in focus between two soft colored dials"></a><br><b>24.06 s</b> · 1,070 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/relay-n128.png"><img src="docs/benchmarks/2026-12-27/images/relay-n128.png" width="100%" alt="NeoBlender · Silver dial in focus between two soft colored dials"></a><br><b>13.43 s</b><br>531 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/relay-c128.png"><img src="docs/benchmarks/2026-12-27/images/relay-c128.png" width="100%" alt="Cycles · Silver dial in focus between two soft colored dials"></a><br><b>24.06 s</b><br>1,070 MiB</td>
   </tr>
 </table>
 
@@ -146,14 +146,14 @@ Cycles loaded an already converted `.blend`. NeoBlender loaded the `.nb` source.
 
 The **same six Python files** ran through `neoblender bpy --native-only` and Blender’s Python runtime. Times are in **milliseconds**. Blender’s two numbers show a fresh launch and the script alone in a resident process. The ratio compares fresh launches. Bold marks the fastest way to run each job.
 
-| Script | Neo | Blender fresh / warm | Ratio |
-|:--|--:|--:|--:|
-| [Five-hole plate](docs/benchmarks/2026-12-27/inputs/hs01_plate_holes.py) | **48.5** | 764.6 / 220.6 | 15.75× |
-| [Snowman](docs/benchmarks/2026-12-27/inputs/sc05_snowman.py) | **48.0** | 608.4 / 59.1 | 12.67× |
-| [Product setup](docs/benchmarks/2026-12-27/inputs/ml01_product_shot.py) | 47.7 | 589.2 / **38.6** | 12.35× |
-| [Aligned shelves](docs/benchmarks/2026-12-27/inputs/sc02_shelf_align.py) | 47.8 | 579.3 / **32.1** | 12.13× |
-| [Beveled block](docs/benchmarks/2026-12-27/inputs/hs02_rounded_block.py) | 46.4 | 575.7 / **28.3** | 12.40× |
-| [Cube](docs/benchmarks/2026-12-27/inputs/cube.py) | 46.1 | 574.1 / **27.3** | 12.45× |
+| Script and speedup | Neo | Blender fresh / warm |
+|:--|--:|--:|
+| [Five-hole plate](docs/benchmarks/2026-12-27/inputs/hs01_plate_holes.py) · 15.75× | **48.5** | 764.6 / 220.6 |
+| [Snowman](docs/benchmarks/2026-12-27/inputs/sc05_snowman.py) · 12.67× | **48.0** | 608.4 / 59.1 |
+| [Product setup](docs/benchmarks/2026-12-27/inputs/ml01_product_shot.py) · 12.35× | 47.7 | 589.2 / **38.6** |
+| [Aligned shelves](docs/benchmarks/2026-12-27/inputs/sc02_shelf_align.py) · 12.13× | 47.8 | 579.3 / **32.1** |
+| [Beveled block](docs/benchmarks/2026-12-27/inputs/hs02_rounded_block.py) · 12.40× | 46.4 | 575.7 / **28.3** |
+| [Cube](docs/benchmarks/2026-12-27/inputs/cube.py) · 12.45× | 46.1 | 574.1 / **27.3** |
 
 A queue that launches Blender per task pays for startup every time. If Blender is already open, a simple cube is quicker there. For the five Boolean cuts, NeoBlender still took **48.5 ms vs 220.6 ms** in a warm Blender.
 

@@ -104,21 +104,21 @@ neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb
 **[放大 3 倍或 6 倍看细节](docs/benchmarks/2026-12-27/compare.html)** · 克隆仓库后在本地打开 `docs/benchmarks/2026-12-27/compare.html`，拖动分界线切换。GitHub 网页上显示的是 HTML 源码。
 
 <table>
-  <tr><th width="50%">NeoBlender · CPU</th><th width="50%">Cycles · CPU</th></tr>
+  <tr><th width="50%">NeoBlender</th><th width="50%">Cycles</th></tr>
   <tr><td colspan="2" align="center"><b>Amber · 第 20 帧</b> &nbsp; · &nbsp; 1.55×</td></tr>
   <tr>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/amber-n128.png"><img src="docs/benchmarks/2026-12-27/images/amber-n128.png" width="100%" alt="NeoBlender · 相机的银色机身、皮纹与镜片反光"></a><br><b>17.78 s</b> · 528 MiB</td>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/amber-c128.png"><img src="docs/benchmarks/2026-12-27/images/amber-c128.png" width="100%" alt="Cycles · 相机的银色机身、皮纹与镜片反光"></a><br><b>27.50 s</b> · 1,072 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/amber-n128.png"><img src="docs/benchmarks/2026-12-27/images/amber-n128.png" width="100%" alt="NeoBlender · 相机的银色机身、皮纹与镜片反光"></a><br><b>17.78 s</b><br>528 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/amber-c128.png"><img src="docs/benchmarks/2026-12-27/images/amber-c128.png" width="100%" alt="Cycles · 相机的银色机身、皮纹与镜片反光"></a><br><b>27.50 s</b><br>1,072 MiB</td>
   </tr>
   <tr><td colspan="2" align="center"><b>Zephyr · 第 20 帧</b> &nbsp; · &nbsp; 1.61×</td></tr>
   <tr>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/zephyr-n128.png"><img src="docs/benchmarks/2026-12-27/images/zephyr-n128.png" width="100%" alt="NeoBlender · 风扇的黄铜网罩与橙色叶片"></a><br><b>13.23 s</b> · 528 MiB</td>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/zephyr-c128.png"><img src="docs/benchmarks/2026-12-27/images/zephyr-c128.png" width="100%" alt="Cycles · 风扇的黄铜网罩与橙色叶片"></a><br><b>21.25 s</b> · 1,062 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/zephyr-n128.png"><img src="docs/benchmarks/2026-12-27/images/zephyr-n128.png" width="100%" alt="NeoBlender · 风扇的黄铜网罩与橙色叶片"></a><br><b>13.23 s</b><br>528 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/zephyr-c128.png"><img src="docs/benchmarks/2026-12-27/images/zephyr-c128.png" width="100%" alt="Cycles · 风扇的黄铜网罩与橙色叶片"></a><br><b>21.25 s</b><br>1,062 MiB</td>
   </tr>
   <tr><td colspan="2" align="center"><b>Relay · 第 30 帧</b> &nbsp; · &nbsp; 1.79×</td></tr>
   <tr>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/relay-n128.png"><img src="docs/benchmarks/2026-12-27/images/relay-n128.png" width="100%" alt="NeoBlender · 银色旋钮对焦，橙色和青色旋钮虚焦"></a><br><b>13.43 s</b> · 531 MiB</td>
-    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/relay-c128.png"><img src="docs/benchmarks/2026-12-27/images/relay-c128.png" width="100%" alt="Cycles · 银色旋钮对焦，橙色和青色旋钮虚焦"></a><br><b>24.06 s</b> · 1,070 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/relay-n128.png"><img src="docs/benchmarks/2026-12-27/images/relay-n128.png" width="100%" alt="NeoBlender · 银色旋钮对焦，橙色和青色旋钮虚焦"></a><br><b>13.43 s</b><br>531 MiB</td>
+    <td align="center" width="50%"><a href="docs/benchmarks/2026-12-27/images/relay-c128.png"><img src="docs/benchmarks/2026-12-27/images/relay-c128.png" width="100%" alt="Cycles · 银色旋钮对焦，橙色和青色旋钮虚焦"></a><br><b>24.06 s</b><br>1,070 MiB</td>
   </tr>
 </table>
 
@@ -146,14 +146,14 @@ Cycles 读取预先转换好的 `.blend`，NeoBlender 直接读取 `.nb`。转�
 
 让 `neoblender bpy --native-only` 和 Blender 分别执行**同样的六份 Python 脚本**。用时单位为**毫秒**，Blender 的两项依次为新启进程和常驻进程内运行脚本的耗时。速度比只比较双方都新启进程的情况。每行最快的用时加粗。
 
-| 脚本 | Neo | Blender 新启 / 常驻 | 速度比 |
-|:--|--:|--:|--:|
-| [五孔板](docs/benchmarks/2026-12-27/inputs/hs01_plate_holes.py) | **48.5** | 764.6 / 220.6 | 15.75× |
-| [雪人](docs/benchmarks/2026-12-27/inputs/sc05_snowman.py) | **48.0** | 608.4 / 59.1 | 12.67× |
-| [产品布景](docs/benchmarks/2026-12-27/inputs/ml01_product_shot.py) | 47.7 | 589.2 / **38.6** | 12.35× |
-| [置物架](docs/benchmarks/2026-12-27/inputs/sc02_shelf_align.py) | 47.8 | 579.3 / **32.1** | 12.13× |
-| [倒角块](docs/benchmarks/2026-12-27/inputs/hs02_rounded_block.py) | 46.4 | 575.7 / **28.3** | 12.40× |
-| [立方体](docs/benchmarks/2026-12-27/inputs/cube.py) | 46.1 | 574.1 / **27.3** | 12.45× |
+| 脚本和速度比 | Neo | Blender 新启 / 常驻 |
+|:--|--:|--:|
+| [五孔板](docs/benchmarks/2026-12-27/inputs/hs01_plate_holes.py) · 15.75× | **48.5** | 764.6 / 220.6 |
+| [雪人](docs/benchmarks/2026-12-27/inputs/sc05_snowman.py) · 12.67× | **48.0** | 608.4 / 59.1 |
+| [产品布景](docs/benchmarks/2026-12-27/inputs/ml01_product_shot.py) · 12.35× | 47.7 | 589.2 / **38.6** |
+| [置物架](docs/benchmarks/2026-12-27/inputs/sc02_shelf_align.py) · 12.13× | 47.8 | 579.3 / **32.1** |
+| [倒角块](docs/benchmarks/2026-12-27/inputs/hs02_rounded_block.py) · 12.40× | 46.4 | 575.7 / **28.3** |
+| [立方体](docs/benchmarks/2026-12-27/inputs/cube.py) · 12.45× | 46.1 | 574.1 / **27.3** |
 
 如果每个任务都要启动一次 Blender，短脚本花在启动上的时间尤其多。如果 Blender 已经开着，直接在里面做立方体更快。碰到五次布尔切孔，NeoBlender 仍然只用 **48.5 毫秒**，常驻 Blender 需要 **220.6 毫秒**。
 

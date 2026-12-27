@@ -6,7 +6,7 @@ These historical comparisons use different renderer versions, devices and sampli
 
 ## Benchmarks
 
-December 21, 2026 · Mac mini M4 Pro · Metal on both sides. These are warm frames from build `9ef956ac`. The CPU measurements above use a different build and protocol.
+December 21, 2026 · Mac mini M4 Pro · Metal on both sides. These are warm frames from build `9ef956ac`. In this archive, “equal quality” means that a render met the image thresholds in the table. Compare the [separate CPU tests](../../benchmarks/2026-12-27/README.md) for matched sampling settings.
 
 | Suite | Result |
 |:--|:--|
