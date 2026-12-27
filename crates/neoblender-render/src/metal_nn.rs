@@ -597,8 +597,6 @@ pub(crate) struct Inputs<'a> {
 struct Enc<'a> {
     enc: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     net: &'a Net,
-    /// `HB_NN_PROFILE`: every dispatch in its own command buffer, timed separately
-    profile: Option<std::cell::RefCell<Vec<(usize, Retained<CmdBuf>)>>>,
 }
 
 impl Enc<'_> {
@@ -610,12 +608,7 @@ impl Enc<'_> {
         groups: (usize, usize, usize),
         threads: (usize, usize),
     ) {
-        let own = self.profile.as_ref().map(|_| {
-            let cb = self.net.queue.commandBuffer().expect("command buffer");
-            let e = cb.computeCommandEncoder().expect("encoder");
-            (cb, e)
-        });
-        let e = own.as_ref().map(|o| &o.1).unwrap_or(&self.enc);
+        let e = &self.enc;
         e.setComputePipelineState(&self.net.psos[pso]);
         unsafe {
             for &(b, off, i) in bufs {
@@ -637,11 +630,6 @@ impl Enc<'_> {
                 depth: 1,
             },
         );
-        if let (Some((cb, e)), Some(p)) = (own, &self.profile) {
-            e.endEncoding();
-            cb.commit();
-            p.borrow_mut().push((pso, cb));
-        }
     }
 
     fn filter_glints(
@@ -663,24 +651,16 @@ impl Enc<'_> {
 
     fn finish(self) {
         self.enc.endEncoding();
-        if let Some(p) = self.profile {
-            let v = p.into_inner();
-            let mut tot = 0.0;
-            for (pso, cb) in &v {
-                cb.waitUntilCompleted();
-                let ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
-                tot += ms;
-                let name = ["ae_bins", "ae_reduce", "input_process"]
-                    .iter()
-                    .chain(CONV_KERNELS.iter())
-                    .chain(["smooth_glints"].iter())
-                    .nth(*pso)
-                    .unwrap();
-                eprintln!("  {name:<18} {ms:7.3} ms");
-            }
-            eprintln!("  {:<18} {tot:7.3} ms", "sum");
-        }
     }
+}
+
+// Per-layer profiling used to submit work independently of the plan's
+// zero-fill and completion fence. Even a value of "0" enabled this mode.
+fn check_profile(value: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    if value.is_some() {
+        return Err("Metal NN per-layer profiling is unsupported, unset NB_NN_PROFILE and HB_NN_PROFILE".into());
+    }
+    Ok(())
 }
 
 fn as_bytes<T: Copy>(v: &T) -> &[u8] {
@@ -692,12 +672,16 @@ fn as_bytes<T: Copy>(v: &T) -> &[u8] {
 // skip connections, padded borders and activation buffers. Encode every
 // stage before committing anything, so a failed encoder cannot leave an
 // in-flight writer to a plan that the caller is about to release.
-struct FilterCommands(Vec<Retained<CmdBuf>>);
+struct FilterCommands {
+    stages: Vec<Retained<CmdBuf>>,
+    // Waiting for the pixels and returning the plan to the cache both need
+    // the same verdict. Observe each physical submission exactly once.
+    completion: std::cell::OnceCell<Result<(f64, f64), String>>,
+}
 
 impl FilterCommands {
     fn new(queue: &Queue) -> Result<Self, String> {
-        let paced = neoblender_ir::envvar::var("CORE_PACED").as_deref() == Ok("1")
-            && neoblender_ir::envvar::var_os("NN_PROFILE").is_none();
+        let paced = neoblender_ir::envvar::var("CORE_PACED").as_deref() == Ok("1");
         Self::allocate(queue, paced)
     }
 
@@ -711,37 +695,41 @@ impl FilterCommands {
             }
             buffers.push(cb);
         }
-        Ok(Self(buffers))
+        Ok(Self {
+            stages: buffers,
+            completion: std::cell::OnceCell::new(),
+        })
     }
 
     fn first(&self) -> &CmdBuf {
-        &self.0[0]
+        &self.stages[0]
     }
 
     fn last(&self) -> &CmdBuf {
-        self.0.last().unwrap()
+        self.stages.last().unwrap()
     }
 
     fn commit(&self) {
-        for cb in &self.0 {
+        for cb in &self.stages {
             cb.commit();
         }
     }
 
     fn completed(&self) -> bool {
-        self.last().waitUntilCompleted();
-        self.0.iter().all(|cb| cb.status() == MTLCommandBufferStatus::Completed)
+        self.span().is_ok()
+    }
+
+    fn span(&self) -> &Result<(f64, f64), String> {
+        self.completion
+            .get_or_init(|| checked_span(self.stages.iter().map(|cb| wait_command(cb))))
     }
 
     // Preserve the existing end-to-end GPU span, including any gap between
     // layers. Never accept a failed intermediate buffer even if post finished.
     fn interval(&self, previous_end: f64) -> Result<(f64, f64), String> {
-        self.last().waitUntilCompleted();
-        for cb in &self.0 {
-            check(cb)?;
-        }
-        let begin = self.first().GPUStartTime().max(previous_end);
-        Ok((begin, self.last().GPUEndTime().max(begin)))
+        let (start, end) = self.span().clone()?;
+        let begin = start.max(previous_end);
+        Ok((begin, end.max(begin)))
     }
 }
 
@@ -774,11 +762,9 @@ impl Net {
             blit.endEncoding();
             // Only a successfully completed command establishes zero borders.
         }
-        let profile = neoblender_ir::envvar::var_os("NN_PROFILE").map(|_| std::cell::RefCell::new(Vec::new()));
         let mut enc = Enc {
             enc: cb.computeCommandEncoder().ok_or("compute encoder")?,
             net: self,
-            profile,
         };
         let (w, h) = (plan.w, plan.h);
         let (nw, nh) = plan.lv[0];
@@ -830,9 +816,11 @@ impl Net {
         );
 
         let boundary = |enc: &mut Enc<'_>, stage: usize| -> Result<(), String> {
-            if commands.0.len() > 1 {
+            if commands.stages.len() > 1 {
                 enc.enc.endEncoding();
-                enc.enc = commands.0[stage].computeCommandEncoder().ok_or("NN stage encoder")?;
+                enc.enc = commands.stages[stage]
+                    .computeCommandEncoder()
+                    .ok_or("NN stage encoder")?;
             }
             Ok(())
         };
@@ -955,17 +943,49 @@ pub(crate) fn prewarm() -> Result<f64, String> {
     net().map(|n| n.init_ms)
 }
 
-fn check(cb: &CmdBuf) -> Result<f64, String> {
+type Completion = (MTLCommandBufferStatus, [f64; 2], Option<String>);
+
+fn wait_command(cb: &CmdBuf) -> Completion {
     cb.waitUntilCompleted();
-    if cb.status() == MTLCommandBufferStatus::Error {
-        return Err(format!(
-            "Metal NN failed: {}",
-            cb.error()
-                .map(|e| e.localizedDescription().to_string())
-                .unwrap_or_default()
-        ));
+    let status = cb.status();
+    if status == MTLCommandBufferStatus::Completed {
+        (status, [cb.GPUStartTime(), cb.GPUEndTime()], None)
+    } else {
+        (
+            status,
+            [0.; 2],
+            cb.error().map(|e| e.localizedDescription().to_string()),
+        )
     }
-    Ok((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+}
+
+fn checked_span(commands: impl IntoIterator<Item = Completion>) -> Result<(f64, f64), String> {
+    let mut pressure = crate::metal_budget::Pressure::default();
+    let mut start = None;
+    let mut end = 0.;
+    let mut failure = None;
+    // All stages are already committed. Drain the queue even after a fault
+    // so that the plan can never be recycled with writers still in flight.
+    for (index, (status, times, error)) in commands.into_iter().enumerate() {
+        let result = if status == MTLCommandBufferStatus::Completed {
+            pressure.observe(times, crate::metal_budget::LIMIT_MS)
+        } else {
+            Err(error.unwrap_or_else(|| format!("status {status:?}")))
+        };
+        if let Err(reason) = result {
+            failure.get_or_insert_with(|| format!("Metal NN command {} failed: {reason}", index + 1));
+        }
+        start.get_or_insert(times[0]);
+        end = times[1];
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let start = start.ok_or("missing Metal NN command")?;
+    if end <= start {
+        return Err("invalid Metal NN command span".into());
+    }
+    Ok((start, end))
 }
 
 fn read_rgb(b: &ProtocolObject<dyn MTLBuffer>, n: usize) -> Vec<[f32; 3]> {
@@ -993,6 +1013,7 @@ pub(crate) fn denoise_scaled(
     normal: &[[f32; 3]],
     scale: Option<f32>,
 ) -> Result<(Vec<[f32; 3]>, f64, f32), String> {
+    check_profile(neoblender_ir::envvar::var_os("NN_PROFILE").as_deref())?;
     let n = w * h;
     if n == 0 || color.len() != n || albedo.len() != n || normal.len() != n {
         return Err("bad input size".into());
@@ -1037,6 +1058,7 @@ fn read_scale(plan: &Plan) -> f32 {
 /// Encode the denoiser behind the work already committed to the shared queue (the tracer's), reading the
 /// tracer's accumulation buffers directly (no CPU round trip). `Pending::wait` returns the image.
 pub(crate) fn submit(w: usize, h: usize, inputs: &Inputs) -> Result<Pending, String> {
+    check_profile(neoblender_ir::envvar::var_os("NN_PROFILE").as_deref())?;
     let net = net()?;
     let mut plans = lock_plan(net, w, h)?;
     let cb = FilterCommands::new(net.queue)?;
@@ -1220,6 +1242,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn still_nn_rejects_per_layer_profile_even_when_set_to_zero() {
+        assert!(check_profile(None).is_ok());
+        for value in ["", "0", "1", "false"] {
+            let message = check_profile(Some(std::ffi::OsStr::new(value))).unwrap_err();
+            assert!(message.contains("NN_PROFILE"));
+        }
+    }
+
+    #[test]
+    fn still_nn_checks_each_physical_command_and_drains_failed_batches() {
+        use objc2_metal::MTLCommandBufferStatus as Status;
+        for count in [1, 7] {
+            let commands = (0..count)
+                .map(|i| {
+                    let start = 1. + i as f64 * 0.01;
+                    (Status::Completed, [start, start + 0.005], None)
+                })
+                .collect::<Vec<_>>();
+            let span = checked_span(commands.clone()).unwrap();
+            assert_eq!(span, (1., commands.last().unwrap().1[1]));
+            for index in 0..count {
+                for (status, times, error) in [
+                    (Status::Scheduled, [1., 1.01], None),
+                    (Status::Error, [0., 0.], Some("device lost".to_owned())),
+                    (Status::Completed, [0., 1.], None),
+                    (Status::Completed, [1., 1.], None),
+                    (Status::Completed, [2., 1.], None),
+                    (Status::Completed, [f64::NAN, 1.], None),
+                    (Status::Completed, [1., f64::INFINITY], None),
+                ] {
+                    let mut sample = commands.clone();
+                    sample[index] = (status, times, error.clone());
+                    let mut retired = 0;
+                    let message = checked_span(sample.into_iter().inspect(|_| retired += 1)).unwrap_err();
+                    assert_eq!(retired, count);
+                    assert!(message.contains(&format!("command {}", index + 1)));
+                    if let Some(error) = error {
+                        assert!(message.contains(&error));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn animation_limit_applies_to_pixels_not_either_axis() {
         assert!(check_animation_size(4320, 1080).is_ok());
         assert!(check_animation_size(2160, 2160).is_ok());
@@ -1324,7 +1391,6 @@ mod tests {
         let enc = Enc {
             enc: cb.computeCommandEncoder().unwrap(),
             net,
-            profile: None,
         };
         let ip = InParams {
             w: w as i32,
@@ -1339,7 +1405,7 @@ mod tests {
         enc.filter_glints(&input, &sums, &normals, &output, &ip);
         enc.finish();
         cb.commit();
-        check(&cb).unwrap();
+        checked_span([wait_command(&cb)]).unwrap();
         let filtered = read_rgb(&output, w * h);
         for y in 0..h {
             let i = y * w;

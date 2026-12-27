@@ -1,7 +1,7 @@
 // Run the Metal UNet denoiser on AOV dumps (HB_DUMP_AOV) and time it with GPU timestamps.
 //   cargo run --release -p neoblender-render --example nn_denoise -- <in.aov> [out_prefix] [runs]
-//   env: SIZES=640x480,600x450,... (top-left crops of the dump, back to back), HB_DEBUG=1 (init timing),
-//        HB_NN_PROFILE=1 (per-kernel GPU times)
+//   env: SIZES=640x480,600x450,... (top-left crops of the dump, back to back), HB_DEBUG=1 (init timing).
+// Leave NB_NN_PROFILE and HB_NN_PROFILE unset. Per-layer submission is unsupported.
 // Writes each denoised image as raw f32 RGB (u32 w, u32 h header) to <out_prefix>_<W>x<H>.f32.
 use std::time::Instant;
 fn main() {
