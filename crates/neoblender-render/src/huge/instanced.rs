@@ -219,7 +219,37 @@ struct Shape {
     stride: u32,
     channel: u32,
     mat: usize,
+    #[serde(default = "default_terminator_offset", deserialize_with = "read_terminator_offset")]
+    shadow_terminator_geometry_offset: f32,
 }
+
+fn default_terminator_offset() -> f32 {
+    // Blender's default for captures predating this field.
+    0.1
+}
+
+fn read_terminator_offset<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f32, D::Error> {
+    let value = f64::deserialize(d)?;
+    if !(0.0..=1.0).contains(&value) {
+        return Err(serde::de::Error::custom(
+            "shadow_terminator_geometry_offset must be in [0, 1]",
+        ));
+    }
+    Ok(value as f32)
+}
+
+impl Shape {
+    // ProjectMesh.indices holds a curve index offset. Triangles do not use
+    // the curve index buffer, so their cutoff fits in that same word.
+    fn metadata_indices(&self, curve_offset: u32) -> u32 {
+        if self.stride == 0 {
+            self.shadow_terminator_geometry_offset.to_bits()
+        } else {
+            curve_offset
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Counts {
     corners: u32,
@@ -1236,7 +1266,7 @@ fn render_inner<'scope>(
             s.channel,
             offset as u32,
             flags,
-            index.len() as u32,
+            s.metadata_indices(index.len() as u32),
             extra,
         ]);
         if stride > 0 {
@@ -2880,6 +2910,24 @@ mod beckmann_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_terminator_offset_is_per_mesh_and_keeps_curve_indices() {
+        let mut asset = json!({"base": 0, "count": 2, "stride": 0, "channel": 0, "mat": 3});
+        let parse = |v: &Value| serde_json::from_value::<Shape>(v.clone());
+        assert_eq!(parse(&asset).unwrap().metadata_indices(27), 0.1f32.to_bits());
+        for offset in [0.0f32, 0.375, 1.0] {
+            asset["shadow_terminator_geometry_offset"] = json!(offset);
+            assert_eq!(parse(&asset).unwrap().metadata_indices(27), offset.to_bits());
+        }
+        asset["stride"] = json!(7);
+        assert_eq!(parse(&asset).unwrap().metadata_indices(27), 27);
+        asset["stride"] = json!(0);
+        for invalid in [json!(-0.01), json!(1.00000001), json!(null), json!("0.3")] {
+            asset["shadow_terminator_geometry_offset"] = invalid;
+            assert!(parse(&asset).is_err());
+        }
+    }
 
     #[test]
     fn ordinary_lamp_intervals_are_half_open() {

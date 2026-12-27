@@ -319,6 +319,7 @@ mod tests {
             stride,
             channel: 22,
             mat: 4,
+            shadow_terminator_geometry_offset: 0.1,
         }
     }
 

@@ -230,6 +230,18 @@ def visibility(o):
     )
 
 
+def shadow_terminator_geometry_offset(o):
+    # Prefer the evaluated object's RNA. Older Blender versions used Cycles
+    # settings. An explicit zero disables this correction.
+    key = "shadow_terminator_geometry_offset"
+    value = getattr(o, key, None)
+    if value is None:
+        value = getattr(getattr(o, "cycles", None), key, 0.1)
+    if not 0.0 <= value <= 1.0:
+        raise ValueError(f"invalid {key} on {o.name}")
+    return float(value)
+
+
 @timed
 def program(mat):
     key = mat.name_full
@@ -376,6 +388,7 @@ def mesh_object(o, mesh):
     # Axis reductions on a strided view avoid the general 3-way ufunc loop.
     lo = np.array([row.min() for row in p.T])
     hi = np.array([row.max() for row in p.T])
+    terminator = shadow_terminator_geometry_offset(o)
     ids = []
     for slot, loops in slots:
         mat = o.material_slots[slot].material
@@ -456,6 +469,7 @@ def mesh_object(o, mesh):
                 "count": n // 3,
                 "stride": 0,
                 "channel": stats["extra"],
+                "shadow_terminator_geometry_offset": terminator,
             }
         )
         stats["extra"] += n * len(m["channels"])

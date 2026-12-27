@@ -5,6 +5,7 @@ using ProjectHit=intersection_result<triangle_data,instancing,curve_data>;
 struct Batch{uint w,h,sample,spp,seed,lights,pad0,pad1,firstRow;};
 // Last lane is a root UV flag for curves, or the linked interior program
 // offset for triangles with a combined surface/volume boundary.
+// indices holds a curve index offset or, on triangles, the shadow cutoff bits.
 struct ProjectMesh{uint base,count,stride,channel,program,flags,indices,rootOrVolume;};
 struct ProjectPlacement{packed_float3 x,y,z,offset;float mesh,mask,random,objectID;};
 struct Corner{packed_float3 p,n;float2 uv;};
@@ -1252,10 +1253,66 @@ inline float2 pupil(float2 u,float4 controls){
     float2 start=float2(cos(a),sin(a)),stop=float2(cos(a+angle),sin(a+angle));
     return mix(start,stop,fract(t))*sqrt(u.y);
 }
-inline float3 visibility(SceneAS as,thread const SceneBuffers &b,float3 p,float3 n,SampledLamp light,
-        float2 film,uint medium,uint transparent){
+// Instanced direct shadows. The flat triangle is the intersection surface,
+// while the light sees a smooth surface near grazing angles. Compute the
+// lift from its three tangent planes in object space. No scene-scale radius.
+inline float plane_bound(float3 a,float3 b,float3 c,float3 n){
+    return max(0.f,max(dot(a,n),max(dot(b,n),dot(c,n))));
+}
+inline float3 smooth_shadow_lift(float3 w,float3 e1,float3 e2,
+        float3 n0,float3 n1,float3 n2,float3x3 model,float3 side){
+    if(all(n0==n1) && all(n0==n2))return float3(0.f);
+    // Offsets from the hit. Using edge differences keeps translations out
+    // of the quadratic height and the linear envelope, even on small faces.
+    float3 a=-(e1*w.y+e2*w.z),b=a+e1,c=a+e2;
+    float3 axis=model*(w.x*n0+w.y*n1+w.z*n2);
+    float flip=dot(axis,side)>0.f?1.f:-1.f;
+    n0*=flip;n1*=flip;n2*=flip;
+    float envelope=min(plane_bound(a,b,c,n0),min(plane_bound(a,b,c,n1),plane_bound(a,b,c,n2)));
+    float parabola=.5f*(w.x*dot(a,n0)+w.y*dot(b,n1)+w.z*dot(c,n2));
+    return axis*(flip*max(envelope,parabola));
+}
+
+inline float shadow_blend(float cutoff,float nl,float gl){
+    if(!(cutoff>0.f))return 0.f;
+    return saturate(1.f-gl/cutoff+max(0.f,1.f-nl/cutoff));
+}
+
+inline ray direct_shadow(thread const SceneBuffers &b,ProjectHit h,thread const NodePoint &q,
+        float3 p,float3 ng,SampledLamp light,bool receiverHit){
+    float3 origin=surface_offset(p,ng,light.dir);
+    ray ordinary(origin,light.dir,0.f,light.dist*.99995f);
+    // Never use the entry triangle to displace a subsurface exit or a hair.
+    if(!receiverHit || h.type!=intersection_type::triangle)return ordinary;
+    ProjectPlacement inst=b.places[h.instance_id];
+    ProjectMesh mesh=b.mesh[uint(inst.mesh)];
+    float nl=dot(q.n,light.dir);
+    float3 side=nl<0.f?-ng:ng;
+    float amount=shadow_blend(as_type<float>(mesh.indices),abs(nl),dot(side,light.dir));
+    if(!(amount>0.f))return ordinary;
+    uint k=mesh.base+3u*h.primitive_id;
+    Corner a=b.corners[k],c=b.corners[k+1],d=b.corners[k+2];
+    float3x3 model=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
+    float3 delta=amount*smooth_shadow_lift(q.bary,float3(c.p)-float3(a.p),float3(d.p)-float3(a.p),
+        float3(a.n),float3(c.n),float3(d.n),model,side);
+    if(!any(delta!=0.f))return ordinary;
+    // Infinite lights keep their direction. For finite lights preserve the
+    // sampled point without changing BSDF evaluation, light PDF or radiance.
+    float3 direction=light.dir;
+    float distance=light.dist;
+    if(as_type<uint>(distance)<0x7f800000u){
+        float3 target=direction*distance-delta;
+        distance=length(target);
+        if(!(distance>0.f))return ordinary;
+        direction=target/distance;
+    }
+    return ray(surface_offset(p+delta,ng,direction),direction,0.f,distance*.99995f);
+}
+
+inline float3 visibility(SceneAS as,thread const SceneBuffers &b,ProjectHit h,thread const NodePoint &q,
+        float3 p,float3 n,SampledLamp light,float2 film,uint medium,uint transparent,bool receiverHit){
     if(!light.shadow)return float3(1);
-    ray shadow(surface_offset(p,n,light.dir),light.dir,0.f,light.dist*.99995f);
+    ray shadow=direct_shadow(b,h,q,p,n,light,receiverHit);
     return transmit_scene(as,b,shadow,film,medium,transparent);
 }
 #if NB_CAMERA_GUIDES
@@ -2487,6 +2544,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         if(NB_SURFACE_PROPOSAL && camera && !mesh.stride && (cl.n>1u || scatter.w>0.f))layered=true;
         float surface_prob=1.f;
         SampledLamp lamp={};
+        bool receiverHit=true;
         bool lit_entry=false;
         bool entrySpatialMis=false;
 #ifdef NB_LEGACY_WALK
@@ -2521,7 +2579,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 if(maxc(light.le)>0.f){
                     float4 eval=visible_bsdf(cl,wi,light.dir,light.mask);
                     float3 direct=tp*eval.xyz*light.le*direct_weight(light,eval.w*(1.f-prob));
-                    if(maxc(direct)>0.f)L+=clipped(direct*visibility(as,b,p,ng,light,window,medium,info.transparent),direct_limit(limit,light));
+                    if(maxc(direct)>0.f)L+=clipped(direct*visibility(as,b,h,q,p,ng,light,window,medium,info.transparent,true),direct_limit(limit,light));
                 }
             }
             float4 sample_disk=next4(stream,net);
@@ -2541,6 +2599,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                             cl.bssrdf_exit=float3(cl.lobes[k].alpha,cl.lobes[k].eta,diffusion_return(l.tint));
                     }
                 }
+                receiverHit=false;
                 cl.n=1;cl.sw_sum=1.f;cl.ng=ng;wi=ng;
                 cl.smooth_ref=float4(0); // New normal after a subsurface exit.
                 cl.lobes[0]=Lobe{K_DIFFUSE,1.f,0.f,1.f,n,float3(1),float3(1)};
@@ -2638,8 +2697,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #if NB_DEFER
                 if(lamp.shadow){
                     uint slot=index+((queued++)*NB_GROUP+lane)*(batch.w*batch.h);
-                    pending[slot]=PendingLight{packed_float3(surface_offset(p,ng,lamp.dir)),lamp.dist*.99995f,
-                        packed_float3(lamp.dir),direct_limit(limit,lamp),packed_float3(tp*bsdf*lamp.le),info.transparent,window,weights};
+                    ray shadow=direct_shadow(b,h,q,p,ng,lamp,receiverHit);
+                    pending[slot]=PendingLight{packed_float3(shadow.origin),shadow.max_distance,
+                        packed_float3(shadow.direction),direct_limit(limit,lamp),packed_float3(tp*bsdf*lamp.le),info.transparent,window,weights};
                 }else L+=clipped(tp*bsdf*lamp.le,direct_limit(limit,lamp));
 #else
                 // For dim unobstructed contributions, sample visibility
@@ -2651,7 +2711,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 if(limit==0.f)test=clamp(128.f*maxc(energy),.03125f,1.f);
 #endif
                 if(to_unit(hash_u32(seed^0x59d2f41bu^step))<test){
-                    float3 vis=visibility(as,b,p,ng,lamp,window,dot(ng,lamp.dir)<0.f?across:medium,info.transparent);
+                    float3 vis=visibility(as,b,h,q,p,ng,lamp,window,dot(ng,lamp.dir)<0.f?across:medium,info.transparent,receiverHit);
                     L+=clipped(energy*vis,direct_limit(limit,lamp))/test;
                 }
 #endif

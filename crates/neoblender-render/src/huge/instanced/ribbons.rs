@@ -198,6 +198,7 @@ mod tests {
             mat: 5,
             stride,
             count,
+            shadow_terminator_geometry_offset: 0.1,
         }
     }
 
