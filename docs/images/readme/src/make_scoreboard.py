@@ -13,7 +13,7 @@ import os
 import sys
 from xml.sax.saxutils import escape
 
-from results_lib import geomean, load, score_rows
+from results_lib import geomean, load
 
 THEMES = {
     "light": dict(surface="#ffffff", card="#f6f8fa", text="#1f2328", text2="#59636e", muted="#818b98", grid="#d8dee4",
@@ -153,7 +153,8 @@ def scoreboard(res, theme, lang):
     slower grows left in Cycles' grey. Direction and the printed value carry the meaning, colour backs it up."""
     L = TXT[lang]
     suite = res["suite"]
-    passed, failed = score_rows(suite)
+    passed = sorted([s for s in suite["scenes"] if s["x"] is not None], key=lambda s: -s["x"])
+    failed = [s for s in suite["scenes"] if s["x"] is None]
     scenes = passed + failed
     xs = [s["x"] for s in passed]
     show_mean = suite.get("publish_geomean", True) and not failed
@@ -287,8 +288,8 @@ def main():
                 with open(path, "w") as f:
                     f.write(fn(res, theme, lang))
                 print(path, os.path.getsize(path))
-    ranked, other = score_rows(res["suite"])
-    print(f"suite: {len(ranked)} of {len(ranked) + len(other)} scenes ranked")
+    xs = [s["x"] for s in res["suite"]["scenes"] if s["x"] is not None]
+    print(f"suite: {len(xs)} of {len(res['suite']['scenes'])} scenes passed")
 
 
 if __name__ == "__main__":

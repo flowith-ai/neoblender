@@ -1,35 +1,12 @@
-<!-- results:hero -->
-<p align="center">
-  <img src="docs/images/readme/hero-zh.jpg" width="100%" alt="NeoBlender 在本次测试中最快的场景达到 Cycles 的 3.7 倍速度。Spring（Blender Studio）第 5 帧，2164×1080，左侧 NeoBlender 用时 3.5 s，右侧 Cycles 用时 12.8 s。">
-</p>
+<h1 align="center">NeoBlender</h1>
 
-<p align="center">Spring 的 Cycles 计时采用固定 32 样本，关闭自适应采样和降噪。计时后对横幅两侧作相同降噪。 <a href="docs/images/readme/compare-zh.jpg">查看降噪前的对比</a></p>
-<!-- /results:hero -->
-
-<h3 align="center">给 AI Agent 用的路径追踪渲染器，逐个场景和 Blender Cycles 实测对比。</h3>
+<p align="center">面向 AI Agent 的路径追踪渲染器</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="#快速上手">快速上手</a> · <a href="#跑分">跑分</a> · <a href="#功能清单">功能清单</a> · <a href="SKILL.md">Agent 技能说明</a> · <a href="docs/ARCHITECTURE.md">架构</a></p>
 
-<!-- results:scoreboard -->
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/scoreboard-zh-dark.svg">
-  <img src="docs/images/readme/scoreboard-zh-light.svg" width="100%" alt="10 个场景中 3 个同画质快过 Blender Cycles。Spring 3.68×、手机 2.12×、Junk Shop 1.04×、Monster：画质复核未过、Classroom：画质复核未过、香水：200% 细节未过、巴塞罗那馆：噪声和偏差超限、独行僧：慢于 Cycles，噪声和偏差超限、赛车：未完成（部分合成输入不受支持）、扫描地貌：未完成（部分几何查询不受支持）。">
-</picture>
-<!-- /results:scoreboard -->
+<p align="center"><img src="docs/images/readme/phone-365.png" width="100%" alt="NeoBlender · Phone 手机背面的金属边缘与反射"></p>
 
-<!-- results:compare -->
-<!-- /results:compare -->
-
-<!-- results:records -->
-<!-- /results:records -->
-
-<!-- results:firstframe -->
-<!-- /results:firstframe -->
-
-<!-- results:film -->
-<!-- /results:film -->
-
-<p align="center"><a href="#这个版本怎么测的">计时口径 →</a></p>
+Phone · 1280×720 · Metal · 上限 256 spp · [整图画质验证](#跑分)
 
 ## 它是什么
 
@@ -70,7 +47,7 @@ NeoBlender 用一个 Rust 程序提供命令行工具、MCP 服务和 HTTP 服�
 
 | | 无界面 Blender | NeoBlender |
 |---|---|---|
-| **同画质渲染时间** | Cycles = 1 倍 | <!-- results:why-inline -->10 个场景中 3 个同画质更快（[见跑分](#跑分)）<!-- /results:why-inline --> |
+| **静帧画质** | Cycles 5.3 对照 | [查看通过的场景和误差](#跑分) |
 | **启动** | 每个任务起一个 Blender 进程，或自己管一个常驻进程 | `neoblender daemon` 让 GPU 保持热状态（法兰出图 82.0 → 50.6 毫秒）|
 | **给 Agent 的输出** | 文本日志 | 每条命令一个 JSON：产物路径和大小、检查结果、错误码和修复提示 |
 | **Agent 接入方式** | 自己包一层 `blender -b --python` | 命令行 `--json`、MCP 服务（5 个工具，约 1,370 个 schema token）、HTTP 服务、[SKILL.md](SKILL.md)、[GBNF 语法](grammar/neoblender.gbnf) |
@@ -204,59 +181,22 @@ MCP 服务提供 5 个工具：`nb_eval`（一次调用完成建模、检查、�
 
 ## 跑分
 
-### 12 月 21 日全部十个测试场景
+### Metal 静帧画质
 
-十个场景中，只有三个列出同画质加速倍数。**Classroom 和 Monster 未通过后续的多随机种子画质复核。** 这两个场景只列原始耗时。另有三个场景在原测试中未通过画质检查，两个未完成。
+下表只列渲染完整且通过预设画质门槛的场景。[完整结果和未通过项见 #72](https://github.com/realDerekNee/neoblender/pull/72)。测试版本为 `4bc4a94f`，平台为 Apple M6。每组用相同的种子、相机和采样上限，开启自适应采样与降噪，用独立的高采样 Cycles 参考图计算误差。
 
-表格保留了冻结版本的热帧耗时。**各场景的 Cycles 设置有差异**，这些倍数无法预测两个渲染器都开默认设置时的速度。[查看各项设置](#这个版本怎么测的)。
+| 场景 | 分辨率 | 采样上限 | 种子数 | 噪声比 | NRMSE 比 | 最大能量偏差 | 最大单通道偏差 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Phone | 1280×720 | 256 spp | 1 | 0.9928 | 0.9927 | 0.003% | 0.232% |
+| Classroom | 1920×1080 | 96 spp | 3 | 0.9524 | 0.9527 | 0.180% | 0.200% |
+| Junk Shop | 2160×1080 | 96 spp | 1 | 0.9103 | 0.9105 | 0.291% | 0.364% |
 
-<!-- results:suite-table -->
-| 场景 | Cycles | NeoBlender | 同画质倍数或验证状态 |
-|---|---:|---:|---|
-| Spring（Blender Studio 制作场景） | 12.8 s | 3.5 s | **3.68×** |
-| 手机（产品布光与高光） | 1,507 ms | 712 ms | **2.12×** |
-| Junk Shop（Blender Studio 制作场景） | 2.4 s | 2.3 s | **1.04×** |
-| Monster（毛发与场景照明） | 1,917 ms | 1,550 ms | 画质复核未过 |
-| Classroom（室内间接光） | 3.0 s | 2.4 s | 画质复核未过 |
-| 香水（玻璃、暗部与倒影） | — | — | 200% 细节未过 |
-| 巴塞罗那馆（建筑、阳光与玻璃，没调过） | — | — | 噪声和偏差超限 |
-| 独行僧（室内外与曝光，没调过） | — | — | 慢于 Cycles，噪声和偏差超限 |
-| 赛车（车漆与反射，没调过） | — | — | 未完成（部分合成输入不受支持） |
-| 扫描地貌（风景与地貌，没调过） | — | — | 未完成（部分几何查询不受支持） |
+噪声和归一化均方根误差（NRMSE）均按每个种子的 NeoBlender 误差除以对应的 Cycles 5.3 误差，再取平均。小于 1 表示误差较低。每张图的能量偏差上限为 2%，单通道上限为 3%。Phone 左侧亮边的 220 对相邻行中，22 对的峰值亮度跳变达到 10 个 8 位灰阶，低于 25 对的上限。
 
-**机器**：Mac mini M4 Pro（20 核 GPU，64 GB）。**引擎**：NeoBlender Metal 对 Cycles Metal，Blender 5.3.0。**同画质门槛**：对照同一张高样本 Cycles 参考图，噪声不高于 Cycles，整图偏差 ≤2%（每通道 ≤3%）。**版本**：FREEZE-2 `9ef956ac45db03830974ec944cadf104a9fc4a34`（`explore/renderer-integrated`），所有场景同机同批。
-<!-- /results:suite-table -->
+Phone 使用种子 365，Junk Shop 使用 17431，Classroom 使用 17431、69061、91387。Cycles 对照含 Metal 和 CPU 渲染，本组数据只用于比较画质。
 
-<!-- results:scene-credits -->
-**场景来源与授权**
-
-- Spring：© Blender Foundation | cloud.blender.org/spring，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，[出处](https://studio.blender.org/projects/spring/pages/about/)
-- Junk Shop：The Junk Shop，作者 Alex Treviño，原始概念 Anaïs Maamar，CC BY，[出处](https://download.blender.org/archive/gallery/blender-splash-screens/blender-2-81/)
-- Monster：Monster Under the Bed，作者 Metin Seven，基于 Blake Stevenson 的 2D 概念图，CC BY，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
-- Classroom：作者 Christophe Seux，[CC0](https://creativecommons.org/publicdomain/zero/1.0/)，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
-- 巴塞罗那馆：Barcelona Pavillion，eMirage 的建筑可视化示例，CC BY，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
-- 独行僧：Lone Monk，作者 Carlo Bergonzini / Monorender，CC BY，Lone Monk .blend, README text block: “CC-BY | Creator: Carlo Bergonzini / Monorender”
-- 赛车：Racing Car，作者 Pokedstudio，CC BY-SA，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
-- 扫描地貌：Scanlands，作者 Piotr Krynski，CC BY-SA，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
-
-横幅将 Spring 同一帧的两张渲染图裁切、降噪、拼接并加上标注。画质评测使用降噪前的输出。
-<!-- /results:scene-credits -->
-
-### 这个版本怎么测的
-
-- **四个工程场景。** [Spring](https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/final/huge/spring/cycles/result.json)、[Junk Shop](https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/final/huge/junk/cycles/result.json)、[Classroom](https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/final/huge/classroom/cycles/result.json) 和 [Monster](https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/final/huge/monster/cycles/result.json) 的 Cycles 都固定每像素 32 个样本，关闭自适应采样和渲染降噪。四景各跑三次，去掉第一次，取两次热帧的中位数。[NeoBlender 四景均用 12 样本](https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/final/hot.csv)。前两景执行工程合成，后两景开启 OIDN 降噪。
-- **手机。** [Cycles](https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/final/stills/phone_dark/cycles/record.json) 开启自适应采样，阈值 0.05，上限 256，并开启 Open Image Denoise。[NeoBlender](https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/final/phone_dark-trials.csv) 的阈值为 0.017，上限 144，也开启降噪。请逐行对比时间。
-- **版本和硬件。** [完整记录](https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/README-DATA.md) 对应 FREEZE-2 `9ef956ac`，同一台 Mac mini M4 Pro，GPU 任务依次运行。
-- **比同画质，不比同采样。** 两边对同一张高样本 Cycles 参考打分：NeoBlender 的噪声不能高于 Cycles，整图偏差不超过 2%，每个通道不超过 3%。
-- **物理。** FREEZE-2 自己复跑了物理审查：CPU 和 Metal、产品档和严格档各 45/45，小灯各 6/6。更完整的审查跑在上一个冻结版 FREEZE `556902f7` 上：1,000 个随机场景对拍 Cycles 5.3 CPU，开间接钳制（R5 设置）979/987（99.19%）通过，关掉钳制（R6）929/987（94.12%）；白炉 9/9；固定预算空间检查 7/9（两张折射图仍超限）。
-
-报告：`neoblender-renderer/integrated/r14/final2/`（README-DATA.md、TESTS.md），以及 `explore/physics-audit` 的 `bench/physics/r12/REPORT.md`。
-
-<!-- results:records-table -->
-<!-- /results:records-table -->
-
-<!-- results:records-note -->
-<!-- /results:records-note -->
+- *The Junk Shop* 的作者是 Alex Treviño，原始概念 Anaïs Maamar，CC BY，[出处](https://download.blender.org/archive/gallery/blender-splash-screens/blender-2-81/)
+- *Classroom* 的作者是 Christophe Seux，[CC0](https://creativecommons.org/publicdomain/zero/1.0/)，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
 
 ### 上一代引擎（v0.2-dev）：三档画质，Apple 和 NVIDIA
 
@@ -535,7 +475,7 @@ flowchart LR
 - [架构](docs/ARCHITECTURE.md) · [NVIDIA 后端](docs/NVIDIA.md) · [和 Cycles 的 PBR 对齐](docs/PBR_PARITY.md) · [bpy 兼容](docs/BPY_COMPAT.md) · [早期跑分（第 4 轮，M4 Max）](docs/BENCHMARKS.md)
 - [Agent DSL 参考](SKILL.md) · [GBNF 语法](grammar/neoblender.gbnf) · [three.js 互通](interop/three/README.md) · [大模型评测框架](bench/eval/README.md)
 - [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [安全](SECURITY.md) · [更新日志](CHANGELOG.md)
-- README 里的图由 [docs/images/readme/src](docs/images/readme/src) 里的脚本，从跑分输出和 [docs/images/readme/scenes](docs/images/readme/scenes) 里的场景生成。
+- [历史测试图片的来源与授权](docs/images/readme/CREDITS.md)
 
 ## 许可证
 

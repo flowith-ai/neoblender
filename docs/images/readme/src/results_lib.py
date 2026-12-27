@@ -13,21 +13,6 @@ def geomean(xs):
     return math.exp(sum(math.log(x) for x in xs) / len(xs))
 
 
-def score_rows(suite):
-    """Preserve FREEZE-2 timings but omit ratios for scenes that failed a later quality review."""
-    ranked, other = [], []
-    for scene in suite["scenes"]:
-        if (scene.get("build") == "9ef956ac45db03830974ec944cadf104a9fc4a34"
-                and scene.get("id") in ("monster", "classroom") and scene["x"] is not None):
-            # Only the presentation copy loses its speed-up. Keep the archived measurement.
-            scene = dict(scene, x=None, reason_en="Quality review not passed", reason_zh="画质复核未过")
-        if scene["x"] is not None:
-            ranked.append(scene)
-        elif suite.get("show_failed") is not False:
-            other.append(scene)
-    return sorted(ranked, key=lambda s: -s["x"]), other
-
-
 def load(path, quiet=False):
     res = json.load(open(path))
     final = res.get("status") == "final"
