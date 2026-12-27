@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 50
     env:
       MAIN_SHA: 83317a92326f0546def68da8710bdfe09a38fb87
-      NEXT_SHA: 76dc6e61af1ed0f3bc273c3a38774ab667629c35
+      NEXT_SHA: 006ae159c3f244a801ad7fbee7a9e28b44ef232e
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -45,7 +45,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: stable
-      - name: Build both unmodified default release CLIs on one machine without running either
+      - name: Time the default release CLIs identically and build a clean Monster worker
         shell: bash
         run: |
           set -euo pipefail
@@ -77,12 +77,40 @@ jobs:
               tree=07ef1142dd5eddfc8757ba678a090cb80834ed84
               if [[ $role == candidate ]]; then
                 rev=$NEXT_SHA
-                tree=a7fa8b2dcd9d8a69f2ef52cf4e73acd0b2b51b85
+                tree=684cd60c92bcb95af549b2fab9aeac540291d3d4
               fi
               test "$(git rev-parse HEAD)" = "$rev"
               test "$(git rev-parse HEAD^{tree})" = "$tree"
               git rev-parse HEAD HEAD^{tree} HEAD:crates > "$out/revision"
+              python3 - <<'CLOCK'
+          from pathlib import Path
+          p=Path("crates/neoblender-cli/src/lib.rs")
+          s=p.read_text()
+          def once(a,b):
+              global s
+              assert s.count(a)==1, a
+              s=s.replace(a,b)
+          once("        let (img, st) = background.render(&session.scene, ev, &opts)?;", """        let (img, st) = background.render(&session.scene, ev, &opts)?;""")
+          once("        let samples = pt_samples;\n        let t = Instant::now();\n        let ev = current();", """        let samples = pt_samples;
+                  let t = Instant::now();
+                  fn uptime_ns() -> u64 {
+                      unsafe extern "C" { fn clock_gettime_nsec_np(clock_id: u32) -> u64; }
+                      // CLOCK_UPTIME_RAW, matching the command observer.
+                      unsafe { clock_gettime_nsec_np(8) }
+                  }
+                  let prep_ns = uptime_ns();
+                  let ev = current();""")
+          once("        let encode_start = Instant::now();\n        img.save_png(Path::new(p))?;", """        let encode_start = Instant::now();
+                  let png_ns = uptime_ns();
+                  img.save_png(Path::new(p))?;
+                  let saved_ns = uptime_ns();
+                  eprintln!("STAN3_PHASES {prep_ns} {png_ns} {saved_ns}");""")
+          p.write_text(s)
+          CLOCK
+              git diff -- crates/neoblender-cli/src/lib.rs > "$out/clock.patch"
+              test -s "$out/clock.patch"
               cargo "${args[@]}" --message-format=json-render-diagnostics > "$RUNNER_TEMP/$role.jsonl"
+              git apply --reverse "$out/clock.patch"
               git diff --exit-code
               cp target/aarch64-apple-darwin/release/neoblender "$out/"
               codesign --verify --strict "$out/neoblender"
@@ -107,6 +135,23 @@ jobs:
           PY
             )
           done
+          (
+            cd candidate
+            df -k .
+            test "$(df -k . | tail -1 | awk '{print $4}')" -gt 12000000
+            args=(--locked --target aarch64-apple-darwin --release -p neoblender-render --features huge-scenes,bench-linear --example instanced)
+            echo "cargo build ${args[*]}" >> "$root/toolchain.txt"
+            cargo build "${args[@]}"
+            cargo test --release --locked --target aarch64-apple-darwin -p neoblender-render --features huge-scenes,bench-linear --lib -- \
+              opaque_preview_starts_aligned_and_still_backs_off \
+              mixed_and_forced_wavefront_scenes_keep_overlay_metadata \
+              direct_guides_cover_glass_and_mirrors_once_even_when_the_budget_shrinks | tee "$root/candidate/cpu-check.txt"
+            grep -q '3 passed; 0 failed' "$root/candidate/cpu-check.txt"
+            git diff --exit-code
+            cp target/aarch64-apple-darwin/release/examples/instanced "$root/candidate/"
+            codesign --verify --strict "$root/candidate/instanced"
+            file "$root/candidate/instanced" | grep arm64
+          )
           cd "$root"
           shasum -a 256 toolchain.txt main/* candidate/* > SHA256SUMS
           shasum -a 256 -c SHA256SUMS
