@@ -1,0 +1,81 @@
+name: Monster control workers
+on:
+  push:
+    branches: [bench/gpu-review-72]
+    paths: [.github/workflows/monster-control.yml]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 42
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/gpu_review/studio
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: e2d23cf8939f9a4574700ddb3b55cae71de57dbb
+          path: old
+          sparse-checkout: |
+            crates
+            grammar
+            examples
+            bench/core
+            bench/scenes
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 01c4df816bc3728b7a03304f9478439bb1a55fff
+          path: new
+          sparse-checkout: |
+            crates
+            grammar
+            examples
+            bench/core
+            bench/scenes
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Build both immutable sources against one command observer
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -k .
+          test "$(uname -m)" = arm64
+          test "$(git -C old rev-parse HEAD)" = e2d23cf8939f9a4574700ddb3b55cae71de57dbb
+          test "$(git -C new rev-parse HEAD)" = 01c4df816bc3728b7a03304f9478439bb1a55fff
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          mkdir pair
+          xcrun -sdk macosx clang -std=c11 -x c scripts/gpu_review/studio/observe_test.c -o "$RUNNER_TEMP/observer-test"
+          "$RUNNER_TEMP/observer-test"
+          xcrun -sdk macosx clang -O2 -std=gnu11 -fobjc-arc -fblocks -c scripts/gpu_review/studio/observe.m -o "$RUNNER_TEMP/observer.o"
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=$RUNNER_TEMP/observer.o -C link-arg=-framework -C link-arg=Metal -C link-arg=-framework -C link-arg=Foundation"
+          args=(--locked --target aarch64-apple-darwin --release -p neoblender-render --features huge-scenes,bench-linear --example instanced)
+          {
+            echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+            shasum -a 256 scripts/gpu_review/studio/observe.m
+            rustc -Vv
+            xcodebuild -version
+            echo "cargo build ${args[*]}"
+          } | tee pair/metadata
+          for role in old new; do
+            mkdir "pair/$role"
+            git -C "$role" rev-parse HEAD > "pair/$role/revision"
+            (cd "$role" && cargo build "${args[@]}" && git diff --exit-code)
+            cp "$role/target/aarch64-apple-darwin/release/examples/instanced" "pair/$role/"
+            codesign --verify "pair/$role/instanced"
+            file "pair/$role/instanced"
+          done
+          (cd pair && shasum -a 256 metadata {old,new}/{revision,instanced} | tee SHA256SUMS)
+          COPYFILE_DISABLE=1 tar czf monster-control.tar.gz -C pair metadata SHA256SUMS old new
+          shasum -a 256 monster-control.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: monster-control
+          path: monster-control.tar.gz
+          retention-days: 3
+          if-no-files-found: error
