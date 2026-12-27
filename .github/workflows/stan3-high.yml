@@ -11,8 +11,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 35
     env:
-      PRODUCT: 8ee2b4d396d5e8c4a22d07099678f7a0f7f7f39e
-      PRODUCT_TREE: 29ed068032e197c19620938d207dc721ecf01a7d
+      PRODUCT: f5f1dde4b1fa38964adb7523d8756658ea30e577
+      PRODUCT_TREE: 051986e8e1d8656cfb7bdb8d51305a2209e75798
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
