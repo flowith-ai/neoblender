@@ -83,7 +83,7 @@ neoblender eval docs/benchmarks/2026-12-27/inputs/plate.nb \
 
 The result is **watertight, with 736 triangles and a clean GLB readback**. An agent can check `summary.objects.plate.wt` and `artifacts[0].readback.clean` directly.
 
-**Connect an agent.** Give a shell agent [SKILL.md](SKILL.md) or register `neoblender mcp` as a stdio server. For trusted Python scripts, `--native-only` reports unsupported operations and disables fallback to Blender.
+**Connect an agent.** Give a shell agent [SKILL.md](SKILL.md) or register `neoblender mcp` as a stdio server. The five tools together use about 1,370 schema tokens. For trusted Python scripts, `--native-only` reports unsupported operations and disables fallback to Blender.
 
 ```bash
 neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb

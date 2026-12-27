@@ -83,7 +83,7 @@ neoblender eval docs/benchmarks/2026-12-27/inputs/plate.nb \
 
 检查结果为 **736 个三角形、网格水密、GLB 回读通过**。程序可直接读取 `summary.objects.plate.wt` 和 `artifacts[0].readback.clean`。
 
-**接入 Agent。** 把 [SKILL.md](SKILL.md) 交给能运行命令的 Agent，或将 `neoblender mcp` 注册为标准输入输出方式的 MCP 服务。直接运行可信 Python 脚本时，用 `--native-only` 检查原生支持情况。
+**接入 Agent。** 把 [SKILL.md](SKILL.md) 交给能运行命令的 Agent，或将 `neoblender mcp` 注册为标准输入输出方式的 MCP 服务。五个工具的定义总共约占 1,370 个 schema token。直接运行可信 Python 脚本时，用 `--native-only` 检查原生支持情况。
 
 ```bash
 neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb
