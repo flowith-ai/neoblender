@@ -12,8 +12,12 @@ const SCRATCH: usize = 16 << 20;
 const BUILDS: usize = 8;
 pub(super) const UPLOAD: usize = 32 << 20;
 
-pub(super) fn trace_rows(width: u32, lanes: u32) -> u32 {
-    ((1 << 14) / width / lanes).max(1)
+pub(super) fn trace_rows(width: u32, lanes: u32) -> Result<u32> {
+    (1_u32 << 14)
+        .checked_div(width)
+        .and_then(|n| n.checked_div(lanes))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("dense Metal trace row {width} x {lanes} lanes does not fit the 16384 path limit"))
 }
 
 pub(super) fn upload_rows(row: usize) -> Result<usize> {
@@ -430,13 +434,19 @@ mod tests {
 
     #[test]
     fn dense_trace_budget_counts_sample_lanes() {
-        for width in [1440, 1963, 2160, 2164, 16384] {
+        for width in [1440, 1963, 2160, 2164, 8192, 16384] {
             for lanes in 1..=4 {
                 let rows = trace_rows(width, lanes);
-                assert!(rows >= 1);
-                assert!(rows * width * lanes <= (1_u32 << 14).max(width * lanes));
+                if width * lanes > 1 << 14 {
+                    assert!(rows.is_err());
+                } else {
+                    let rows = rows.unwrap();
+                    assert!(rows >= 1 && rows * width * lanes <= 1 << 14);
+                }
             }
         }
+        assert!(trace_rows(0, 1).is_err());
+        assert!(trace_rows(1, 0).is_err());
     }
 
     #[test]

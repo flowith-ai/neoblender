@@ -1152,6 +1152,16 @@ fn render_inner<'scope>(
         placements = buf_with(d, &expanded).ok_or("partitioned placements")?;
     }
     let instance_count = descriptors.len();
+    // A cheap background band does not predict the cost of a dense region
+    // on the next scanline. Limit expanded lanes before the scheduler has
+    // feedback, and keep the final full-frame film work in its own command.
+    let dense_scene = !profile && (c.corners >= 4_000_000 || c.points >= 1_000_000 || instance_count >= 65_536);
+    let dispatch_lanes = if optical_tree { 1 } else { group };
+    let row_limit = if dense_scene {
+        build_budget::trace_rows(w, dispatch_lanes)?
+    } else {
+        u32::MAX
+    };
     let mut instances = buf_with(d, &descriptors).ok_or("instances")?;
     drop(descriptors);
     let mut meta = vec![];
@@ -1666,7 +1676,6 @@ fn render_inner<'scope>(
     eprintln!("Pipeline {pipeline_ms:.1} ms, acceleration structures {bvh_done:.1} ms");
     // The optical stack stays in one invocation. Batching one lane-row
     // at a time allows even a single expensive scanline to be split.
-    let dispatch_lanes = if optical_tree { 1 } else { group };
     let bands_per_row = group / dispatch_lanes;
     let rows = if optical_tree {
         crate::metal_budget::Bands::optical_capacity(w, h * group)
@@ -1869,10 +1878,6 @@ fn render_inner<'scope>(
     // queue scan / permutation, each path stage and the final film filter.
     // Separate command buffers add overhead; never mix these with timings.
     let split = std::env::var_os("NB_INSTANCED_TIMESTAMPS").is_some();
-    // A cheap background band does not predict the cost of a dense region
-    // on the next scanline. Limit expanded lanes before the scheduler has
-    // feedback, and keep the final full-frame film work in its own command.
-    let dense_scene = !profile && (c.corners >= 4_000_000 || c.points >= 1_000_000 || instance_count >= 65_536);
     // NB_FOOTPRINT keeps per-lane trace results separate from history.
     // Only this adaptive production path has a verified replay boundary.
     let replayable = reconstruction.is_some()
@@ -2035,13 +2040,9 @@ fn render_inner<'scope>(
             // A wave owns its bounded queues through the last bounce.
             let mut counts_by_depth = vec![0u32; stages - 1];
             let dispatch_rows = h * bands_per_row;
-            // Do not stack a stage cut on a row trial from Bands. Only
-            // queues intrinsically limited to 1-2 rows use stage trials.
-            let row_capacity = if dense_scene {
-                rows.min(build_budget::trace_rows(w, dispatch_lanes))
-            } else {
-                rows
-            };
+            // A history-limited band can run out of row headroom even
+            // when the physical queue can hold a much larger batch.
+            let row_capacity = rows.min(row_limit);
             camera.start_group(dispatch_rows, false);
             let widths = if sparse { active_widths.as_slice() } else { &[] };
             let mut next_row = 0;
@@ -2093,7 +2094,7 @@ fn render_inner<'scope>(
                 let mut retired = None;
                 if more && (overlap || inflight.is_none()) {
                     let phase = usize::from(next_row == dispatch_rows);
-                    let (first_row, height, pixels) = {
+                    let (first_row, height, pixels, stage_capacity) = {
                         let (cursor, end, scheduler) = if phase == 0 {
                             (&mut next_row, dispatch_rows, &mut camera)
                         } else {
@@ -2105,11 +2106,7 @@ fn render_inner<'scope>(
                         } else {
                             scheduler.next(first_row, end - first_row)
                         };
-                        let wanted = if dense_scene {
-                            wanted.min(build_budget::trace_rows(w, dispatch_lanes))
-                        } else {
-                            wanted
-                        };
+                        let wanted = wanted.min(row_limit);
                         let wanted = retry.limit(build_budget::Work { rows: wanted, stages }).rows;
                         let (height, pixels) = if widths.is_empty() || phase != 0 {
                             let count = wanted.min(rows);
@@ -2121,7 +2118,7 @@ fn render_inner<'scope>(
                             return Err(abort("wave queue cannot fit one row".into(), &mut inflight));
                         }
                         *cursor += height;
-                        (first_row, height, pixels)
+                        (first_row, height, pixels, scheduler.stage_capacity(row_capacity))
                     };
                     let last = next_row == dispatch_rows && next_shadow == h;
                     if replayable && last && overlap {
@@ -2353,7 +2350,7 @@ fn render_inner<'scope>(
                                 enc.endEncoding();
                                 encoded.set(encoded.get() + 1);
                                 let more_stages = stage + 1 < steps;
-                                let limit = retry.limit(throttle.get().trace(row_capacity, steps, dense_scene));
+                                let limit = retry.limit(throttle.get().trace(stage_capacity, steps, dense_scene));
                                 if (more_stages || has_film)
                                     && (split
                                         || (more_stages && encoded.get() >= limit.stages)

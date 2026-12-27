@@ -8294,6 +8294,7 @@ fn render_attempt(
                 attempt.band_rows(w, dispatch_rows, params.sample_count, budget)
             };
             let stride = w as usize * params.sample_count as usize;
+            scheduler.check_row(stride)?;
             let mut first = 0;
             while first < dispatch_rows {
                 let capacity = passes

@@ -143,6 +143,16 @@ impl Budget {
         Self::new(1 << 16, 1 << 19, 20.)
     }
 
+    pub(crate) fn check_row(&self, stride: usize) -> Result<(), String> {
+        if stride == 0 || stride > self.cap {
+            return Err(format!(
+                "Metal fused trace needs {stride} paths per row, above the {} path limit",
+                self.cap
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn paths(&self, stride: usize) -> usize {
         if self.trial.is_some() {
             // One halving only. Never turn a viable two-row launch into
@@ -220,6 +230,9 @@ pub(crate) struct Bands {
     rate: Budget,
     stride: usize,
     history: Vec<f32>,
+    // Predictions, dense-scene and queue limits can each reduce the
+    // actual grant. Retain it for a trial and bounded recovery only.
+    limited_rows: Option<u32>,
 }
 
 #[cfg(any(feature = "huge-scenes", test))]
@@ -243,6 +256,7 @@ impl Bands {
             rate,
             stride: stride as usize,
             history: vec![0.; height as usize],
+            limited_rows: None,
         }
     }
 
@@ -267,6 +281,7 @@ impl Bands {
             rate: Budget::new(1 << 11, 1 << 13, 9.),
             stride: width as usize,
             history: vec![0.; lanes as usize],
+            limited_rows: None,
         }
     }
 
@@ -276,6 +291,7 @@ impl Bands {
         if packed {
             self.rate.restrict(1 << 16);
             self.history.clear();
+            self.limited_rows = None;
         }
         self.history.resize(height as usize, 0.);
     }
@@ -286,8 +302,11 @@ impl Bands {
 
     pub(crate) fn next(&self, first: u32, remaining: u32) -> u32 {
         let max_rows = remaining.min((self.rate.paths(self.stride) / self.stride) as u32);
-        // An old slow row must not defeat a restored nominal grant. Do
-        // not stack another history reduction on the half-size probe.
+        if let Some(rows) = self.limited_rows {
+            let trial = self.rate.trial.is_some();
+            return max_rows.min(if trial { rows.div_ceil(2).max(2) } else { rows });
+        }
+        // Do not stack a fresh prediction on an existing probe.
         if self.rate.trial.is_some() || self.rate.cooldown != 0 {
             return max_rows;
         }
@@ -302,6 +321,13 @@ impl Bands {
     }
 
     pub(crate) fn record(&mut self, first: u32, rows: u32, ms: f64) {
+        let remaining = self.history.len() as u32 - first;
+        // Base the trial on rows actually dispatched, including any
+        // downstream cap. Exclude the final partial strip of a group.
+        let limited = self.rate.trial.is_none()
+            && ms > self.target() * 1.12
+            && rows < remaining
+            && (rows as usize) < self.rate.next / self.stride;
         let cost = if ms.is_finite() && ms > 0. { ms } else { LIMIT_MS };
         self.history[first as usize..(first + rows) as usize].fill((cost / rows as f64) as f32);
         let paths = rows as usize * self.stride;
@@ -310,13 +336,93 @@ impl Bands {
         if self.rate.trial.is_none() && paths <= self.rate.next && self.rate.next - paths < self.stride {
             self.rate.restrict(paths);
         }
+        let recovering = self.rate.cooldown != 0;
         self.rate.observe(paths, ms);
+        if self.rate.trial.is_some() {
+            self.limited_rows = limited.then_some(rows);
+        } else if self.rate.cooldown == 0 {
+            self.limited_rows = None;
+        } else if recovering {
+            // The first refill restores at most the pre-probe grant. Ramp
+            // back up from there, even if a busy desktop stays busy.
+            self.limited_rows = self.limited_rows.map(|n| n.saturating_mul(2));
+        }
+    }
+
+    // When an expense prediction already restricted the previous launch
+    // to two rows, a stage split is the remaining dimension for a trial.
+    pub(crate) fn stage_capacity(&self, capacity: u32) -> u32 {
+        capacity.min(self.limited_rows.unwrap_or(capacity))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_path_limit_must_fit_a_whole_row() {
+        let b = Budget::fused();
+        assert!(b.check_row(16_384 * 32).is_ok());
+        assert!(b.check_row(16_384 * 64).is_err());
+        assert!(b.check_row(0).is_err());
+    }
+
+    #[test]
+    fn dense_cap_below_the_nominal_budget_still_gets_a_smaller_trial() {
+        let mut b = Bands::camera(1024, 1024 * 4, true, false, true);
+        let mut y = 0;
+        for expected in [4, 2, 4, 4, 4, 4, 4, 4, 2, 4, 4, 4] {
+            let n = b.next(y, 1024 - y).min(4);
+            assert_eq!(n, expected);
+            b.record(y, n, 150.);
+            y += n;
+        }
+    }
+
+    #[test]
+    fn history_limited_probe_and_recovery_use_the_actual_slow_band() {
+        let mut b = Bands::camera(128, 1024, false, false, false);
+        b.start_group(128, false);
+        let mut y = 0;
+        for (ms, expected) in [(160., 16), (90., 8), (1., 16), (1., 32), (1., 56)] {
+            let n = b.next(y, 128 - y);
+            assert_eq!(n, expected);
+            b.record(y, n, ms);
+            y += n;
+        }
+        b.start_group(128, false);
+        assert_eq!(b.next(0, 128), 2);
+        b.record(0, 2, 120.);
+        assert_eq!(b.next(2, 126), 2);
+        assert_eq!(b.stage_capacity(64), 2);
+        b.record(2, 2, 150.);
+        assert_eq!(b.next(4, 124), 2);
+        // Recovery is temporary. Once past the expensive region, a full
+        // grant is still available even without a long streak of fast work.
+        for y in (4..16).step_by(2) {
+            b.record(y, 2, 10.);
+        }
+        assert!(b.next(24, 104) > 2);
+        assert_eq!(b.stage_capacity(64), 64);
+    }
+
+    #[test]
+    fn history_limited_trial_halves_the_grant_but_a_short_tail_does_not_reset_it() {
+        let mut b = Bands::camera(128, 1024, false, false, false);
+        b.history[..16].fill(2.);
+        let n = b.next(0, 128);
+        assert_eq!(n, 6);
+        b.record(0, n, 120.);
+        assert_eq!(b.next(6, 122), 3);
+        assert_eq!(b.stage_capacity(64), 6);
+        b.record(6, 3, 150.);
+        assert_eq!(b.next(9, 119), 6);
+
+        let mut tail = Bands::camera(128, 1024, false, false, false);
+        tail.record(126, 2, 120.);
+        assert_eq!(tail.next(0, 128), 8);
+    }
 
     #[test]
     fn busy_desktop_can_finish_without_a_single_row_spiral() {
