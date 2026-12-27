@@ -356,16 +356,18 @@ impl Bands {
         if self.rate.trial.is_none() && paths <= self.rate.next && self.rate.next - paths < self.stride {
             self.rate.restrict(paths);
         }
-        let recovering = self.rate.cooldown != 0;
+        let was_trial = self.trial_pending();
         self.rate.observe(paths, ms);
-        if self.rate.trial.is_some() {
+        if self.trial_pending() {
             self.limited_rows = limited.then_some(rows);
-        } else if self.rate.cooldown == 0 {
-            self.limited_rows = None;
-        } else if recovering {
-            // The first refill restores at most the pre-probe grant. Ramp
-            // back up from there, even if a busy desktop stays busy.
-            self.limited_rows = self.limited_rows.map(|n| n.saturating_mul(2));
+        } else if !was_trial {
+            // The first refill restores at most the pre-probe grant. The
+            // cooldown only delays new trials. Finishing it must not jump
+            // directly from a few rows to the nominal full queue.
+            self.limited_rows = self.limited_rows.and_then(|n| {
+                let next = n.saturating_mul(2);
+                ((next as usize) < self.rate.next / self.stride).then_some(next)
+            });
         }
     }
 
@@ -436,6 +438,32 @@ mod tests {
             assert_eq!(n, expected);
             b.record(y, n, 150.);
             y += n;
+        }
+    }
+
+    #[test]
+    fn short_cooldown_does_not_skip_the_recovery_ramp() {
+        let mut b = Bands::camera(128, 2048, false, false, false);
+        for group in [
+            [(8, 160.), (4, 1.), (8, 1.), (16, 1.), (32, 1.), (32, 1.), (28, 1.)],
+            [
+                (2, 120.),
+                (2, 110.),
+                (2, 120.),
+                (4, 13.),
+                (8, 13.),
+                (16, 13.),
+                (32, 13.),
+            ],
+        ] {
+            b.start_group(128, false);
+            let mut y = 0;
+            for (expected, ms) in group {
+                let n = b.next(y, 128 - y);
+                assert_eq!(n, expected, "unexpected grant at row {y}");
+                b.record(y, n, ms);
+                y += n;
+            }
         }
     }
 
