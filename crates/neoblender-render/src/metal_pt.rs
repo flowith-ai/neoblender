@@ -7496,16 +7496,19 @@ fn render_attempt(
             // Each command resolves a disjoint strip of the film.
             // Convergence and checkpoints can only observe a complete pass.
             let depth = params.sample_count as usize;
-            if guarded_glass {
-                scheduler.restrict(crate::metal_still::glass_tile_cap(path_cap, s0));
-            }
+            let queue_limit = if guarded_glass {
+                let current = crate::metal_still::glass_tile_cap(path_cap, s0);
+                scheduler.restrict(current);
+                queue_paths.min(current)
+            } else {
+                queue_paths
+            };
             // Strip the expanded queue, never the convergence or reduction group.
             // A dense strip reuses its queue for every command. The time
             // predictor can grow past that allocation after a fast strip.
-            budget = scheduler.paths(w as usize * depth).min(queue_paths);
-            if serial_tiles && budget > path_cap {
-                return Err("one row exceeds the serial path limit".to_owned());
-            }
+            // compact_rows validates the actual live tail rather than
+            // rejecting the padded width of a partially occupied row.
+            budget = scheduler.paths(w as usize * depth).min(queue_limit);
             let scheduled = budget;
             budget = passes.pressure.bound(scheduled, w as usize * depth);
             let rows = if packed {

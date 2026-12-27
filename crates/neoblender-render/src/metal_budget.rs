@@ -146,7 +146,7 @@ impl Budget {
     pub(crate) fn check_row(&self, stride: usize) -> Result<(), String> {
         if stride == 0 || stride > self.cap {
             return Err(format!(
-                "Metal fused trace needs {stride} paths per row, above the {} path limit",
+                "Metal trace row of {stride} paths does not fit the {} path limit",
                 self.cap
             ));
         }
@@ -161,6 +161,9 @@ impl Budget {
         } else {
             self.next.max(stride)
         }
+        // A whole row is a scheduling preference, never a license to
+        // exceed a hard limit. Dense and compact callers check real lanes.
+        .min(self.cap)
     }
 
     pub(crate) fn restrict(&mut self, cap: usize) {
@@ -296,6 +299,14 @@ impl Bands {
         self.history.resize(height as usize, 0.);
     }
 
+    pub(crate) fn check_row(&self) -> Result<(), String> {
+        self.rate.check_row(self.stride)
+    }
+
+    pub(crate) fn trial_pending(&self) -> bool {
+        self.rate.trial.is_some()
+    }
+
     pub(crate) fn target(&self) -> f64 {
         self.rate.goal
     }
@@ -321,6 +332,17 @@ impl Bands {
     }
 
     pub(crate) fn record(&mut self, first: u32, rows: u32, ms: f64) {
+        self.record_completed(first, rows, ms, false);
+    }
+
+    pub(crate) fn record_completed(&mut self, first: u32, rows: u32, ms: f64, queued: bool) {
+        let cost = if ms.is_finite() && ms > 0. { ms } else { LIMIT_MS };
+        self.history[first as usize..(first + rows) as usize].fill((cost / rows as f64) as f32);
+        // Overlap is disabled during a trial. A queued completion here
+        // was therefore encoded at the previous size, before the trial.
+        if queued && self.trial_pending() {
+            return;
+        }
         let remaining = self.history.len() as u32 - first;
         // Base the trial on rows actually dispatched, including any
         // downstream cap. Exclude the final partial strip of a group.
@@ -328,8 +350,6 @@ impl Bands {
             && ms > self.target() * 1.12
             && rows < remaining
             && (rows as usize) < self.rate.next / self.stride;
-        let cost = if ms.is_finite() && ms > 0. { ms } else { LIMIT_MS };
-        self.history[first as usize..(first + rows) as usize].fill((cost / rows as f64) as f32);
         let paths = rows as usize * self.stride;
         // A wide full row can occupy barely over half of a path budget.
         // Use the launchable (whole row) budget to judge a full band.
@@ -359,6 +379,45 @@ impl Bands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_completion_cannot_consume_the_next_probe() {
+        for a in [24., 150.] {
+            for b in [15., 150.] {
+                let mut camera = Bands::camera(1024, 4096, true, false, true);
+                assert_eq!(camera.next(0, 1024), 8);
+                assert_eq!(camera.next(8, 1016), 8);
+                camera.record_completed(0, 8, a, true);
+                assert!(camera.trial_pending());
+                camera.record_completed(8, 8, b, true);
+                assert_eq!(camera.history[8], (b / 8.) as f32);
+                assert!(camera.trial_pending());
+                assert_eq!(camera.next(16, 1008), 4);
+                camera.record(16, 4, 15.);
+                assert!(!camera.trial_pending());
+                assert_eq!(camera.next(20, 1004), 8);
+            }
+        }
+    }
+
+    #[test]
+    fn wave_and_optical_strides_cannot_raise_a_hard_cap() {
+        for (costly, scattering, width) in [(false, false, 98304), (true, false, 65536), (false, true, 65536)] {
+            let camera = |w: u32| Bands::camera(8, w * 4, true, costly, scattering);
+            assert!(camera(width).check_row().is_ok());
+            assert!(camera(width + 1).check_row().is_err());
+            assert!(camera(131072).check_row().is_err());
+        }
+        assert!(Bands::optical(8, 8192).check_row().is_ok());
+        assert!(Bands::optical(8, 8193).check_row().is_err());
+        for (transmissive, cap) in [(true, 1 << 20), (false, 1 << 22)] {
+            let mut wave = Budget::wave(transmissive);
+            assert_eq!(wave.paths(cap), cap);
+            assert_eq!(wave.paths(cap + 1), cap);
+            wave.observe(cap, 150.);
+            assert_eq!(wave.paths(cap + 1), cap);
+        }
+    }
 
     #[test]
     fn fused_path_limit_must_fit_a_whole_row() {
@@ -584,7 +643,7 @@ mod tests {
             let mut i = 0;
             while i < total {
                 let n = bands.next(i, total - i);
-                assert!(n >= 1 && n <= capacity && n * w <= 8192.max(w));
+                assert!(n >= 1 && n <= capacity && n * w <= 8192);
                 if i == 0 {
                     assert!(n * w <= 2048.max(w));
                 }
@@ -665,11 +724,17 @@ mod tests {
         ] {
             for stride in [1, 141, 7680, 1 << 20] {
                 let mut s = Bands::new(1081, stride, wave, costly, visibility);
+                if stride > s.rate.cap as u32 {
+                    assert!(s.check_row().is_err());
+                    assert_eq!(s.next(0, 1081), 0);
+                    continue;
+                }
+                s.check_row().unwrap();
                 for _ in 0..3 {
                     let mut y = 0;
                     while y < 1081 {
                         let n = s.next(y, 1081 - y);
-                        assert!(n >= 1 && n * stride <= (s.rate.cap as u32).max(stride));
+                        assert!(n >= 1 && n * stride <= s.rate.cap as u32);
                         s.record(y, n, n as f64 * if y < 330 { 0.05 } else { 2. });
                         y += n;
                     }

@@ -828,7 +828,9 @@ fn render_inner<'scope>(
     };
     let full = (spec.width, spec.height);
     let [left, top, w, h] = spec.border.unwrap_or([0, 0, full.0, full.1]);
-    if left > full.0
+    if w == 0
+        || h == 0
+        || left > full.0
         || top > full.1
         || w > full.0 - left
         || h > full.1 - top
@@ -1340,7 +1342,7 @@ fn render_inner<'scope>(
     let throttle = std::cell::Cell::new(build_budget::Throttle::default());
     // A pipelined band is committed before retirement. Count it once at
     // the same completion fence as serial bands, without submitting twice.
-    let retire = |cb: &ProtocolObject<dyn MTLCommandBuffer>| -> Result<[f64; 2]> {
+    let retire = |cb: &ProtocolObject<dyn MTLCommandBuffer>, queued: bool| -> Result<[f64; 2]> {
         let (count, max_ms, valid) = metal_commands.get();
         let location = || cb.label().map_or(String::new(), |s| format!(" [{s}]"));
         let times = super::completed_times(cb).map_err(|e| format!("{e} #{}{}", count + 1, location()))?;
@@ -1354,7 +1356,7 @@ fn render_inner<'scope>(
             .borrow_mut()
             .observe(times, crate::metal_budget::LIMIT_MS)
             .map_err(|e| format!("instanced Metal command #{}{}: {e}", count + 1, location()))?;
-        next.observe(ms, slow);
+        next.retire(ms, slow, queued);
         throttle.set(next);
         metal_commands.set((
             count + 1,
@@ -1365,7 +1367,7 @@ fn render_inner<'scope>(
     };
     let complete = |cb: &ProtocolObject<dyn MTLCommandBuffer>| {
         cb.commit();
-        retire(cb)
+        retire(cb, false)
     };
     let mut intervals = vec![];
     let mut blas = vec![];
@@ -1914,7 +1916,7 @@ fn render_inner<'scope>(
     // fatal even if the first one was a desktop interruption.
     let drain = |queued: &mut Option<QueuedBand>| -> Result<()> {
         if let Some((cb, .., pixels, slot)) = queued.take() {
-            retire(&cb)?;
+            retire(&cb, true)?;
             let flags = guard(slot);
             if flags != 0 {
                 return Err(format!("instance walk guard {flags:#x}"));
@@ -1960,6 +1962,10 @@ fn render_inner<'scope>(
             )
         };
         let mut visibility = crate::metal_budget::Bands::new(h, w * group, false, false, true);
+        camera.check_row()?;
+        if deferred {
+            visibility.check_row()?;
+        }
         camera_target = camera.target();
         // Every command from frame i-1 has completed, including resolve and
         // handoff. Only change shared storage inside this quiescent interval.
@@ -2087,7 +2093,7 @@ fn render_inner<'scope>(
                 // A second band may already be on the queue when we
                 // observe pressure. Retire that slot before switching to
                 // serial dispatch, without advancing either cursor again.
-                let mut overlap = pipelined && !serial_tail && !throttle.get().active();
+                let mut overlap = pipelined && !serial_tail && !throttle.get().active() && !camera.trial_pending();
                 let more = next_row < dispatch_rows || next_shadow < h;
                 if !more && inflight.is_none() {
                     break;
@@ -2545,8 +2551,11 @@ fn render_inner<'scope>(
                 } else {
                     retired = inflight.take();
                 }
+                // Use the actual origin of the completion. A stale band
+                // can be drained while overlap is already disabled.
+                let queued = retired.is_some();
                 if let Some((cb, first_row, height, phase, pixels, slot)) = retired {
-                    let span = match retire(&cb) {
+                    let span = match retire(&cb, true) {
                         Ok(span) => span,
                         Err(error) if crate::metal_budget::interrupted(&cb) && guard(slot) == 0 => {
                             // Overlap is limited to unsplit, full camera waves.
@@ -2590,7 +2599,7 @@ fn render_inner<'scope>(
                 busy += measured;
                 if !profile {
                     if phase == 0 {
-                        camera.record(first_row, height, measured);
+                        camera.record_completed(first_row, height, measured, queued);
                     } else {
                         visibility.record(first_row, height, measured);
                     }

@@ -71,6 +71,13 @@ impl Throttle {
         }
     }
 
+    pub fn retire(&mut self, ms: f64, slow: bool, queued: bool) {
+        // Only serial submissions can be made at the trial size.
+        if !queued || !self.active() {
+            self.observe(ms, slow);
+        }
+    }
+
     pub fn active(self) -> bool {
         self.trial.is_some()
     }
@@ -448,6 +455,19 @@ mod tests {
                 }
             }
             assert!(spans.into_iter().eq(0..height));
+        }
+    }
+
+    #[test]
+    fn queued_command_cannot_consume_stage_reduction() {
+        for b in [15., 150.] {
+            let mut t = Throttle::default();
+            t.retire(150., true, true);
+            t.retire(b, b > 100., true);
+            assert!(t.active());
+            assert_eq!(t.trace(2, 3, false).stages, 2);
+            t.retire(15., false, false);
+            assert!(!t.active());
         }
     }
 

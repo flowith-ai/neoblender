@@ -496,6 +496,22 @@ pub(super) fn compact_rows(width: usize, live: usize, depth: usize, budget: usiz
 }
 
 #[test]
+fn wave_budget_rejects_oversized_rows_but_not_short_compact_tails() {
+    let wave = crate::metal_budget::Budget::wave(true);
+    let budget = wave.paths(10240 * 128);
+    assert_eq!(budget, 1 << 20);
+    assert!(trace_rows(10240, 1, 128, budget).is_err());
+    assert_eq!(compact_rows(10240, 8192, 128, budget).unwrap(), 1);
+    assert!(compact_rows(10240, 8193, 128, budget).is_err());
+    let front = glass_tile_cap(TRACE_PATHS, 0);
+    let refill = glass_tile_cap(front, 4);
+    assert!(trace_rows(8192, 1, 4, front).is_ok());
+    assert!(trace_rows(8192, 1, 4, refill).is_err());
+    assert_eq!(compact_rows(8192, 4096, 4, refill).unwrap(), 1);
+    assert!(compact_rows(8192, 4097, 4, refill).is_err());
+}
+
+#[test]
 fn tile_budget_partial_rows_use_only_real_paths() {
     for w in [17, 512, 1280, 3840] {
         for depth in [1, 3, 4, 8, 16] {
