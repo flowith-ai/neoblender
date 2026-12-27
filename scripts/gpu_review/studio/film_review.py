@@ -13,7 +13,8 @@ def read(path):
 
 
 def sha(path):
-    return hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def panels(base, cap, scene):
@@ -111,6 +112,14 @@ section{display:none;border-top:1px solid #333b43}section:first-of-type{display:
 @media(max-width:760px){.films{display:block}.films figure{margin-bottom:15px}.crops{gap:8px}small{display:block}}
 </style><header>NEOBLENDER　/　METAL　　PR 72</header>"""
     content += f'<h1>{header}</h1><p>Apple M5 Max · 硬件光追 · 不计时。上周版和修改前的对照不计入修复版张数。局部按源图像素显示，窄屏可横向滑动。</p><nav>{"".join(nav)}</nav>{"".join(sections)}'
+    notes_path = root/"review_notes.json"
+    if notes_path.exists():
+        notes = read(notes_path)
+        lead = html.escape(notes["lead"])
+        note = ''.join('<p>'+html.escape(t)+'</p>' for t in notes["detail"])
+        content = content.replace('<nav>', '<div class="notice">'+lead+'</div><nav>', 1)
+        content = content.replace('</style>', '.notice{border-left:3px solid #fac388;background:#252a30;padding:10px 15px;margin:18px 0}footer{margin-top:30px;border-top:1px solid #333b43}footer p{max-width:86ch}</style>', 1)
+        content += '<footer><h2>读图说明</h2>'+note+'</footer>'
     content += """<script>function show(){const panels=Array.from(document.querySelectorAll('section'));const id=panels.find(p=>p.id===location.hash.slice(1))?.id||panels[0].id;panels.forEach(p=>p.style.display=p.id===id?'block':'none');document.querySelectorAll('nav a').forEach(a=>a.setAttribute('aria-current',a.hash.slice(1)===id));window.scrollTo(0,0)}addEventListener('hashchange',show);show()</script></html>"""
     (output/'index.html').write_text(content)
     (root/'images.json').write_text(json.dumps(files,ensure_ascii=False,indent=2)+'\n')

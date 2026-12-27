@@ -60,10 +60,13 @@ def read(root):
         samples = [s for s in samples if s["begin"]["uptime_ns"] <= high and s["end"]["uptime_ns"] >= low]
     else:
         samples = []
+    # A non-completed buffer can report a long interval. It is a
+    # failure, never a slow success. Preserve the stop record.
+    failed = metrics["stop"]["i"] if metrics.get("limits") else None
     view = external(samples, workers)
     view.update(status=doc["status"], source=metrics["sha"], device=metrics["device"],
                 gaps=sum(s["kind"] == "gap" for s in rows),
-                slow=dict(Counter(r["load_class"] for r in metrics["slow"])),
+                slow=dict(Counter(r["load_class"] for r in metrics["slow"] if r["i"] != failed)),
                 single_row_ge10ms=metrics["one_row"]["count"],
                 stopped=metrics["stop"], last=metrics["recorded"][-1:] if command["rc"] else [],
                 command_rc=command["rc"], watchdog=lease.get("watchdog"),
