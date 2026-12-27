@@ -28,3 +28,13 @@ class TestLoad(unittest.TestCase):
             self.assertFalse(qualify(stamps, {10})['quiet'])
             self.assertEqual(classify(stamps, {10}, 0, 100000000), '未能归因')
         self.assertFalse(qualify([event(0,0,0,90),event(150,140,1)], {10})['quiet'])
+
+    def test_monster_comparison_excludes_workers_and_skips_missing_intervals(self):
+        from monster_load import external
+
+        readings = [event(0, 1, 0), event(100, 101, 25), event(200, 201, 75), event(1000, 250, 99)]
+        summary = external(readings, {10})
+        self.assertEqual(summary["bins"], {"quiet": 1, "busy": 1, "unknown": 1})
+        self.assertEqual(summary["median_external_counter_pct"], 37.5)
+        self.assertEqual(summary["contributors"], ["other"])
+        self.assertIsNone(external(readings[:1], {10})["median_external_counter_pct"])
