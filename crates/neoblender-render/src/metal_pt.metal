@@ -6872,6 +6872,29 @@ struct WfOut {
     half4 nrm;  // xyz = normal
 };
 
+// A partially glossy hit can contribute both here and at later bounces.
+// Keep the marker in alb.w and first-hit depth in nrm.w across both writes.
+inline void wf_add_albedo(device WfOut &out, float3 delta) {
+    out.alb.xyz = half3(min(float3(out.alb.xyz) + delta, float3(65504.f)));
+}
+
+inline void wf_terminal_guide(constant Params &P, device WfOut &out, bool weighted, float3 tp, float3 value) {
+    if (weighted) wf_add_albedo(out, tp * min(value, float3(4.f)));
+    else out.alb = wf_path_guide(P, tp, value);
+}
+
+// Same closure-energy split as the weighted path tracer. The wavefront film
+// transforms world normals once on readback. Their length encodes coverage.
+inline bool wf_weighted_surface(device WfOut &out, thread const Aov &aov, float3 emission, thread float3 &tp) {
+    float inv = aov.sum_w > 0.f ? 1.f / aov.sum_w : 0.f;
+    float here = smoothstep(0.f, .5f, aov.nonspec_w * inv);
+    float3 normal = aov.nsum * inv * (avg3(tp) * here);
+    out.nrm.xyz = half3(float3(out.nrm.xyz) + normal);
+    wf_add_albedo(out, tp * (aov.diff_alb * here + min(emission, float3(4.f))));
+    tp *= aov.spec_alb * (1.f - here);
+    return maxc(tp) > 1.e-4f;
+}
+
 struct WfShadow {
     float4 so_tmax;  // xyz = shadow origin, w = tmax
     float4 d_pid;    // xyz = shadow dir,    w = as_type<float>(pid)
@@ -9028,6 +9051,10 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
         float mis_pdf = ws.tp_mis.w;
         float3 aov_tp = ws.aov_minpdf.xyz;
         float min_ray_pdf = ws.aov_minpdf.w;
+        // The shared still camera marks local sample indexing with UINT_MAX.
+        // Keep dedicated volume projection and flight-history features intact.
+        bool weighted_guides = !FC_HAS_VOLUME && (P.guide_mode & 0x800u) &&
+                               P.adaptive_min_spp == 0xffffffffu && P.flight_guide == 0u;
 
         // The opaque rig uses the otherwise unbound flight-history slot for
         // the projection film followed by one coverage flag per triangle.
@@ -9153,7 +9180,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                         outs[pid].alb.w = 0.h;
                     }
                     if (aov_open) {
-                        outs[pid].alb = wf_path_guide(P, aov_tp, hit.le);
+                        wf_terminal_guide(P, outs[pid], weighted_guides, aov_tp, hit.le);
                         aov_open = false;
                     }
                 }
@@ -9244,7 +9271,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                 }
                 add_clamped(P, L_add, tp * le * w, int(bounce) - 1);
                 if (aov_open) {
-                    outs[pid].alb = wf_path_guide(P, aov_tp, le);
+                    wf_terminal_guide(P, outs[pid], weighted_guides, aov_tp, le);
                 }
                 break;
             }
@@ -9348,7 +9375,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
             float blur_pdf = P.transport.inv_blur * min_ray_pdf;
             float blur = NB_BLUR && P.transport.inv_blur > 0.f && (P.transport.directional || !sharp_caustics(P)) && blur_pdf < 1.0f ? sqrt(1.0f - blur_pdf) * 0.5f : 0.0f;
 
-            Aov aov; aov.weighted=false;
+            Aov aov; aov.weighted = weighted_guides;
             aov.diff_alb = float3(0); aov.spec_alb = float3(0); aov.nsum = float3(0); aov.sum_w = 0.0f; aov.nonspec_w = 0.0f;
             Closure cl = build_closure(P.transport.directional != 0, diffuse_ray ? P.transport.caustics : 3u, m, tab, base, rough, m.p2.x, m.p1.y, n, ng, wi, backfacing, blur, aov_open, aov, m.p1.x, m.emis.xyz, false, n, n);
 #ifdef NB_PACKED_LOBES
@@ -9395,6 +9422,8 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                     outs[pid].alb = wf_path_guide(P, aov_tp, aov.diff_alb + aov.spec_alb + cl.emission);
                     outs[pid].nrm.xyz = half3(n);
                     aov_open = false;
+                } else if (aov.weighted) {
+                    aov_open = wf_weighted_surface(outs[pid], aov, cl.emission, aov_tp);
                 } else if (aov.sum_w == 0.0f || aov.nonspec_w * 4.0f > aov.sum_w || maxc(cl.emission) > 0.0f) {
                     outs[pid].alb = wf_path_guide(P, aov_tp, aov.diff_alb + cl.emission);
                     outs[pid].nrm.xyz = half3(safe_normalize(dot(aov.nsum, aov.nsum) > 0.0f ? aov.nsum : n));
