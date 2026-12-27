@@ -11,7 +11,7 @@ import os
 import re
 import sys
 
-from results_lib import geomean, load
+from results_lib import geomean, load, score_rows
 
 IMG = "docs/images/readme"
 BLOCKS = ("hero", "scoreboard", "compare", "records", "firstframe", "film", "suite-table", "records-table",
@@ -45,8 +45,7 @@ def blocks(res, lang):
     sep = "、" if zh else ", "
     end = "。" if zh else "."
     suite = res["suite"]
-    passed = sorted([s for s in suite["scenes"] if s["x"] is not None], key=lambda s: -s["x"])
-    failed = [s for s in suite["scenes"] if s["x"] is None]
+    passed, failed = score_rows(suite)
     scenes = passed + failed
     k = sum(1 for s in passed if s["x"] > 1.0)
     g = geomean([s["x"] for s in passed]) if (suite.get("publish_geomean", True) and not failed) else None
@@ -128,7 +127,7 @@ def blocks(res, lang):
 
     label = "同画质倍数" if zh else "Speed-up at equal quality"
     if failed:
-        label += "，或没过的原因" if zh else ", or why not"
+        label += "或验证状态" if zh else " or status"
     rows = [f"| {'场景' if zh else 'Scene'} | Cycles | NeoBlender | {label} |", "|---|---:|---:|---|"]
     for s in scenes:
         tag = ("，没调过" if zh else ", untuned") if s.get("untuned") else ""

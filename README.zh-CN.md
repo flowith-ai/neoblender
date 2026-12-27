@@ -13,7 +13,7 @@
 <!-- results:scoreboard -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/scoreboard-zh-dark.svg">
-  <img src="docs/images/readme/scoreboard-zh-light.svg" width="100%" alt="10 个场景中 5 个同画质快过 Blender Cycles。Spring 3.68×、手机 2.12×、Classroom 1.24×、Monster 1.24×、Junk Shop 1.04×、香水：200% 细节未过、巴塞罗那馆：噪声和偏差超限、独行僧：慢于 Cycles，噪声和偏差超限、赛车：未完成（部分合成输入不受支持）、扫描地貌：未完成（部分几何查询不受支持）。">
+  <img src="docs/images/readme/scoreboard-zh-light.svg" width="100%" alt="10 个场景中 3 个同画质快过 Blender Cycles。Spring 3.68×、手机 2.12×、Junk Shop 1.04×、Monster：画质复核未过、Classroom：画质复核未过、香水：200% 细节未过、巴塞罗那馆：噪声和偏差超限、独行僧：慢于 Cycles，噪声和偏差超限、赛车：未完成（部分合成输入不受支持）、扫描地貌：未完成（部分几何查询不受支持）。">
 </picture>
 <!-- /results:scoreboard -->
 
@@ -70,7 +70,7 @@ NeoBlender 用一个 Rust 程序提供命令行工具、MCP 服务和 HTTP 服�
 
 | | 无界面 Blender | NeoBlender |
 |---|---|---|
-| **同画质渲染时间** | Cycles = 1 倍 | <!-- results:why-inline -->10 个场景中 5 个同画质更快（[见跑分](#跑分)）<!-- /results:why-inline --> |
+| **同画质渲染时间** | Cycles = 1 倍 | <!-- results:why-inline -->10 个场景中 3 个同画质更快（[见跑分](#跑分)）<!-- /results:why-inline --> |
 | **启动** | 每个任务起一个 Blender 进程，或自己管一个常驻进程 | `neoblender daemon` 让 GPU 保持热状态（法兰出图 82.0 → 50.6 毫秒）|
 | **给 Agent 的输出** | 文本日志 | 每条命令一个 JSON：产物路径和大小、检查结果、错误码和修复提示 |
 | **Agent 接入方式** | 自己包一层 `blender -b --python` | 命令行 `--json`、MCP 服务（5 个工具，约 1,370 个 schema token）、HTTP 服务、[SKILL.md](SKILL.md)、[GBNF 语法](grammar/neoblender.gbnf) |
@@ -206,16 +206,18 @@ MCP 服务提供 5 个工具：`nb_eval`（一次调用完成建模、检查、�
 
 ### 12 月 21 日全部十个测试场景
 
-五个场景通过画质检查且用时更短，三个场景未通过画质检查，两个未完成。表格记录的是特定版本的热帧耗时。**各场景的 Cycles 设置有差异**，这些倍数无法预测两个渲染器都开默认设置时的速度。[查看各项设置](#这个版本怎么测的)。
+十个场景中，只有三个列出同画质加速倍数。**Classroom 和 Monster 未通过后续的多随机种子画质复核。** 这两个场景只列原始耗时。另有三个场景在原测试中未通过画质检查，两个未完成。
+
+表格保留了冻结版本的热帧耗时。**各场景的 Cycles 设置有差异**，这些倍数无法预测两个渲染器都开默认设置时的速度。[查看各项设置](#这个版本怎么测的)。
 
 <!-- results:suite-table -->
-| 场景 | Cycles | NeoBlender | 同画质倍数，或没过的原因 |
+| 场景 | Cycles | NeoBlender | 同画质倍数或验证状态 |
 |---|---:|---:|---|
 | Spring（Blender Studio 制作场景） | 12.8 s | 3.5 s | **3.68×** |
 | 手机（产品布光与高光） | 1,507 ms | 712 ms | **2.12×** |
-| Classroom（室内间接光） | 3.0 s | 2.4 s | **1.24×** |
-| Monster（毛发与场景照明） | 1,917 ms | 1,550 ms | **1.24×** |
 | Junk Shop（Blender Studio 制作场景） | 2.4 s | 2.3 s | **1.04×** |
+| Monster（毛发与场景照明） | 1,917 ms | 1,550 ms | 画质复核未过 |
+| Classroom（室内间接光） | 3.0 s | 2.4 s | 画质复核未过 |
 | 香水（玻璃、暗部与倒影） | — | — | 200% 细节未过 |
 | 巴塞罗那馆（建筑、阳光与玻璃，没调过） | — | — | 噪声和偏差超限 |
 | 独行僧（室内外与曝光，没调过） | — | — | 慢于 Cycles，噪声和偏差超限 |
@@ -229,9 +231,9 @@ MCP 服务提供 5 个工具：`nb_eval`（一次调用完成建模、检查、�
 **场景来源与授权**
 
 - Spring：© Blender Foundation | cloud.blender.org/spring，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，[出处](https://studio.blender.org/projects/spring/pages/about/)
-- Classroom：作者 Christophe Seux，[CC0](https://creativecommons.org/publicdomain/zero/1.0/)，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
-- Monster：Monster Under the Bed，作者 Metin Seven，基于 Blake Stevenson 的 2D 概念图，CC BY，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
 - Junk Shop：The Junk Shop，作者 Alex Treviño，原始概念 Anaïs Maamar，CC BY，[出处](https://download.blender.org/archive/gallery/blender-splash-screens/blender-2-81/)
+- Monster：Monster Under the Bed，作者 Metin Seven，基于 Blake Stevenson 的 2D 概念图，CC BY，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
+- Classroom：作者 Christophe Seux，[CC0](https://creativecommons.org/publicdomain/zero/1.0/)，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
 - 巴塞罗那馆：Barcelona Pavillion，eMirage 的建筑可视化示例，CC BY，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
 - 独行僧：Lone Monk，作者 Carlo Bergonzini / Monorender，CC BY，Lone Monk .blend, README text block: “CC-BY | Creator: Carlo Bergonzini / Monorender”
 - 赛车：Racing Car，作者 Pokedstudio，CC BY-SA，[出处](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)

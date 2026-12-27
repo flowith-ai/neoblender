@@ -13,7 +13,7 @@
 <!-- results:scoreboard -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/scoreboard-en-dark.svg">
-  <img src="docs/images/readme/scoreboard-en-light.svg" width="100%" alt="Faster than Blender Cycles at equal image quality on 5 of 10 scenes. Spring 3.68×, Phone 2.12×, Classroom 1.24×, Monster 1.24×, Junk Shop 1.04×, Perfume: 200% detail check failed, Barcelona Pavilion: noise and bias over the limit, Lone Monk: slower, noise and bias over the limit, Racing car: incomplete (unsupported compositor inputs), Scanlands: incomplete (unsupported geometry queries).">
+  <img src="docs/images/readme/scoreboard-en-light.svg" width="100%" alt="Faster than Blender Cycles at equal image quality on 3 of 10 scenes. Spring 3.68×, Phone 2.12×, Junk Shop 1.04×, Monster: Quality review not passed, Classroom: Quality review not passed, Perfume: 200% detail check failed, Barcelona Pavilion: noise and bias over the limit, Lone Monk: slower, noise and bias over the limit, Racing car: incomplete (unsupported compositor inputs), Scanlands: incomplete (unsupported geometry queries).">
 </picture>
 <!-- /results:scoreboard -->
 
@@ -70,7 +70,7 @@ Each image is one `neoblender eval` command; the time is the whole command (proc
 
 | | Headless Blender | NeoBlender |
 |---|---|---|
-| **Render time at equal quality** | Cycles = 1× | <!-- results:why-inline -->faster at equal quality on 5 of 10 scenes ([benchmarks](#benchmarks))<!-- /results:why-inline --> |
+| **Render time at equal quality** | Cycles = 1× | <!-- results:why-inline -->faster at equal quality on 3 of 10 scenes ([benchmarks](#benchmarks))<!-- /results:why-inline --> |
 | **Start-up** | a Blender process per job, or a daemon you manage | `neoblender daemon` keeps the GPU warm (flange render 82.0 → 50.6 ms) |
 | **Output for an agent** | text logs | one JSON document per command: artifacts with paths and sizes, lint, error code and repair hint |
 | **Agent interfaces** | your own wrapper around `blender -b --python` | CLI `--json`, MCP server (5 tools, about 1,370 schema tokens), HTTP worker, [SKILL.md](SKILL.md), [GBNF grammar](grammar/neoblender.gbnf) |
@@ -208,16 +208,18 @@ For repeated edits, use the same MCP, HTTP or npm session and send only the chan
 
 ### All ten scenes from the December 21 test
 
-Five scenes passed the image checks and ran faster. Three missed a quality threshold and two did not finish. The ratios below describe warm frames on the archived build. **Cycles settings varied by scene.** The table does not predict speed with both renderers' default settings. See the [recorded settings](#how-this-build-was-measured).
+We report equal-quality speed-ups for three scenes. **Classroom and Monster failed a later quality review across multiple random seeds.** We kept their original timings and removed their speed-up ratios. Three other scenes missed a quality threshold in the original test and two did not finish.
+
+The table shows warm-frame times on the archived build. **Cycles settings varied by scene.** The table does not predict speed with both renderers' default settings. See the [recorded settings](#how-this-build-was-measured).
 
 <!-- results:suite-table -->
-| Scene | Cycles | NeoBlender | Speed-up at equal quality, or why not |
+| Scene | Cycles | NeoBlender | Speed-up at equal quality or status |
 |---|---:|---:|---|
 | Spring (Blender Studio production scene) | 12.8 s | 3.5 s | **3.68×** |
 | Phone (Product lighting and highlights) | 1,507 ms | 712 ms | **2.12×** |
-| Classroom (Indirect indoor light) | 3.0 s | 2.4 s | **1.24×** |
-| Monster (Fur and scene lighting) | 1,917 ms | 1,550 ms | **1.24×** |
 | Junk Shop (Blender Studio production scene) | 2.4 s | 2.3 s | **1.04×** |
+| Monster (Fur and scene lighting) | 1,917 ms | 1,550 ms | Quality review not passed |
+| Classroom (Indirect indoor light) | 3.0 s | 2.4 s | Quality review not passed |
 | Perfume (Glass, shadows and reflections) | — | — | 200% detail check failed |
 | Barcelona Pavilion (Architecture, daylight and glass, untuned) | — | — | noise and bias over the limit |
 | Lone Monk (Interior and exterior exposure, untuned) | — | — | slower, noise and bias over the limit |
@@ -231,9 +233,9 @@ Five scenes passed the image checks and ran faster. Three missed a quality thres
 **Scene credits and licences**
 
 - Spring: © Blender Foundation | cloud.blender.org/spring, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), [source](https://studio.blender.org/projects/spring/pages/about/)
-- Classroom: by Christophe Seux, [CC0](https://creativecommons.org/publicdomain/zero/1.0/), [source](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
-- Monster: Monster Under the Bed by Metin Seven, based on 2D concept art by Blake Stevenson, CC BY, [source](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
 - Junk Shop: The Junk Shop by Alex Treviño, original concept by Anaïs Maamar, CC BY, [source](https://download.blender.org/archive/gallery/blender-splash-screens/blender-2-81/)
+- Monster: Monster Under the Bed by Metin Seven, based on 2D concept art by Blake Stevenson, CC BY, [source](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
+- Classroom: by Christophe Seux, [CC0](https://creativecommons.org/publicdomain/zero/1.0/), [source](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
 - Barcelona Pavilion: Barcelona Pavillion, archviz demo from eMirage, CC BY, [source](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
 - Lone Monk: Lone Monk by Carlo Bergonzini / Monorender, CC BY, Lone Monk .blend, README text block: “CC-BY | Creator: Carlo Bergonzini / Monorender”
 - Racing car: Racing Car by Pokedstudio, CC BY-SA, [source](https://web.archive.org/web/20250529132156/https://www.blender.org/download/demo-files/)
