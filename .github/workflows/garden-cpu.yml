@@ -1,0 +1,45 @@
+name: Orange Court CPU preparation
+on:
+  push:
+    branches: [bench/gpu-review-72]
+    paths: [.github/workflows/garden-cpu.yml, scripts/gpu_review/studio/garden-contact.inc]
+permissions:
+  contents: read
+jobs:
+  contacts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/gpu_review/studio
+          path: probe
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 006ae159c3f244a801ad7fbee7a9e28b44ef232e
+          path: product
+          sparse-checkout: |
+            crates
+            grammar
+            examples
+            bench
+            profiles/devices
+            docs/images/readme/scenes
+            neoblender_bridge
+            interop/three
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - run: |
+          set -euo pipefail
+          cd product
+          test "$(git rev-parse HEAD:crates/neoblender-render/src/contact_pair.rs)" = "$(git hash-object crates/neoblender-render/src/contact_pair.rs)"
+          export NB_GARDEN_FIXTURE="$RUNNER_TEMP/garden.nb"
+          python3 -B bench/optics/generate_garden.py > "$NB_GARDEN_FIXTURE"
+          echo "5ad2acc9a314ce5f09cc589fe9f95302bccd819ad9ecd0ca2af9c87c0fbb109b  $NB_GARDEN_FIXTURE" | sha256sum -c -
+          cat ../probe/scripts/gpu_review/studio/garden-contact.inc >> crates/neoblender-render/src/contact_pair.rs
+          export NB_DEVICE=cpu NB_DISABLE_METAL=1 NEOBLENDER_DAEMON=0 RAYON_NUM_THREADS=2 CARGO_BUILD_JOBS=2
+          cargo test --locked --release --no-default-features -p neoblender-render --lib contact_pair::stan3_garden_contact_probe -- --ignored --exact --test-threads=1 --nocapture | tee "$RUNNER_TEMP/probe.log"
+          grep -q 'STAN3_GARDEN_CONTACT' "$RUNNER_TEMP/probe.log"
