@@ -1094,8 +1094,8 @@ unsafe fn execute_plan(
             clean: None,
         });
     }
-    if tiled {
-        let out = tiles::execute(
+    let out = if tiled {
+        tiles::execute(
             api,
             dev,
             plan,
@@ -1103,35 +1103,122 @@ unsafe fn execute_plan(
             albedo.ok_or(PlanError::Unavailable)?,
             normal.ok_or(PlanError::Unavailable)?,
             execution == Execution::Warm,
-        );
-        if out.is_err() {
-            if let Some(p) = d.plans.pop() {
-                p.release(api);
-            }
+        )
+    } else {
+        execute_full(api, dev, d.kind, plan, color, albedo, normal, reuse, edit, dbg)
+    };
+    // Discard the entire plan, including the guide snapshot, on failure.
+    if out.is_err() {
+        if let Some(p) = d.plans.pop() {
+            p.release(api);
         }
-        return out;
     }
+    out
+}
+
+// Synchronous calls have an individual completion point. In batch mode
+// all filters share one fence and the device must retire them before
+// readback or plan eviction.
+fn run_filters<T: Copy>(
+    filters: &[T],
+    mut submit: impl FnMut(T),
+    fence: Option<impl FnOnce()>,
+    mut check: impl FnMut() -> Result<(), PlanError>,
+) -> Result<(), PlanError> {
+    for &filter in filters {
+        submit(filter);
+        if fence.is_none() {
+            check()?;
+        }
+    }
+    if let Some(sync) = fence {
+        sync();
+        check()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn synchronous_failure_stops_at_the_first_bad_filter_and_batches_fence_once() {
+    use std::cell::RefCell;
+    for batch in [false, true] {
+        for fail_at in 0..=3 {
+            let calls = RefCell::new(vec![]);
+            let mut checks = 0;
+            let result = run_filters(
+                &["albedo", "normal", "color"],
+                |filter| calls.borrow_mut().push(filter),
+                batch.then_some(|| calls.borrow_mut().push("sync")),
+                || {
+                    checks += 1;
+                    if fail_at == checks {
+                        Err(PlanError::Device("test".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            if result.is_ok() {
+                calls.borrow_mut().push("read");
+            }
+            let expected = if batch {
+                let mut v = vec!["albedo", "normal", "color", "sync"];
+                if fail_at != 1 {
+                    v.push("read");
+                }
+                v
+            } else {
+                vec!["albedo", "normal", "color", "read"][..if fail_at == 0 { 4 } else { fail_at }].to_vec()
+            };
+            assert_eq!(calls.into_inner(), expected);
+            assert_eq!(
+                checks,
+                if batch {
+                    1
+                } else if fail_at == 0 {
+                    3
+                } else {
+                    fail_at
+                }
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn execute_full(
+    api: &Api,
+    dev: Handle,
+    kind: &str,
+    plan: &Plan,
+    color: &[[f32; 3]],
+    albedo: Option<&[[f32; 3]]>,
+    normal: Option<&[[f32; 3]]>,
+    reuse: bool,
+    edit: bool,
+    dbg: bool,
+) -> Result<Vec<[f32; 3]>, PlanError> {
+    let key = plan.key;
     let t = std::time::Instant::now();
     let write = |b: Handle, v: &[[f32; 3]]| {
         let (p, len) = as_bytes(v);
         (api.oidnWriteBuffer)(b, 0, len, p);
+        check_device(api, dev)
     };
-    write(plan.color, color);
+    write(plan.color, color)?;
     if !reuse {
         if let (Some(b), Some(a)) = (plan.albedo, albedo) {
-            write(b, a);
+            write(b, a)?;
         }
         if let (Some(b), Some(nm)) = (plan.normal, normal) {
-            write(b, nm);
+            write(b, nm)?;
         }
     }
-    // Always execute the colour filter. A device error below evicts the
-    // entire plan, including any newly cached guide inputs.
     let first = if reuse { plan.filters.len() - 1 } else { 0 };
     let filters = &plan.filters[first..];
     let queued = api.queued_filters.filter(|_| {
         !edit
-            && d.kind == "metal"
+            && kind == "metal"
             && key.2 == 6
             && filters.len() > 1
             && crate::renderer_core_enabled()
@@ -1142,28 +1229,20 @@ unsafe fn execute_plan(
     // SAFETY: prefilters and colour share one ordered OIDN device. The
     // plan owns every input/output buffer. No borrowed host memory is
     // queued, and the fence precedes readback, error checks and eviction.
-    if let Some((enqueue, sync)) = queued {
-        for &f in filters {
-            enqueue(f);
-        }
-        sync(dev);
-        if dbg {
-            eprintln!("oidn[metal]: queued {} filters", filters.len());
-        }
-    } else {
-        for &f in filters {
-            (api.oidnExecuteFilter)(f);
-        }
+    let submit = queued.map_or(api.oidnExecuteFilter, |(enqueue, _)| enqueue);
+    run_filters(
+        filters,
+        |f| submit(f),
+        queued.map(|(_, sync)| move || sync(dev)),
+        || check_device(api, dev),
+    )?;
+    if dbg && queued.is_some() {
+        eprintln!("oidn[metal]: queued {} filters", filters.len());
     }
     (api.oidnReadBuffer)(plan.output, 0, n * 12, out.as_mut_ptr() as *mut c_void);
+    check_device(api, dev)?;
     if dbg {
-        eprintln!("oidn[{}]: execute {:.1}ms", d.kind, t.elapsed().as_secs_f64() * 1000.0);
-    }
-    if let Err(error) = check_device(api, dev) {
-        if let Some(p) = d.plans.pop() {
-            p.release(api);
-        }
-        return Err(error);
+        eprintln!("oidn[{}]: execute {:.1}ms", kind, t.elapsed().as_secs_f64() * 1000.0);
     }
     Ok(out)
 }
