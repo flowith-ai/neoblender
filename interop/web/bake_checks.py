@@ -1,8 +1,13 @@
-"""Two checks on what Cycles baked, as plain array work (tests: python3 test_bake_checks.py).
+"""Checks on what Cycles baked, as plain array work (tests: python3 test_bake_checks.py).
 
 - `emitting_ids`: which materials a page's emission map lights.
 - `Passes`: sums a lightmap's passes and names the ones that lost part of their work on the GPU.
 """
+from contextlib import ExitStack, contextmanager
+import os
+import sys
+import tempfile
+
 import numpy as np
 
 
@@ -85,3 +90,45 @@ class Passes:
             self._add(p)
         self.held = []
         return self.total
+
+
+@contextmanager
+def _capture(fd):
+    """Capture a native stream, restore it even on a bake error, and replay Cycles' log to the same stream."""
+    with tempfile.TemporaryFile() as log:
+        saved = os.dup(fd)
+        try:
+            os.dup2(log.fileno(), fd)
+            yield log
+        finally:
+            try:
+                os.dup2(saved, fd)
+            finally:
+                os.close(saved)
+            log.seek(0)
+            for buf in iter(lambda: log.read(65536), b""):
+                while buf:
+                    buf = buf[os.write(fd, buf):]
+
+
+class GpuErrors:
+    """Cycles can lose a Metal command buffer and still tell bpy the bake finished."""
+
+    def __enter__(self):
+        self.lost = False
+        sys.stdout.flush()
+        sys.stderr.flush()
+        with ExitStack() as stack:
+            self.logs = [stack.enter_context(_capture(fd)) for fd in (1, 2)]
+            self.stack = stack.pop_all()
+        return self
+
+    def __exit__(self, *_):
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            for log in self.logs:
+                log.seek(0)
+                self.lost |= any(b"Command buffer not completed" in line for line in log)
+        finally:
+            self.stack.close()

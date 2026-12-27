@@ -141,7 +141,11 @@ def regrid(gltf, blob, bits=16):
     widest = max(g["world"] for g in info.values()) or 1.0
 
     # Every mesh around its own origin, its widest side at `rel` of the grid (halved at most by the power of two).
-    animated = {c["target"].get("node") for a in gltf.get("animations", []) for c in a["channels"]}
+    targets = [c["target"] for a in gltf.get("animations", []) for c in a["channels"]]
+    animated = {t.get("node") for t in targets}
+    # Inspect the original hierarchy before adding any grid compensation nodes.
+    rotating_parent = any(t.get("path") == "rotation" and t.get("node") is not None
+                          and nodes[t["node"]].get("children") for t in targets)
     move = {}
     for r, g in info.items():
         if g["fixed"]:
@@ -233,7 +237,8 @@ def regrid(gltf, blob, bits=16):
         for n in nodes:
             if "mesh" in n:
                 n["mesh"] = new[n["mesh"]]
-    return {"triangles": total, "zero_area": dropped, "step": widest / levels, "regridded": len(move)}
+    return {"triangles": total, "zero_area": dropped, "step": widest / levels, "regridded": len(move),
+            "rotating_parent": rotating_parent}
 
 
 def regrid_file(src, dest, bits=16):
@@ -241,3 +246,56 @@ def regrid_file(src, dest, bits=16):
     stats = regrid(gltf, blob, bits)
     write_glb(dest, gltf, blob)
     return stats
+
+
+def fold(gltf):
+    """The node `regrid` adds under a part, and the one gltfpack adds under that, as one: OGIVE's 465 parts came out as
+    1,395 nodes instead of 930, and a phone's longest step was 41-48 ms instead of 33-38. Returns how many went."""
+    # A skin or an unknown extension may store indices outside children,
+    # scenes and animation targets. Never renumber those files.
+    safe = {"KHR_mesh_quantization", "EXT_meshopt_compression", "KHR_meshopt_compression",
+            "KHR_texture_transform", "EXT_texture_webp", "KHR_texture_basisu", "KHR_draco_mesh_compression",
+            "KHR_lights_punctual", "EXT_mesh_gpu_instancing"}
+    if gltf.get("skins") or any(e not in safe and not e.startswith("KHR_materials_")
+                                for e in gltf.get("extensionsUsed", ())):
+        return 0
+    nodes, gone = gltf.get("nodes", []), {}
+    targets = [c["target"] for a in gltf.get("animations", ()) for c in a["channels"] if "node" in c["target"]]
+    animated = {t["node"] for t in targets}
+    roots = {i for scene in gltf.get("scenes", ()) for i in scene.get("nodes", ())}
+    for i, outer in enumerate(nodes):
+        if set(outer) - {"translation", "scale", "children", "extras"} or len(outer.get("children", ())) != 1:
+            continue
+        child = outer["children"][0]
+        if i in animated or child in animated or child in roots:
+            continue
+        inner = nodes[child]
+        if set(inner) - {"translation", "scale", "mesh"} or "mesh" not in inner:
+            continue
+        t, s = outer.get("translation", [0, 0, 0]), outer.get("scale", [1, 1, 1])
+        inner["translation"] = [a + b * c for a, b, c in zip(t, s, inner.get("translation", [0, 0, 0]))]
+        inner["scale"] = [a * b for a, b in zip(s, inner.get("scale", [1, 1, 1]))]
+        if "extras" in outer:
+            inner["extras"] = outer["extras"]
+        gone[i] = outer["children"][0]
+    if not gone:
+        return 0
+    keep = [i for i in range(len(nodes)) if i not in gone]
+    place = {old: new for new, old in enumerate(keep)}
+    for holder in nodes:
+        if "children" in holder:
+            holder["children"] = [place[gone.get(i, i)] for i in holder["children"]]
+    for scene in gltf.get("scenes", ()):
+        scene["nodes"] = [place[gone.get(i, i)] for i in scene.get("nodes", ())]
+    for t in targets:
+        t["node"] = place[t["node"]]
+    gltf["nodes"] = [nodes[i] for i in keep]
+    return len(gone)
+
+
+def fold_file(path):
+    gltf, blob = read_glb(path)
+    n = fold(gltf)
+    if n:
+        write_glb(path, gltf, blob)
+    return n

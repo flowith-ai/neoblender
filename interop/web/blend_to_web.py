@@ -19,20 +19,31 @@ What it writes into --out:
 Static scenes: everything is baked at --frame. --anim keeps object animation (glTF) and skips lightmaps
 for animated objects. Run with --disable-autoexec: scripts embedded in a downloaded .blend never run.
 """
-import bpy, bmesh, json, math, os, sys, time, zlib
+import bpy, bmesh, json, math, os, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bake_checks import Passes, emitting_ids  # noqa: E402
-from mathutils import Matrix  # noqa: E402
+from bake_checks import GpuErrors, Passes, emitting_ids  # noqa: E402
+from looks import head_on_tint, material_means  # noqa: E402
+from angle_glass import curve as facing_curve  # noqa: E402
+from cutouts import drawn_as  # noqa: E402
+from mathutils import Matrix, Vector  # noqa: E402
 from flat_styles import (CULL, Lit, Occlusion, Unlit, explicit_emission, for_eevee, reads_shader,  # noqa: E402
                          sky_light, trees)
+import box_projection  # noqa: E402
+from constant_looks import constant_glow, factor  # noqa: E402
 from legacy import modernize  # noqa: E402
 from node_groups import open_groups  # noqa: E402
+import object_random  # noqa: E402
 from portal import apply as apply_portals, find as find_portals  # noqa: E402
 from rays import Unseen, unseen  # noqa: E402
 from light_nodes import blackbody, light_shader  # noqa: E402
+from facing import behind, drawn_part, patches, viewpoints  # noqa: E402
 
 import numpy as np
+
+from planar import planar_materials  # noqa: E402
+from scatter import scattered_albedo, scattered_materials  # noqa: E402
+from scatter_seams import paired_edges, stitch  # noqa: E402
 
 T0 = time.time()
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
@@ -82,6 +93,7 @@ MARGIN = int(arg("--margin", "2"))
 PAGES = max(1, int(arg("--pages", "1")))
 # Sets built for one camera: the viewer keeps the orbit within this many degrees of the film's view.
 ORBIT_LIMIT = float(arg("--orbit-limit", "0"))
+PIVOT = float(arg("--pivot", "0"))  # distance along the optical axis, in scene units
 # Lightmaps go through OIDN (Blender's compositor Denoise node): a few hundred samples per texel left dark scenes
 # lit by small lamps speckled.
 LM_DENOISE = not arg("--no-lm-denoise", flag=True)
@@ -162,6 +174,7 @@ def renders(o):
 
 
 GEOM = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
+instance_random = {}  # an instance's Object Info > Random, by the session_uid of the object made of it
 bpy.ops.object.select_all(action="DESELECT")
 for o in list(sc.objects):
     if o.type == "EMPTY" and o.instance_type in {"COLLECTION"} and renders(o):
@@ -173,6 +186,7 @@ for o in list(sc.objects):
 if bpy.context.selected_objects:
     vl.objects.active = bpy.context.selected_objects[0]
     before = set(sc.objects)
+    instances = object_random.of_instances(bpy.context.evaluated_depsgraph_get())
     try:
         bpy.ops.object.duplicates_make_real(use_base_parent=True, use_hierarchy=True)
         note(f"instances made real ({len(bpy.context.selected_objects)} objects)")
@@ -184,6 +198,8 @@ if bpy.context.selected_objects:
             bpy.data.objects.remove(c, do_unlink=True)
         if twice:
             note(f"{len(twice)} curves with nodes came out twice: one copy kept")
+        vl.update()
+        instance_random = object_random.made_real(set(sc.objects) - before, instances)
     except Exception as e:
         note(f"duplicates_make_real: {e}")
 
@@ -568,6 +584,9 @@ alpha_mats = {n for n, m in mats.items() if uses_transparency(m)}
 for n in alpha_mats:
     kinds[n] = "bake"
 bake_mats = {n for n, k in kinds.items() if k == "bake"}
+# What glows in one colour all over, read before the bakes swap shaders (constant_looks.py). A see-through one's light
+# is weighted by its coverage on the page.
+glows = {n: g for n in bake_mats - alpha_mats if (g := constant_glow((out_surface(mats[n]) or (None, None))[1]))}
 # Sky portals (window cards lighting the room with the sky): found now, while the slots still hold the original
 # materials; they light the bakes and give way to the world afterwards (portal.py).
 try:
@@ -584,6 +603,156 @@ for o in meshes:
     lm = LIGHTMAP and o.name not in animated
     if uses_bake or lm:
         needs_atlas.append(o)
+
+
+def orbit_centre(lo, hi):
+    """The point the viewer's orbit turns around: its own rule, the middle of the box, unless pivot.py says otherwise."""
+    at = sc.camera.matrix_world.translation
+    return (lo + hi) / 2 if not PIVOT else np.array(
+        at + (sc.camera.matrix_world.to_3x3() @ Vector((0, 0, -1))).normalized() * PIVOT)
+
+
+if not ANIM and sc.camera and sc.camera.data.type == "PERSP" and not PIVOT and meshes:
+    from pivot import centre_distance, seen
+
+    _cam, _dg = sc.camera, bpy.context.evaluated_depsgraph_get()
+    _pts = np.array([o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box])
+    _ahead = np.array((_cam.matrix_world.to_3x3() @ Vector((0, 0, -1))).normalized())
+    _dof = _cam.data.dof
+    _focus = None
+    if _dof.use_dof:
+        _focus = _dof.focus_distance if not _dof.focus_object else (
+            _dof.focus_object.matrix_world.translation - _cam.matrix_world.translation).length
+    PIVOT = centre_distance(float(((_pts.min(0) + _pts.max(0)) / 2 - np.array(_cam.matrix_world.translation)) @ _ahead),
+                            _focus, seen(sc, _dg, 1.0), seen(sc, _dg, 0.5)) or 0
+if PIVOT:
+    note(f"the orbit turns around a point {PIVOT:.2f} m ahead")
+
+
+def is_glass(mat):
+    return bool(mat and mat.use_nodes and mat.node_tree) and any(
+        n.bl_idname in ("ShaderNodeBsdfGlass", "ShaderNodeBsdfRefraction")
+        or (n.bl_idname == "ShaderNodeBsdfPrincipled"
+            and (n.inputs["Transmission Weight"].links or n.inputs["Transmission Weight"].default_value > 0.01))
+        for n in mat.node_tree.nodes)
+
+
+def see_through(mat):
+    return uses_transparency(mat) or is_glass(mat)
+
+
+def turn_to_viewer(objs, samples=12):
+    """Turns round the faces a visitor sees from behind (facing.py), so their light is baked on the side in view.
+
+    Glass doesn't hide what is in it and isn't turned itself: its front tells rays whether they enter or leave."""
+    from mathutils import Vector as _V
+    from mathutils.bvhtree import BVHTree
+
+    clear_mat = {n: see_through(m) for n, m in mats.items()}
+    both = {n for n, m in mats.items() if m.use_nodes and m.node_tree and any(
+        x.bl_idname == "ShaderNodeNewGeometry" and x.outputs["Backfacing"].links for nt in trees(m) for x in nt.nodes)}
+    rng = np.random.default_rng(1)
+    verts, tris, base = [], [], 0
+    pts, nrm, own, area, where = [], [], [], [], []
+    turnable, count = set(objs), 0
+    for o in meshes:
+        me = o.data
+        nv, nf, nl = len(me.vertices), len(me.polygons), len(me.loops)
+        read = lambda coll, name, n, t: (lambda a: (coll.foreach_get(name, a), a)[1])(np.empty(n, t))  # noqa: E731
+        M = np.array(o.matrix_world, dtype=np.float64)
+        co = read(me.vertices, "co", nv * 3, np.float32).reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        slot = read(me.polygons, "material_index", nf, np.int32)
+        names = [s.material.name if s.material else "" for s in o.material_slots] or [""]
+        glass = np.array([clear_mat.get(n, False) for n in names])[np.minimum(slot, len(names) - 1)]
+        me.calc_loop_triangles()
+        nt = len(me.loop_triangles)
+        t = read(me.loop_triangles, "vertices", nt * 3, np.int32).reshape(-1, 3)
+        t = t[~glass[read(me.loop_triangles, "polygon_index", nt, np.int32)]]
+        verts.append(co)
+        tris.append(t + base)
+        base += nv
+        if o not in turnable or glass.all():
+            continue
+        lv = read(me.loops, "vertex_index", nl, np.int32)
+        starts = read(me.polygons, "loop_start", nf, np.int32)
+        face = np.repeat(np.arange(nf), np.diff(np.r_[starts, nl]))
+        edges = read(me.edges, "vertices", len(me.edges) * 2, np.int32).reshape(-1, 2)
+        label = patches(read(me.loops, "edge_index", nl, np.int32), lv, edges[:, 0], face, nf)
+        # samples: the middles of triangles (a concave face's own middle can lie outside it)
+        ti = read(me.loop_triangles, "vertices", nt * 3, np.int32).reshape(-1, 3)
+        tf = read(me.loop_triangles, "polygon_index", nt, np.int32)
+        n = np.cross(co[ti[:, 1]] - co[ti[:, 0]], co[ti[:, 2]] - co[ti[:, 0]]) * np.sign(np.linalg.det(M[:3, :3]))
+        a = np.linalg.norm(n, axis=1) / 2
+        n /= np.maximum(2 * a, 1e-30)[:, None]
+        # We flip entire connected patches. Do not let an opaque neighbour turn
+        # glass, a backface shader or a deliberately single-sided face around.
+        protected = glass | np.array([x in both or x in culled for x in names])[np.minimum(slot, len(names) - 1)]
+        skip = np.isin(label[tf], label[protected]) | (a <= 0)
+        # up to `samples` triangles of each patch, bigger ones likelier
+        ids = np.flatnonzero(~skip)
+        ids = ids[np.lexsort((rng.exponential(size=len(ids)) / a[ids], label[tf[ids]]))]
+        first = np.flatnonzero(np.r_[True, np.diff(label[tf[ids]]) != 0]) if len(ids) else np.zeros(0, int)
+        rank = np.arange(len(ids)) - np.repeat(first, np.diff(np.r_[first, len(ids)]))
+        size = np.bincount(label[tf], a, nf)
+        ids = ids[rank < samples]
+        pts.append(co[ti[ids]].mean(axis=1))
+        nrm.append(n[ids])
+        own.append(label[tf[ids]] + count)
+        area.append(size[label[tf[ids]]])
+        where.append((count, o, label))
+        count += nf
+    if not where:
+        return
+    allv = np.concatenate(verts)
+    lo_, hi_ = allv.min(axis=0), allv.max(axis=0)
+    diag = float(np.linalg.norm(hi_ - lo_))
+    cm = sc.camera.matrix_world
+    fwd = np.array(cm.to_3x3() @ _V((0, 0, -1)))
+    cam_ = np.array(cm.translation) - (fwd * 30 * diag if sc.camera.data.type == "ORTHO" else 0)
+    centre = orbit_centre(lo_, hi_)
+    fwd /= max(1e-12, np.linalg.norm(fwd))
+    target = cam_ + fwd * max(0.02, float((centre - cam_) @ fwd))
+    near = sc.camera.data.clip_start if sc.camera.data.type == "PERSP" else 0.0
+    cam_, ring = viewpoints(cam_, fwd, centre, ORBIT_LIMIT)
+    tree = BVHTree.FromPolygons(allv.tolist(), np.concatenate(tris).tolist(), all_triangles=True)
+    eps = 1e-5 * diag
+
+    def clear(p, v):
+        d = _V(v) - _V(p)
+        far = drawn_part(p, v, target, near) if near else d.length
+        if far <= 2 * eps:
+            return False
+        d.normalize()
+        return tree.ray_cast(_V(p) + d * eps, d, far - 2 * eps)[0] is None
+
+    pts, nrm, own, area = (np.concatenate(x) for x in (pts, nrm, own, area))
+    big = area > 1e-9 * diag * diag  # specks don't matter, and there can be a great many
+    turned = behind(pts[big], nrm[big], own[big], cam_, ring, clear)
+    total, names = 0, []
+    for start, o, label in where:
+        faces = np.flatnonzero(np.isin(label + start, list(turned))) if turned else []
+        if not len(faces):
+            continue
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        me = o.data
+        custom = None
+        if me.has_custom_normals:
+            custom = read(me.corner_normals, "vector", len(me.loops) * 3, np.float32).reshape(-1, 3)
+        for f in faces:
+            p = me.polygons[int(f)]
+            p.flip()  # keeps the first corner and reverses the rest, UVs and all
+            if custom is not None:
+                a, b = p.loop_start, p.loop_start + p.loop_total
+                custom[a:b] = -np.r_[custom[a:a + 1], custom[a + 1:b][::-1]]
+        if custom is not None:
+            me.normals_split_custom_set(custom.tolist())
+        me.update()
+        total += len(faces)
+        names.append(o.name)
+    if total:
+        note(f"{total} faces on {len(names)} objects turned to where they are seen from: " + ", ".join(names[:12]))
+
 
 # ------------------------------------------------------------------ atlas UVs
 def world_area(o):
@@ -707,6 +876,7 @@ def pack_atlas(objs):
         note(f"atlas page refit into 0..1 (was {lo.round(2).tolist()}..{hi.round(2).tolist()})")
 
 
+without_uvs = set()  # before the atlas adds UV layers
 pages = []
 if needs_atlas:
     if LIGHTMAP:
@@ -722,6 +892,7 @@ if needs_atlas:
     for o in needs_atlas:
         me = o.data
         if not me.uv_layers:
+            without_uvs.add(me.name)
             me.uv_layers.new(name="UVMap")
         # keep the UV map the textures read (active render) as TEXCOORD_0, drop the rest. Those read by name stay for
         # the bakes where every material is baked: the atlas alone goes into the file then.
@@ -751,6 +922,15 @@ if needs_atlas:
     if DENSITY_PATH and sc.camera:
         note("atlas density follows the camera path")
 
+
+# Reversing a patch before unwrapping can repack unrelated islands on
+# the page. Flip only after packing. Blender reverses the corner UVs
+# with the polygon, so each vertex keeps its original atlas location.
+if LIGHTMAP and needs_atlas and sc.camera and not ANIM:
+    try:
+        turn_to_viewer([o for o in needs_atlas if o.name not in animated])
+    except Exception as e:  # a scene this can't read is baked as it was modelled
+        note(f"check for faces seen from behind skipped: {e}")
 
 # ------------------------------------------------------------------ baking helpers
 def new_image(name, float_buffer, color=(0, 0, 0, 1)):
@@ -782,7 +962,7 @@ def set_targets(img, objs):
     return added
 
 
-def bake(kind, img, objs, samples, pass_filter=None, normal_space="TANGENT", margin=MARGIN):
+def bake(kind, img, objs, samples, pass_filter=None, normal_space="TANGENT", margin=MARGIN, margin_type="EXTEND"):
     sc.cycles.samples = samples
     sc.cycles.use_denoising = False
     set_targets(img, objs)
@@ -790,15 +970,45 @@ def bake(kind, img, objs, samples, pass_filter=None, normal_space="TANGENT", mar
     for o in objs:
         o.select_set(True)
     vl.objects.active = objs[0]
-    kw = dict(type=kind, margin=margin, margin_type="EXTEND", use_clear=True, target="IMAGE_TEXTURES",
+    kw = dict(type=kind, margin=margin, margin_type=margin_type, use_clear=True, target="IMAGE_TEXTURES",
               uv_layer="nb_atlas")
     if pass_filter is not None:
         kw["pass_filter"] = pass_filter
     if kind == "NORMAL":
         kw.update(normal_space=normal_space)
     t = time.time()
-    bpy.ops.object.bake(**kw)
+    lost = False
+    if sc.cycles.device == "GPU":
+        with GpuErrors() as gpu:
+            bpy.ops.object.bake(**kw)
+        lost = gpu.lost
+    else:
+        bpy.ops.object.bake(**kw)
     note(f"baked {kind} {sorted(pass_filter or [])} {samples} spp in {time.time() - t:.1f}s")
+    return lost
+
+
+def bake_page(kind, name, proxy, samples, fill=(0, 0, 0, 1), keep=False, **kw):
+    """Retry a lost material or normal page. A valid black emission or mask still has coverage in alpha."""
+    original = sc.cycles.device
+    try:
+        for device in (original, original, "CPU"):
+            sc.cycles.device = device
+            img = new_image(name, True, fill)
+            try:
+                lost = bake(kind, img, [proxy], samples, **kw)
+                page = pixels(img)
+                if device == "CPU" or (not lost and page.any()):
+                    if keep:  # Occlusion.answer reads the Blender image itself.
+                        result, img = img, None
+                        return result
+                    return page
+                note(f"{name}: {'GPU error' if lost else 'empty page'}, retrying")
+            finally:
+                if img is not None:
+                    bpy.data.images.remove(img)
+    finally:
+        sc.cycles.device = original
 
 
 def unkey(path):
@@ -904,10 +1114,24 @@ class EmitSwap:
                 nt.nodes.remove(n)
 
 
+def sphere_map(co):
+    """Where Cycles puts a mesh without UVs for the tangents of its normal maps (map_to_sphere)."""
+    x, y, z = np.asarray(co, dtype=np.float64).T
+    r = np.sqrt(x * x + y * y + z * z)
+    u = np.where((x == 0) & (y == 0), 0.0, 0.5 - np.arctan2(x, y) / (2 * np.pi))
+    v = 1.0 - np.arccos(np.clip(z / np.maximum(r, 1e-30), -1, 1)) / np.pi
+    return np.stack([u, v], 1) * (r > 0)[:, None]
+
+
 class CoordSwap:
     """The bake proxy joins many objects into one, so Object and Generated texture coordinates and Object Info are read
     from per-vertex attributes that keep each part's own values (procedural patterns stay where they were, a forest
     whose trees take their hue from the object's colour keeps its hues)."""
+
+    # With nothing plugged in, these read Generated (each checked against a Cycles render). White Noise doesn't.
+    # Blender hides their socket's value for that very reason: `hide_value` says nothing against them.
+    READS_GENERATED = {"ShaderNodeTex" + k for k in
+                       ("Brick", "Checker", "Gabor", "Gradient", "Magic", "Noise", "Voronoi", "Wave")}
 
     SOCKETS = {
         "ShaderNodeTexCoord": (("Object", "nb_obj", "Vector"), ("Generated", "nb_gen", "Vector")),
@@ -931,6 +1155,15 @@ class CoordSwap:
                     attrs[name] = a
                 return attrs[name].outputs[out]
 
+            own, made = [], []
+
+            def normal():
+                if not own:
+                    n, nodes = box_projection.own_normal(nt, attr)
+                    own.append(n)
+                    made.extend(nodes)
+                return own[0]
+
             for n in list(nt.nodes):
                 if n.bl_idname in sockets and getattr(n, "object", None) is None:
                     for out_name, name, kind in sockets[n.bl_idname]:
@@ -943,19 +1176,38 @@ class CoordSwap:
                 elif n.bl_idname == "ShaderNodeVertexColor" and not n.layer_name:
                     n.layer_name = "nb_vcol"
                     self.saved.append((nt, "layer", [n]))
-                elif (n.bl_idname.startswith("ShaderNodeTex") and n.bl_idname not in
-                      ("ShaderNodeTexImage", "ShaderNodeTexEnvironment", "ShaderNodeTexCoord")):
-                    v = n.inputs.get("Vector")
-                    if v is not None and not v.links and not v.hide_value:
+                elif n.bl_idname in self.READS_GENERATED:
+                    v = n.inputs["Vector"]
+                    if not v.links:
                         nt.links.new(attr("nb_gen"), v)
                         self.saved.append((nt, None, [v]))
-            self.saved.append((nt, "nodes", list(attrs.values())))
+                elif n.bl_idname == "ShaderNodeNormalMap" and n.space == "TANGENT" and not n.uv_map and own_tangents:
+                    n.uv_map = tangent_name
+                    self.saved.append((nt, "uv_map", [n]))
+            # Last: their copies read what the coordinates above were just plugged into.
+            for n in list(nt.nodes):
+                if n.bl_idname == "ShaderNodeTexCoord" and n.object is None and n.outputs["Normal"].links:
+                    new = {"Normal": normal()}
+                elif n.bl_idname == "ShaderNodeTexImage" and n.projection == "BOX" and n.image:
+                    new, nodes = box_projection.flat(nt, n, normal())
+                    made += nodes
+                else:
+                    continue
+                for name, source in new.items():
+                    o = n.outputs[name]
+                    targets = [l.to_socket for l in o.links]
+                    for t in targets:
+                        nt.links.new(source, t)
+                    self.saved.append((nt, o, targets))
+            self.saved.append((nt, "nodes", made + list(attrs.values())))
 
     def restore(self):
         for nt, o, targets in reversed(self.saved):
             if o == "nodes":
                 for a in targets:
                     nt.nodes.remove(a)
+            elif o == "uv_map":
+                targets[0].uv_map = ""
             elif o == "layer":
                 targets[0].layer_name = ""
             elif o is None:
@@ -989,7 +1241,23 @@ def unmirror(me, world, sign=1):
         me.normals_split_custom_set(normals[corners].tolist())
 
 
+used_nodes = [n for m in mats.values() for nt in trees(m) for n in nt.nodes]
+own_normals = any((n.bl_idname == "ShaderNodeTexImage" and n.projection == "BOX") or
+                  (n.bl_idname == "ShaderNodeTexCoord" and n.outputs["Normal"].links) for n in used_nodes)
+own_tangents = bool(without_uvs) and any(n.bl_idname == "ShaderNodeNormalMap" and n.space == "TANGENT"
+                                         and not n.uv_map for n in used_nodes)
+tangent_name = "nb_tangent"
+# Leave a slot for nb_main in the joined mesh as well as one for the tangent frame.
+if own_tangents and any(len(o.data.uv_layers) >= 7 for o in meshes + cards):
+    own_tangents = False
+    note("keeping existing tangents: UV layer limit")
+if own_tangents:
+    names_in_use = {a.name for me in bpy.data.meshes for a in me.attributes}
+    while tangent_name in names_in_use:
+        tangent_name += "_"
 PART_ATTRS = ("nb_obj", "nb_gen", "nb_color", "nb_place", "nb_random", "nb_back", "nb_unseen")
+if own_normals:
+    PART_ATTRS += box_projection.AXES
 page_images = {}  # baked page image -> its size in the file
 unnamed_colors = any(n.bl_idname == "ShaderNodeVertexColor" and not n.layer_name
                      for m in mats.values() for nt in trees(m) for n in nt.nodes)
@@ -1020,21 +1288,43 @@ def faces_away(o, eye):
     return area[away].sum() > 0.9 * area.sum()
 
 
-def part_attrs(me, o):
+def part_attrs(me, o, proxy_inverse=None):
     """What CoordSwap reads, on mesh `me` of object `o`."""
     n = len(me.vertices)
     co = np.empty(n * 3, dtype=np.float32)
     me.vertices.foreach_get("co", co)
     co = co.reshape(-1, 3)
-    lo, hi = co.min(axis=0), co.max(axis=0)
-    # Blender's own Random isn't in the Python API: any number that stays with the object will do.
-    values = (co, (co - lo) / np.maximum(hi - lo, 1e-6), tuple(o.color)[:3], tuple(o.matrix_world.translation),
-              (zlib.crc32(o.name.encode()) / 2**32,) * 3, (float(o.name in turned),) * 3, unseen(o))
+    # Blender allows an explicit texture space independent of the bounds. Flat parts have thickness here too.
+    loc, size = np.array(me.texspace_location), np.array(me.texspace_size)
+    size[size == 0] = 1
+    generated = (co - loc) / (2 * size) + 0.5
+    rnd = instance_random.get(o.session_uid)
+    if rnd is None:
+        rnd = object_random.by_name(o.name)
+    values = (co, generated, tuple(o.color)[:3], tuple(o.matrix_world.translation),
+              (rnd,) * 3, (float(o.name in turned),) * 3, unseen(o))
+    if own_normals:
+        # own_normal starts with a proxy-space normal. To get the part normal, multiply by
+        # transpose(proxy^-1 @ part). On an unjoined object this transform is the identity.
+        axes = np.eye(3) if proxy_inverse is None else np.array(proxy_inverse @ o.matrix_world.to_3x3())
+        values += tuple(axes.T)
     for name, v in zip(PART_ATTRS, values):
         if name in me.attributes:
             me.attributes.remove(me.attributes[name])
         a = me.attributes.new(name, "FLOAT_VECTOR", "POINT")
         a.data.foreach_set("vector", np.broadcast_to(np.asarray(v, dtype=np.float32), (n, 3)).ravel())
+    if own_tangents:
+        # The active UV name may differ across parts. The tangent frame must be available by
+        # one common name, also on objects sharing these materials outside the proxy.
+        if o.data.name in without_uvs or not me.uv_layers:
+            at = np.empty(len(me.loops), dtype=np.int32)
+            me.loops.foreach_get("vertex_index", at)
+            uv = sphere_map(co)[at].astype(np.float32).ravel()
+        else:
+            uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+            main = next((u for u in me.uv_layers if u.active_render), me.uv_layers[0])
+            main.uv.foreach_get("vector", uv)
+        me.uv_layers.new(name=tangent_name, do_init=False).uv.foreach_set("vector", uv)
     # A Color Attribute node without a name reads the active one, which has another name on another part.
     if "nb_vcol" in me.attributes:
         me.attributes.remove(me.attributes["nb_vcol"])
@@ -1054,10 +1344,14 @@ def part_attrs(me, o):
 def bake_proxy(objs):
     """Join world-space copies of `objs` into one mesh: Cycles then syncs the scene once per pass instead of
     once per object (hundreds of parts took minutes per pass). Originals are hidden while it exists."""
+    # Join keeps the first object's transform. A mirrored first part is put into world
+    # space by unmirror below, so in that case the proxy's transform is the identity.
+    first = objs[0].matrix_world.to_3x3()
+    inverse = Matrix.Identity(3) if first.determinant() < 0 else first.inverted_safe()
     dups = []
     for o in objs:
         me = o.data.copy()
-        part_attrs(me, o)
+        part_attrs(me, o, inverse)
         # Joining matches UV maps by name, and only the first part's stays the one textures read: parts whose map is
         # called something else lost their pictures (Lynxsdesign: 35 materials). All read a copy with one name.
         main = next((u.name for u in me.uv_layers if u.active_render), None)
@@ -1242,10 +1536,13 @@ def const_fallback(v):
 lm_info = None
 bake_objs = [o for o in needs_atlas if any(s.material and s.material.name in bake_mats for s in o.material_slots)]
 lm_objs = [o for o in needs_atlas if o.name not in animated] if LIGHTMAP else []
+# Read the original graphs before modernize folds away their angle dependence.
+by_angle = {n: c for n in sorted(alpha_mats) if (c := facing_curve(mats[n]))}
 if sc.camera:
     for o in lm_objs:
         if faces_away(o, sc.camera.matrix_world.translation) and not any(
-                sl.material and sl.material.name in culled for sl in o.material_slots):
+                sl.material and (sl.material.name in culled or sl.material.name in by_angle or is_glass(sl.material))
+                for sl in o.material_slots):
             unmirror(o.data, Matrix(), -1)
             turned.add(o.name)
     if turned:
@@ -1269,8 +1566,15 @@ def sss_of(m):
 sss_mats = {n for n, m in mats.items() if n in bake_mats and sss_of(m)} if LIGHTMAP else set()
 
 
+def diffuse_share(m):
+    """How much of a material's surface is diffuse once the transmission it is exported with is taken off."""
+    pr = principled_of(m)
+    t = pr.inputs.get("Transmission Weight") if pr is not None else None
+    return 1.0 if t is None or t.links else 1.0 - min(1.0, max(0.0, float(t.default_value)))
+
+
 class MaskSwap:
-    """White emission on the named materials, black elsewhere: which texels belong to them."""
+    """Each named material emits its value, black elsewhere: which texels belong to them."""
 
     def __init__(self, mats_, names):
         self.saved = []
@@ -1281,7 +1585,7 @@ class MaskSwap:
             out, _ = r
             nt = m.node_tree
             em = nt.nodes.new("ShaderNodeEmission")
-            v = 1.0 if m.name in names else 0.0
+            v = names.get(m.name, 0.0)
             em.inputs["Color"].default_value = (v, v, v, 1)
             old = out.inputs["Surface"].links[0].from_socket if out.inputs["Surface"].links else None
             nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
@@ -1316,7 +1620,29 @@ class IdSwap:
     restore = MaskSwap.restore
 
 
-def bake_lightmap(proxy, tag, with_color, light=("DIRECT", "INDIRECT"), samples=LM_SAMPLES):
+def scattered_margin(objects, names):
+    """Can Cycles borrow padding from adjacent faces of the coloured diffuse pass?"""
+    # Cycles chooses one mode per bake. Keep independent padding if a
+    # scattering mesh has a material boundary or a split normal that
+    # neighbouring faces might carry across the cut.
+    if not names:
+        return "EXTEND"
+    for obj in objects:
+        slots = {s.material.name if s.material else None for s in obj.material_slots}
+        if not slots.intersection(names):
+            continue
+        mesh = obj.data
+        if len(slots) != 1 or mesh.has_custom_normals:
+            return "EXTEND"
+        for items, field, expected in ((mesh.polygons, "use_smooth", True), (mesh.edges, "use_edge_sharp", False)):
+            flags = np.empty(len(items), dtype=bool)
+            items.foreach_get(field, flags)
+            if (flags != expected).any():
+                return "EXTEND"
+    return "ADJACENT_FACES"
+
+
+def bake_lightmap(proxy, tag, with_color, light=("DIRECT", "INDIRECT"), samples=LM_SAMPLES, color_margin="EXTEND"):
     """Cycles' diffuse irradiance on one page (and, for subsurface pages, the coloured diffuse result)."""
     # One long GPU bake (a 4K atlas at hundreds of samples) can outlive the GPU watchdog and come back
     # black: bake in passes of about 200 million samples with different seeds and average them.
@@ -1329,50 +1655,80 @@ def bake_lightmap(proxy, tag, with_color, light=("DIRECT", "INDIRECT"), samples=
         jobs["full"] = {"COLOR", "DIRECT", "INDIRECT"}
     sums, covered = {k: Passes() for k in jobs}, np.zeros((ATLAS, ATLAS), dtype=bool)
 
-    def one(key, i, attempts):
-        for attempt in attempts:
-            sc.cycles.seed = LM_SEED + i
-            # a fresh image every pass: re-baking into the same one sometimes reads back cleared
-            img = new_image(f"nb_{key}{tag}_{i}_{attempt}", True)
-            bake("DIFFUSE", img, [proxy], max(1, samples // passes), jobs[key])
+    original = sc.cycles.device
+    spp = max(1, samples // passes)
+
+    def shot(key, i, seed, count):
+        sc.cycles.seed = LM_SEED + seed
+        # Cycles sometimes returns cleared pixels when baking again into an old image.
+        img = new_image(f"nb_{key}{tag}_{i}_{seed}", True)
+        try:
+            margin_type = color_margin if key == "full" else "EXTEND"
+            lost = bake("DIFFUSE", img, [proxy], count, jobs[key], margin_type=margin_type)
             part = pixels(img)
+            if sc.cycles.device == "GPU" and (lost or not part.any()):
+                note(f"{key} pass {i}: {'GPU error' if lost else 'empty page'}")
+                return None
             covered[part[..., 3] > 0] = True
-            part = part[..., :3].copy()
+            return part[..., :3].copy()
+        finally:
             bpy.data.images.remove(img)
-            if part.max() > 0:
-                break
-            # A discarded Metal command buffer comes back black: one more try on the GPU, then the CPU.
-            device = "GPU" if attempt == 0 and (BAKE_DEVICE or "GPU") == "GPU" else "CPU"
-            note(f"empty lightmap pass, baking it again on the {device}")
-            sc.cycles.device = device
-        sc.cycles.device = BAKE_DEVICE or "GPU"  # one bad pass doesn't send the rest to the CPU
-        return part
+
+    def cpu(key, i):
+        try:
+            sc.cycles.device = "CPU"
+            return shot(key, i, i, spp)
+        finally:
+            sc.cycles.device = original
+
+    def one(key, i):
+        """Return a pass and whether it ran on the CPU, whose result needs no further retries."""
+        part = shot(key, i, i, spp)
+        if part is not None:
+            return part, original == "CPU"
+        # A shorter job can get through on a busy GPU. Keep the same sample count even below 4 spp.
+        pieces = min(4, spp)
+        count, extra = divmod(spp, pieces)
+        note(f"retrying {key} pass {i} in {pieces} pieces on the GPU")
+        total = 0
+        for k in range(pieces):
+            n = count + (k < extra)
+            seed = i + passes * (k + 1)
+            part = shot(key, i, seed, n)
+            if part is None and pieces > 1:
+                part = shot(key, i, seed, n)
+            if part is None:
+                note(f"retrying {key} pass {i} on the CPU")
+                return cpu(key, i), True
+            total = total + part * (n / spp)
+        return total, False
 
     for i in range(passes):
         for key in jobs:
-            again = sums[key].add(i, one(key, i, range(3)))
-            while again:
-                j, was = again.pop()
+            part, trusted = one(key, i)
+            for j, was in sums[key].add(i, part, trust=trusted):
                 note(f"lightmap pass {j} ({key}) lacks part of its light, baking it again")
-                if sums[key].add(j, one(key, j, range(3, 6)), was=was):
+                part, trusted = one(key, j)
+                if sums[key].add(j, part, was=was, trust=trusted):
                     note(f"lightmap pass {j} ({key}) lost light twice, baking it on the CPU")
-                    sc.cycles.device = "CPU"
-                    sums[key].add(j, one(key, j, range(6, 9)), trust=True)
+                    sums[key].add(j, cpu(key, j), trust=True)
     acc = {k: sums[k].finish() if k in sums else None for k in ("irr", "full")}
     normals = None
     if LM_DENOISE:
-        img = new_image(f"nb_guide{tag}", True)
-        # Fine bumps (cloth) turn from texel to texel: one sample each made a noisy guide, and the light kept its noise.
-        bake("NORMAL", img, [proxy], 32, normal_space="OBJECT")
-        n = pixels(img)
+        # Fine bumps need more than a single sample for a useful guide.
+        n = bake_page("NORMAL", f"nb_guide{tag}", proxy, 32, normal_space="OBJECT")
         normals = np.where(covered[..., None], n[..., :3] * 2 - 1, 0).astype(np.float32)
-        bpy.data.images.remove(img)
     irr, full = (None if acc[k] is None else fill_gaps(acc[k] / passes, covered) for k in ("irr", "full"))
     return irr, full, normals
 
 
+LOOKS = ("Specular IOR Level", "Coat Weight", "Coat Roughness")
+
+
 def bake_maps(proxy, proxy_mats, with_mask, flat=None):
     """Base colour, roughness/metal, transparency, normal and emission of one page's baked materials."""
+    if BAKE_DEVICE:
+        sc.cycles.device = BAKE_DEVICE
     maps = {}
     lit = None
     if flat is not None:
@@ -1385,70 +1741,75 @@ def bake_maps(proxy, proxy_mats, with_mask, flat=None):
     shade = Occlusion(proxy_mats if culled & {m.name for m in proxy_mats} else [])
     try:
         if shade.mats:
-            img = new_image("nb_occlusion", True)
             shells = culled - {m.name for m in shade.mats}  # a basket seen from one side still needs its own
             bare, bare_done = without(proxy, shells)
             shade.show()
             try:
-                bake("EMIT", img, [bare], MAT_SAMPLES)
+                img = bake_page("EMIT", "nb_occlusion", bare, MAT_SAMPLES, keep=True)
             finally:
                 shade.restore()
                 bare_done()
-            pixels(img)
             shade.answer(img, "nb_atlas")
         sw = EmitSwap(proxy_mats, "Base Color", fallback_color)
-        img = new_image("nb_base", True)
         try:
-            bake("EMIT", img, [proxy], MAT_SAMPLES)
+            maps["base"] = bake_page("EMIT", "nb_base", proxy, MAT_SAMPLES)
         finally:
             sw.restore()
-        maps["base"] = pixels(img)
-        sw = EmitSwap(proxy_mats, ("Roughness", "Metallic"), (const_fallback(0.5), const_fallback(0.0)))
-        img = new_image("nb_rm", True)
+        # Specular shares the third channel of the existing bake. Only driven
+        # coat inputs require a separate pass.
+        sw = EmitSwap(proxy_mats, ("Roughness", "Metallic", LOOKS[0]), [const_fallback(v) for v in (0.5, 0, 0.5)])
         try:
-            bake("EMIT", img, [proxy], MAT_SAMPLES)
+            rm = bake_page("EMIT", "nb_rm", proxy, MAT_SAMPLES)
         finally:
             sw.restore()
-        rm = pixels(img)
         maps["rough"], maps["metal"] = rm[..., 0], rm[..., 1]
         if alpha_mats:
             sw = TransparencySwap(proxy_mats)
-            img = new_image("nb_transparency", True)
             try:
-                bake("EMIT", img, [proxy], MAT_SAMPLES)
+                alpha = bake_page("EMIT", "nb_transparency", proxy, MAT_SAMPLES)
             finally:
                 sw.restore()
-            maps["alpha"] = 1.0 - np.clip(pixels(img)[..., 0], 0, 1)
+            maps["alpha"] = 1.0 - np.clip(alpha[..., 0], 0, 1)
         else:
             maps["alpha"] = np.ones(maps["base"].shape[:2], dtype=np.float32)
-        img = new_image("nb_normal", True, (0.5, 0.5, 1, 1))
-        bake("NORMAL", img, [proxy], MAT_SAMPLES)
-        maps["normal"] = pixels(img)
-        img = new_image("nb_emission", True)
-        bake("EMIT", img, [proxy], MAT_SAMPLES)
-        maps["emission"] = pixels(img)
-        if (maps["emission"][..., :3] > 0).any():
+        maps["normal"] = bake_page("NORMAL", "nb_normal", proxy, MAT_SAMPLES, (0.5, 0.5, 1, 1))
+        maps["emission"] = bake_page("EMIT", "nb_emission", proxy, MAT_SAMPLES)
+        driven = {}
+        for m in proxy_mats:
+            pr = principled_of(m)
+            keys = [k for k in LOOKS if pr and k in pr.inputs and pr.inputs[k].links]
+            if keys:
+                driven[m.name] = keys
+        if with_mask or driven or (maps["emission"][..., :3] > 0).any():
             sw = IdSwap(proxy_mats)
-            img = new_image("nb_ids", True)
             # The scene's own clamp would cut the numbers (Classroom clamps direct light at 5.5).
             clamps = sc.cycles.sample_clamp_direct, sc.cycles.sample_clamp_indirect
             sc.cycles.sample_clamp_direct = sc.cycles.sample_clamp_indirect = 0
             try:
                 # No margin: past an island's edge Blender averages the numbers around it into one of nobody's.
-                bake("EMIT", img, [proxy], 1, margin=0)
+                ids = bake_page("EMIT", "nb_ids", proxy, 1, margin=0)
             finally:
                 sc.cycles.sample_clamp_direct, sc.cycles.sample_clamp_indirect = clamps
                 sw.restore()
-            maps["ids"] = pixels(img)[..., 0].copy()
+            maps["ids"] = ids[..., 0].copy()
             maps["id_names"] = sw.names
+            if driven:
+                channels = [rm[..., 2]]
+                if any(k in keys for keys in driven.values() for k in LOOKS[1:]):
+                    sw = EmitSwap(proxy_mats, LOOKS[1:], [const_fallback(v) for v in (0.0, 0.03)])
+                    try:
+                        coat = bake_page("EMIT", "nb_coat", proxy, MAT_SAMPLES)
+                    finally:
+                        sw.restore()
+                    channels.extend([coat[..., 0], coat[..., 1]])
+                maps["looks"] = material_means(channels, maps["ids"], maps["id_names"], driven, LOOKS)
         if with_mask:
-            sw = MaskSwap(proxy_mats, sss_mats)
-            img = new_image("nb_sss", True)
+            sw = MaskSwap(proxy_mats, {m.name: diffuse_share(m) for m in proxy_mats if m.name in sss_mats})
             try:
-                bake("EMIT", img, [proxy], 1)
+                sss = bake_page("EMIT", "nb_sss", proxy, 1)
             finally:
                 sw.restore()
-            maps["sss"] = pixels(img)[..., 0] > 0.5
+            maps["sss"] = sss[..., 0] * (1.0 - np.clip(maps["metal"], 0, 1))
     finally:
         shade.restore()
         coords.restore()
@@ -1529,6 +1890,8 @@ def coord_attrs(objs):
 
     def undo():
         for me in added:
+            if own_tangents and tangent_name in me.uv_layers:
+                me.uv_layers.remove(me.uv_layers[tangent_name])
             for name in (*PART_ATTRS, "nb_vcol"):
                 if name in me.attributes:
                     me.attributes.remove(me.attributes[name])
@@ -1542,12 +1905,17 @@ if hiding:
     note(f"{len(hiding)} parts that shadows or bounced light don't see stay so: " + ", ".join(hiding[:6]))
 page_lm, page_full, page_maps = [None] * len(pages), [None] * len(pages), [{} for _ in pages]
 page_flat = [None] * len(pages)  # the light Shader to RGB reads
-page_sss = [bool(sss_mats & {s.material.name for o in objs for s in o.material_slots if s.material}) for objs in pages]
+page_scatter = [sss_mats & {s.material.name for o in objs if o in lm_set for s in o.material_slots if s.material}
+                for objs in pages]
+page_sss = [bool(names) for names in page_scatter]
 # The lightmaps first, on the untouched materials (a diffuse bake after the emission swaps came back black on
 # some scenes, and the light should bounce off the materials Cycles renders).
 for k, objs in enumerate(pages):
     if not any(o in lm_set for o in objs):
         continue
+    color_margin = scattered_margin(objs, page_scatter[k])
+    if page_sss[k]:
+        note(f"page {k}: scattered colour margin {color_margin}")
     proxy, proxy_done = bake_proxy(objs)
     # Joined into the proxy, a material's Object and Generated coordinates are the proxy's: the Monster's
     # softboxes, whose strength follows an object-space gradient, gave off almost nothing and the room baked at
@@ -1588,7 +1956,7 @@ for k, objs in enumerate(pages):
     coords = CoordSwap({sl.material for o in around + [proxy] for sl in o.material_slots if sl.material})
     through = Unseen([mats[n] for n in partly], "nb_unseen")
     try:
-        page_lm[k], page_full[k], normals = bake_lightmap(proxy, f"_{k}", page_sss[k])
+        page_lm[k], page_full[k], normals = bake_lightmap(proxy, f"_{k}", page_sss[k], color_margin=color_margin)
     finally:
         through.restore()
         coords.restore()
@@ -1599,6 +1967,15 @@ for k, objs in enumerate(pages):
         page_lm[k] = denoise(page_lm[k], f"irr{k}", normals)
         if page_full[k] is not None:
             page_full[k] = denoise(page_full[k], f"full{k}", normals)
+# Wet ground and other flat, smooth materials the viewer mirrors the scene in. Asked while the materials still are the
+# scene's: the baked ones read their roughness from a picture, and none passed.
+planar = [] if animated else planar_materials(sc, meshes)
+for n, curve in by_angle.items():
+    if curve.pop("front", False):
+        culled.add(n)
+        mats[n].use_backface_culling = True
+if by_angle:
+    note(f"opacity by angle: {', '.join(by_angle)}")
 # Older shader trees (Diffuse, Glossy, ... joined by Mix shaders) as one Principled, so the bakes read their
 # colours and textures (legacy.py).
 modernized = [n for n in sorted(bake_mats) if modernize(mats[n])]
@@ -1614,23 +1991,44 @@ for k, objs in enumerate(pages):
     finally:
         proxy_done()
 
+
+def join_scattered_edges(objects, names, full, irr, maps):
+    """The same physical edge has two UV locations when the atlas cuts it."""
+    ids = {n: i + 1 for i, n in enumerate(maps["id_names"]) if n in names}
+
+    def read(items, key, width=1, dtype=np.int32):
+        values = np.empty(len(items) * width, dtype=dtype)
+        items.foreach_get(key, values)
+        return values.reshape(-1, width) if width > 1 else values
+
+    for obj in objects:
+        slots = np.array([ids.get(s.material.name, 0) if s.material else 0 for s in obj.material_slots])
+        mesh = obj.data
+        if not slots.any() or not mesh.polygons or len(mesh.corner_normals) != len(mesh.loops):
+            continue
+        index = read(mesh.polygons, "material_index")
+        materials = np.zeros(len(index), dtype=int)
+        valid = (index >= 0) & (index < len(slots))
+        materials[valid] = slots[index[valid]]
+        seams, owners = paired_edges(
+            read(mesh.loops, "edge_index"), read(mesh.loops, "vertex_index"), read(mesh.polygons, "loop_start"),
+            read(mesh.corner_normals, "vector", 3, np.float32),
+            read(mesh.uv_layers["nb_atlas"].uv, "vector", 2, np.float32), materials)
+        if len(seams):
+            stitch(full, irr, maps["sss"], maps["ids"], seams, owners)
+
+
+baked_scatter = set()
 if any(x is not None for x in page_lm):
     for k in range(len(pages)):
         if page_full[k] is not None and "sss" in page_maps[k]:
-            mask = page_maps[k]["sss"]
-            irr = page_lm[k]
-            grey = (0.2126 * irr[..., 0] + 0.7152 * irr[..., 1] + 0.0722 * irr[..., 2])[..., None]
-            # The light's colour, from the texels that scatter nothing: the lightmap keeps it and the albedo loses
-            # it, so Render (whose lights have that colour) doesn't tint the scattered colour a second time.
-            plain = (~mask) & (grey[..., 0] > 1e-3)
-            tint = np.ones(3, dtype=np.float32)
-            if plain.any():
-                tint = (irr[plain] / grey[plain]).mean(axis=0)
-                tint = tint / max(1e-4, float(0.2126 * tint[0] + 0.7152 * tint[1] + 0.0722 * tint[2]))
-            light = grey * tint
-            eff = page_full[k] / np.maximum(light, 1e-4)
-            page_maps[k]["base"][..., :3][mask] = np.clip(eff[mask], 0, 1)
-            irr[mask] = light[mask]
+            static = (o for o in pages[k] if o in lm_set)
+            join_scattered_edges(static, page_scatter[k], page_full[k], page_lm[k], page_maps[k])
+            albedo, light, mask, tint = scattered_albedo(page_full[k], page_lm[k], page_maps[k]["sss"])
+            page_maps[k]["base"][..., :3][mask] = albedo[mask]
+            page_lm[k][mask] = light[mask]
+            baked_scatter.update(scattered_materials(page_maps[k]["ids"], page_maps[k]["id_names"],
+                                                      mask, page_scatter[k]))
             note(f"page {k}: {int(mask.sum())} subsurface texels get their scattered colour as albedo "
                  f"(light tint {np.round(tint, 3).tolist()})")
     lit = np.concatenate([x[x.max(axis=2) > 1e-6] for x in page_lm if x is not None])
@@ -1713,7 +2111,36 @@ def baked_page_materials(k, maps, objs):
         save_png(a, os.path.join(OUT, f_base), srgb_encode=True)
         i_base.reload()
     names = sorted({s.material.name for o in objs for s in o.material_slots if s.material} & bake_mats)
-    replaced = {}
+    replaced, solid, solid_faces = {}, {}, {}
+
+    def sort_alpha(name):
+        """drawn_as for one material: {object: which of its faces are solid}, how to draw the rest, its opacity."""
+        uvs, faces, own, count = [], [], [], 0
+        for o in objs:
+            slots = [i for i, s in enumerate(o.material_slots) if s.material and s.material.name == name]
+            if o not in bake_set or not slots:
+                continue
+            me = o.data
+            me.calc_loop_triangles()
+            n = len(me.loop_triangles)
+            loops, poly = np.empty(n * 3, dtype=np.int32), np.empty(n, dtype=np.int32)
+            me.loop_triangles.foreach_get("loops", loops)
+            me.loop_triangles.foreach_get("polygon_index", poly)
+            slot = np.empty(len(me.polygons), dtype=np.int32)
+            me.polygons.foreach_get("material_index", slot)
+            uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+            me.uv_layers["nb_atlas"].uv.foreach_get("vector", uv)
+            mine = np.isin(slot[poly], slots)
+            uvs.append(uv.reshape(-1, 2)[loops.reshape(-1, 3)[mine]])
+            faces.append(poly[mine] + count)
+            own.append((o, slot, slots, count))
+            count += len(me.polygons)
+        if not count or not sum(map(len, uvs)):
+            return None
+        up = alpha[::-1]  # rows from v = 0
+        whole, how, _ = drawn_as(up, np.concatenate(uvs), np.concatenate(faces), count)
+        return {o: whole[c:c + len(slot)] & np.isin(slot, slots) for o, slot, slots, c in own}, how
+
     for name in names:
         old = mats[name]
         p = principled_of(old)
@@ -1734,12 +2161,21 @@ def baked_page_materials(k, maps, objs):
 
         tb = tex(i_base)
         nt.links.new(tb.outputs["Color"], bsdf.inputs["Base Color"])
-        if name in alpha_mats:
+        drawn = sort_alpha(name) if name in alpha_mats and name not in by_angle else None
+        if name in alpha_mats and not drawn:
             nt.links.new(tb.outputs["Alpha"], bsdf.inputs["Alpha"])
-            try:
+            nm.surface_render_method = "BLENDED"
+        if drawn:
+            solid_faces[name], how = drawn
+            opacity = tb.outputs["Alpha"]
+            if how == "MASK":
+                cut = nt.nodes.new("ShaderNodeMath")  # the exporter reads a rounded alpha as a cut-out at 0.5
+                cut.operation = "ROUND"
+                nt.links.new(opacity, cut.inputs[0])
+                opacity = cut.outputs[0]
+            if how:
+                nt.links.new(opacity, bsdf.inputs["Alpha"])
                 nm.surface_render_method = "BLENDED"
-            except Exception:
-                nm.blend_method = "BLEND"
         to = tex(i_orm)
         sep = nt.nodes.new("ShaderNodeSeparateColor")
         nt.links.new(to.outputs["Color"], sep.inputs["Color"])
@@ -1750,25 +2186,62 @@ def baked_page_materials(k, maps, objs):
         nmap.uv_map = "nb_atlas"
         nt.links.new(tn.outputs["Color"], nmap.inputs["Color"])
         nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
-        if name in emits:
+        if name in glows and name not in sss_mats:
+            colour, k_glow = factor(glows[name])
+            bsdf.inputs["Emission Color"].default_value = (*colour, 1.0)
+            bsdf.inputs["Emission Strength"].default_value = k_glow
+        elif name in emits:
             te = tex(i_emi)
             nt.links.new(te.outputs["Color"], bsdf.inputs["Emission Color"])
             bsdf.inputs["Emission Strength"].default_value = emax
         if p is not None:
+            means = maps.get("looks", {}).get(name, {})
             for kk in ("IOR", "Transmission Weight", "Coat Weight", "Coat Roughness", "Anisotropic",
                        "Anisotropic Rotation"):
-                if kk in p.inputs and kk in bsdf.inputs and not p.inputs[kk].links:
-                    bsdf.inputs[kk].default_value = p.inputs[kk].default_value
+                if kk in p.inputs and kk in bsdf.inputs:
+                    if not p.inputs[kk].links:
+                        bsdf.inputs[kk].default_value = p.inputs[kk].default_value
+                    elif kk in means:
+                        bsdf.inputs[kk].default_value = means[kk]
+            level = p.inputs.get("Specular IOR Level")
+            if level is not None:
+                tint = p.inputs.get("Specular Tint")
+                tint = (1, 1, 1) if tint is None or tint.links else tuple(tint.default_value)[:3]
+                f0 = head_on_tint(means.get("Specular IOR Level", 0.5) if level.links else level.default_value, tint)
+                if f0:
+                    bsdf.inputs["Specular Tint"].default_value = (*f0, 1.0)
+                    if max(f0) < 0.001:  # a Diffuse of old mirrors nothing, not even at its edges
+                        bsdf.inputs["Specular IOR Level"].default_value = 0.0
         replaced[name] = nm
+        if drawn and how and any(f.any() for f in solid_faces[name].values()):
+            solid[name] = whole = nm.copy()
+            whole.name = nm.name + " solid"
+            whole.surface_render_method = "DITHERED"
+            i = whole.node_tree.nodes["Principled BSDF"].inputs["Alpha"]
+            whole.node_tree.links.remove(i.links[0])
+            i.default_value = 1.0
+    if solid_faces:
+        ways = [replaced[n].node_tree.nodes["Principled BSDF"].inputs["Alpha"].links for n in solid_faces]
+        note(f"page {k}: of {len(ways)} materials with alpha {sum(not x for x in ways)} are solid all over, "
+             f"{sum(bool(x) and x[0].from_node.type == 'MATH' for x in ways)} cut out")
     if has_emission:
         note(f"page {k}: {len(emits & set(names))} of {len(names)} baked materials emit: "
              + ", ".join(sorted(emits & set(names))[:12]))
     for o in objs:
         if o not in bake_set:
             continue
+        used = [s.material.name if s.material else None for s in o.material_slots]
         for s in o.material_slots:
             if s.material and s.material.name in replaced:
                 s.material = replaced[s.material.name]
+        for name in sorted({n for n in used if n in solid}):
+            whole = solid_faces[name][o]
+            if whole.any():
+                slot = np.empty(len(whole), dtype=np.int32)
+                o.data.polygons.foreach_get("material_index", slot)
+                o.data.materials.append(solid[name])
+                slot[whole] = len(o.data.materials) - 1
+                o.data.polygons.foreach_set("material_index", slot)
     return len(replaced)
 
 
@@ -1952,7 +2425,6 @@ def render_equirect(path, pos, samples, w_, h_, world_only=False, studio=False, 
 
 
 # bounds of what renders
-from mathutils import Vector  # noqa: E402
 
 lo = Vector((1e9, 1e9, 1e9))
 hi = Vector((-1e9, -1e9, -1e9))
@@ -2032,11 +2504,31 @@ if world["hdri"]:
     sky = {"file": "sky.jpg", "preview": "sky.preview.jpg"}
 
 # ------------------------------------------------------------------ lights, camera
+def area_record(light, matrix, position, target):
+    """The roll of a rectangular emitter determines which surfaces it can reach."""
+    scale = matrix.to_scale()
+    width = light.size * scale[0]
+    height = (light.size_y if light.shape in {"RECTANGLE", "ELLIPSE"} else light.size) * scale[1]
+    kind = {"type": "area", "position": position, "target": target}
+    # The viewer always tests occlusion. Rotating a shadowless fill behind
+    # an obstacle changes which rays get through even though Cycles lets
+    # them all through. Keep its previous orientation until the viewer
+    # supports shadowless lamps.
+    if light.use_shadow:
+        kind["up"] = list((matrix.to_3x3() @ Vector((0, 1, 0))).normalized())
+    kind["size"] = [width, height]
+    return kind
+
+
 lights = []
+portals_ = []
 for o in sc.objects:
     if o.type != "LIGHT" or not renders(o):
         continue
     L = o.data
+    if L.type == "AREA" and getattr(L.cycles, "is_portal", False):
+        portals_.append(o.name)  # gives no light: it tells Cycles where the sky comes in
+        continue
     mw = o.matrix_world
     pos = list(mw.translation)
     fwd = (mw.to_3x3() @ Vector((0, 0, -1))).normalized()
@@ -2045,9 +2537,7 @@ for o in sc.objects:
     if L.type == "SUN":
         kind = {"type": "sun", "direction": list(fwd), "angle_deg": math.degrees(L.angle)}
     elif L.type == "AREA":
-        sx = L.size * mw.to_scale()[0]
-        sy = (L.size_y if L.shape in {"RECTANGLE", "ELLIPSE"} else L.size) * mw.to_scale()[1]
-        kind = {"type": "area", "position": pos, "target": tgt, "size": [sx, sy]}
+        kind = area_record(L, mw, pos, tgt)
     elif L.type == "SPOT":
         kind = {"type": "spot", "position": pos, "target": tgt, "spot_deg": math.degrees(L.spot_size),
                 "blend": L.spot_blend}
@@ -2069,6 +2559,8 @@ for o in sc.objects:
     if not o.visible_glossy:
         rec["glossy"] = False  # lights surfaces, but no highlight or mirror image (Blender ray visibility)
     lights.append(rec)
+if portals_:
+    note(f"{len(portals_)} light portals left out: {', '.join(portals_)}")
 
 
 def card_emission(o):
@@ -2110,7 +2602,8 @@ for o in cards:
     colour = [c / radiance for c in em]
     lights.append({"id": o.name, "reflection_only": True, "color": colour,
                    "energy": float(radiance * math.pi * sx * sy),
-                   "kind": {"type": "area", "position": list(center), "target": list(center + n), "size": [sx, sy]}})
+                   "kind": {"type": "area", "position": list(center), "target": list(center + n),
+                            "up": list(ax_v.normalized()), "size": [sx, sy]}})
 
 
 def cam_record(cam):
@@ -2151,6 +2644,7 @@ def cam_record(cam):
         # Orthographic cameras: the viewer and the path tracer stand far back with a long lens.
         "ortho_scale": d.ortho_scale if d.type == "ORTHO" else None,
         "clip_start": round(d.clip_start, 4),
+        **({"pivot": round(PIVOT, 4)} if PIVOT else {}),
     }
 
 
@@ -2189,6 +2683,24 @@ for o in meshes:
         o.select_set(True)
     except Exception:
         pass
+# Keep the pivots of moving parts. With a mesh-only selection glTF bakes
+# their world translations, so interpolation cuts across the rotation arc
+# during the shutter interval. Never pull in collection instances or geometry.
+pivots = set()
+if ANIM and animated:
+    for o in meshes:
+        if o.name not in animated:
+            continue
+        p = o.parent
+        while p and p not in pivots:
+            if (p.type == "EMPTY" and p.instance_type == "NONE"
+                    and p.name in vl.objects and not p.select_get()):
+                try:
+                    p.select_set(True)
+                    pivots.add(p)
+                except RuntimeError as e:
+                    note(f"cannot select pivot {p.name}: {e}")
+            p = p.parent
 glb = os.path.join(OUT, "scene.raw.glb")
 kw = dict(filepath=glb, export_format="GLB", use_selection=True, export_apply=True, export_texcoords=True,
           export_normals=True, export_materials="EXPORT", export_cameras=False, export_lights=False,
@@ -2202,9 +2714,11 @@ kw = dict(filepath=glb, export_format="GLB", use_selection=True, export_apply=Tr
           # Otherwise the exporter goes to frame 0 first: what is keyed left the place it was baked in (DOGWALK's trees).
           export_current_frame=not (ANIM and animated))
 if ANIM and animated:
-    # SCENE mode samples everything that moves (actions, drivers, constraints) into one timeline.
+    # Sample object transforms every frame, independently of the camera path.
+    # A fast joint can turn more than half a revolution between camera keys.
+    # glTF interpolates along the short arc, putting its highlight on the wrong side.
     kw.update(export_animation_mode="SCENE", export_frame_range=True, export_force_sampling=True,
-              export_frame_step=PATH_STEP, export_optimize_animation_size=True)
+              export_frame_step=1, export_optimize_animation_size=True)
 try:
     bpy.ops.export_scene.gltf(**kw)
 except TypeError as e:
@@ -2212,6 +2726,10 @@ except TypeError as e:
     for k in ("export_image_quality", "export_optimize_animation_size", "export_animation_mode", "export_frame_step"):
         kw.pop(k, None)
     bpy.ops.export_scene.gltf(**kw)
+finally:
+    # A static preview needs only the original mesh selection.
+    for p in pivots:
+        p.select_set(False)
 note(f"scene.raw.glb {os.path.getsize(glb) / 1e6:.1f} MB")
 
 if PREVIEW > 0:
@@ -2243,7 +2761,6 @@ for name in [f for k in range(max(1, len(pages))) for f in page_files(k)]:
 vs = sc.view_settings
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tonemap_lut import write_lut  # noqa: E402
-from planar import planar_materials  # noqa: E402
 
 tonemap = write_lut(sc, os.path.join(OUT, "tonemap.png"))
 info = {
@@ -2258,8 +2775,12 @@ info = {
     "view": {"transform": vs.view_transform, "look": vs.look, "exposure": vs.exposure, "gamma": vs.gamma},
     # The view as a lookup table (tonemap_lut.py): viewers show exactly Blender's colour management.
     "tonemap": tonemap,
-    # Wet ground and other flat, smooth materials the viewer mirrors the scene in (planar.py).
-    "planar": {"materials": [] if animated else planar_materials(sc, meshes)},
+    # planar.py; by the names the materials have in Blender.
+    "planar": {"materials": planar},
+    # Flesh, wax, ice: their lightmap is the light Cycles scattered inside them, which a path tracer without
+    # subsurface can show as it is; by the names the materials have in Blender.
+    "scattering": {"materials": sorted(baked_scatter)},
+    "facing": by_angle,
     "camera": camera,
     "unit_scale": sc.unit_settings.scale_length,
     "path": {"step": PATH_STEP, "fields": "frame,pos3,fwd3,up3,fov_y_deg,focus,fstop", "keys": path},

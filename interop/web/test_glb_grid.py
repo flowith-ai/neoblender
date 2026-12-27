@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from array import array
 
-from glb_grid import MIN_STEPS, _read, _rotate, read_glb, regrid, regrid_file, write_glb
+from glb_grid import fold, MIN_STEPS, _read, _rotate, read_glb, regrid, regrid_file, write_glb
 
 
 def scene(meshes, nodes, animations=None):
@@ -108,12 +108,46 @@ class GlbGrid(unittest.TestCase):
         self.assertNotIn("scale", g["nodes"][2])
         self.assertEqual(g["nodes"][g["nodes"][0]["children"][1]]["extras"], {"nb_page": 2})
 
+    def test_rotating_parent_excludes_grid_helpers(self):
+        for target, channel, expected in [(0, "rotation", True), (1, "rotation", False),
+                                          (0, "translation", False), (None, "rotation", False)]:
+            with self.subTest(target=target, channel=channel):
+                tracks = [] if target is None else [{"channels": [{"target": {"node": target, "path": channel}}]}]
+                g, blob = scene([BEAD], [{"children": [1]}, {"mesh": 0}], tracks)
+                g["scenes"][0]["nodes"] = [0]
+                self.assertEqual(regrid(g, blob)["rotating_parent"], expected)
+
     def test_meshes_that_share_positions_move_together(self):
         g, blob = scene([CABLE, BEAD], [{"name": "a", "mesh": 1}, {"name": "b", "mesh": 2, "scale": [3] * 3}, {"name": "cable", "mesh": 0}])
         g["meshes"].append({"primitives": [dict(g["meshes"][1]["primitives"][0], material=1)]})
         before = world(g, blob)
         regrid(g, blob)
         self.close(before, world(g, blob), 1e-4)
+
+    def test_extra_nodes_fold_into_the_mesh(self):
+        # What gltfpack makes of a regridded scene: part > grid node > mesh. An animated part and a part with a name stay.
+        g, blob = scene([CABLE, BEAD], [{"name": "cable", "children": [3]}, {"name": "spin", "children": [4]}, {"name": "bare", "mesh": 1},
+                                        {"translation": [1, 2, 3], "scale": [64] * 3, "children": [5], "extras": {"nb_page": 1}},
+                                        {"scale": [2] * 3, "children": [6]},
+                                        {"translation": [0.5, 0, 0], "scale": [0.25] * 3, "mesh": 0}, {"mesh": 1}],
+                        [{"channels": [{"sampler": 0, "target": {"node": 1, "path": "scale"}}], "samplers": []}])
+        g["scenes"][0]["nodes"] = [0, 1, 2]
+        before = world(g, blob)
+        self.assertEqual(fold(g), 2)
+        self.close(before, world(g, blob), 1e-6)
+        self.assertEqual(len(g["nodes"]), 5)
+        cable = g["nodes"][g["nodes"][0]["children"][0]]
+        self.assertEqual((cable["translation"], cable["scale"], cable["extras"]), ([33, 2, 3], [16] * 3, {"nb_page": 1}))
+        self.assertEqual(g["nodes"][g["animations"][0]["channels"][0]["target"]["node"]]["name"], "spin")
+
+    def test_do_not_change_referenced_nodes(self):
+        for extra in ({"skins": [{"joints": [1]}]}, {"extensionsUsed": ["KHR_animation_pointer"]},
+                      {"scenes": [{"nodes": [1]}]},
+                      *({"animations": [{"channels": [{"target": {"node": i}}]}]} for i in (0, 1))):
+            g = {"nodes": [{"scale": [2] * 3, "children": [1]}, {"mesh": 0}], **extra}
+            before = json.dumps(g)
+            self.assertEqual(fold(g), 0)
+            self.assertEqual(json.dumps(g), before)
 
     def test_file_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
