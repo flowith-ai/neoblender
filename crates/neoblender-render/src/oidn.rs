@@ -545,7 +545,7 @@ fn spawn_gpu_build(key: Key) {
                     let nrm = key.5.then_some(&zero[..]);
                     // SAFETY: the device mutex is held and each input spans
                     // exactly the filter's physical buffer dimensions.
-                    if unsafe { execute_plan(&mut d, false, key, &zero, aux, nrm, Execution::Warm) }.is_none() {
+                    if unsafe { execute_plan(&mut d, false, key, &zero, aux, nrm, Execution::Warm) }.is_err() {
                         eprintln!("nb: OIDN Metal GPU failed during warmup");
                     }
                 }
@@ -676,7 +676,13 @@ impl Plan {
         let (c_hdr, c_clean, c_rt, c_quality) = (c("hdr"), c("cleanAux"), c("RT"), c("quality"));
         let new_buf = || {
             let b = (api.oidnNewBuffer)(dev, bytes);
-            (!b.is_null()).then_some(b)
+            if b.is_null() {
+                // The first allocation can fail before there is a plan to
+                // release. Consume its setup error on this same thread.
+                let _ = check_device(api, dev);
+                return None;
+            }
+            Some(b)
         };
         let mut plan = Plan {
             key,
@@ -748,7 +754,9 @@ impl Plan {
             }
             Some(())
         })();
-        if ok.is_none() || device_error(api, dev) {
+        // Drain the setup error even if allocation returned a null handle.
+        // Otherwise it can be mistaken for a later execution failure.
+        if check_device(api, dev).is_err() || ok.is_none() {
             plan.release(api);
             return None;
         }
@@ -756,15 +764,28 @@ impl Plan {
     }
 }
 
-unsafe fn device_error(api: &Api, dev: Handle) -> bool {
+#[derive(Debug)]
+enum PlanError {
+    Unavailable,
+    Device(String),
+}
+
+unsafe fn check_device(api: &Api, dev: Handle) -> Result<(), PlanError> {
     let mut msg: *const c_char = std::ptr::null();
-    if (api.oidnGetDeviceError)(dev, &mut msg) != 0 {
-        if !msg.is_null() && neoblender_ir::envvar::var("OIDN_DEBUG").is_ok() {
-            eprintln!("OIDN error: {}", CStr::from_ptr(msg).to_string_lossy());
-        }
-        return true;
+    let code = (api.oidnGetDeviceError)(dev, &mut msg);
+    if code == 0 {
+        return Ok(());
     }
-    false
+    // OIDN owns the string. Copy it before releasing any failed plan.
+    let error = if msg.is_null() {
+        format!("device error {code}")
+    } else {
+        format!("device error {code}: {}", CStr::from_ptr(msg).to_string_lossy())
+    };
+    if neoblender_ir::envvar::var("OIDN_DEBUG").is_ok() {
+        eprintln!("OIDN error: {error}");
+    }
+    Err(PlanError::Device(error))
 }
 
 fn quality_for(spp: u32) -> i32 {
@@ -791,16 +812,29 @@ fn quality_for(spp: u32) -> i32 {
 
 const MAX_PLANS: usize = 3;
 
-/// Join on every return path, including a failed Metal render. This only
-/// commits the exact output plan. No warmup image or dummy execution.
+/// Join on every return path, including a failed Metal render. Only the
+/// opt-in overlap mode 2 also executes the exact plan on scratch inputs.
 #[cfg(target_os = "macos")]
-pub(crate) struct StillPlan(Option<std::thread::JoinHandle<()>>);
+pub(crate) struct StillPlan(Option<std::thread::JoinHandle<Result<(), String>>>);
+
+#[cfg(target_os = "macos")]
+impl StillPlan {
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
+        if let Some(job) = self.0.take() {
+            match job.join() {
+                Ok(result) => return result,
+                Err(_) => eprintln!("nb: OIDN plan worker failed"),
+            }
+        }
+        Ok(())
+    }
+}
 
 #[cfg(target_os = "macos")]
 impl Drop for StillPlan {
     fn drop(&mut self) {
-        if self.0.take().is_some_and(|t| t.join().is_err()) {
-            eprintln!("nb: OIDN plan worker failed");
+        if let Err(e) = self.finish() {
+            eprintln!("nb: {e}");
         }
     }
 }
@@ -813,12 +847,12 @@ pub(crate) fn prepare_glass_plan(w: usize, h: usize) -> StillPlan {
             let start = std::time::Instant::now();
             let key: Key = (w, h, 6, Guides::BalancedPrefilter, true, true, None);
             if device().is_none() {
-                return;
+                return Ok(());
             }
-            let Some(m) = gpu_device() else { return };
-            let Ok(mut d) = m.lock() else { return };
+            let Some(m) = gpu_device() else { return Ok(()) };
+            let Ok(mut d) = m.lock() else { return Ok(()) };
             if d.plans.iter().any(|p| p.key == key) || d.plans.len() >= MAX_PLANS {
-                return;
+                return Ok(());
             }
             // Executing the exact shape forces lazy driver work into the
             // trace. Charge all of it to this frame. With edit=false run()
@@ -827,7 +861,7 @@ pub(crate) fn prepare_glass_plan(w: usize, h: usize) -> StillPlan {
                 let zero = vec![[0.; 3]; w * h];
                 // SAFETY: the shared mutex guards all access, each input
                 // has exactly the shape specified in the filter key.
-                if unsafe { run(&mut d, false, key, &zero, Some(&zero), Some(&zero), None) }.is_none() {
+                if unsafe { run(&mut d, false, key, &zero, Some(&zero), Some(&zero), None, &Err) }?.is_none() {
                     eprintln!("nb: failed parallel OIDN execution");
                 } else {
                     eprintln!(
@@ -835,7 +869,7 @@ pub(crate) fn prepare_glass_plan(w: usize, h: usize) -> StillPlan {
                         start.elapsed().as_secs_f64() * 1e3
                     );
                 }
-                return;
+                return Ok(());
             }
             // SAFETY: the device mutex excludes other builders and executions,
             // and a successful plan remains owned by this same device.
@@ -845,6 +879,7 @@ pub(crate) fn prepare_glass_plan(w: usize, h: usize) -> StillPlan {
                     eprintln!("hb: parallel oidn  {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
                 }
             }
+            Ok(())
         })
         .ok();
     StillPlan(job)
@@ -905,8 +940,51 @@ fn still_seed_switch_avoids_snapshots_until_input_settles() {
     assert!(admit_still_seed(&mut previous, Some(u64::MAX)));
 }
 
+#[test]
+fn only_metal_execution_errors_can_abort_fallback() {
+    fn attempt(
+        kind: &str,
+        plan: Result<u8, PlanError>,
+        on_error: fn(String) -> Result<(), String>,
+        retries: &mut usize,
+    ) -> Result<u8, String> {
+        Ok(checked_plan(kind, plan, &on_error)?.unwrap_or_else(|| {
+            *retries += 1;
+            7
+        }))
+    }
+    let fault = || PlanError::Device("readback: device lost".into());
+    let mut retries = 0;
+    let err = attempt("metal", Err(fault()), Err, &mut retries).unwrap_err();
+    assert!(err.contains("OIDN Metal") && err.contains("readback: device lost"));
+    assert_eq!(attempt("metal", Ok(3), Err, &mut retries), Ok(3));
+    assert_eq!(retries, 0);
+    assert_eq!(attempt("metal", Err(PlanError::Unavailable), Err, &mut retries), Ok(7));
+    assert_eq!(attempt("cpu", Err(fault()), Err, &mut retries), Ok(7));
+    assert_eq!(attempt("metal", Err(fault()), |_| Ok(()), &mut retries), Ok(7));
+    assert_eq!(retries, 3);
+}
+
+// Resolve each attempt before choosing another plan or device. The caller's
+// Metal policy applies only once the filter has started transferring data.
+fn checked_plan<T, E>(
+    kind: &str,
+    result: Result<T, PlanError>,
+    on_error: &impl Fn(String) -> Result<(), E>,
+) -> Result<Option<T>, E> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(PlanError::Device(error)) if kind == "metal" => {
+            on_error(format!("OIDN Metal GPU failed, output rejected: {error}"))?;
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 /// Run `key` on device `d`, building (and caching) its plan if needed.
-unsafe fn run(
+#[allow(clippy::too_many_arguments)]
+unsafe fn run<E>(
     d: &mut Device,
     edit: bool,
     key: Key,
@@ -914,7 +992,8 @@ unsafe fn run(
     albedo: Option<&[[f32; 3]]>,
     normal: Option<&[[f32; 3]]>,
     still_seed: Option<u64>,
-) -> Option<Vec<[f32; 3]>> {
+    on_error: &impl Fn(String) -> Result<(), E>,
+) -> Result<Option<Vec<[f32; 3]>>, E> {
     let opt_in = !edit
         && d.kind == "metal"
         && still_seed.is_some()
@@ -928,10 +1007,7 @@ unsafe fn run(
     }
     let execution = if retain { Execution::Retain } else { Execution::Fresh };
     let out = execute_plan(d, edit, key, color, albedo, normal, execution);
-    if out.is_none() && d.kind == "metal" {
-        eprintln!("nb: OIDN Metal GPU failed, output rejected");
-    }
-    out
+    checked_plan(d.kind, out, on_error)
 }
 
 fn verify_guides(key: Key, kind: &str, filters: usize, reuse: bool, retain: bool) -> Option<()> {
@@ -965,7 +1041,7 @@ unsafe fn execute_plan(
     albedo: Option<&[[f32; 3]]>,
     normal: Option<&[[f32; 3]]>,
     execution: Execution,
-) -> Option<Vec<[f32; 3]>> {
+) -> Result<Vec<[f32; 3]>, PlanError> {
     // Scope includes filter setup, transfers, both guide prefilters and colour.
     // Count one physical command window for the entire film, across all tiles.
     #[cfg(all(target_os = "macos", feature = "bench-oidn-commands"))]
@@ -982,7 +1058,8 @@ unsafe fn execute_plan(
         if d.plans.len() >= MAX_PLANS {
             d.plans.remove(0).release(api);
         }
-        d.plans.push(Plan::build(api, dev, key, d.kind)?);
+        d.plans
+            .push(Plan::build(api, dev, key, d.kind).ok_or(PlanError::Unavailable)?);
         if dbg {
             eprintln!(
                 "oidn[{}]: filter commit {:.1}ms",
@@ -995,7 +1072,7 @@ unsafe fn execute_plan(
     // The caller can change lighting, geometry, material or seed in place.
     let retain = execution == Execution::Retain;
     let inputs = albedo.zip(normal).filter(|_| retain);
-    let (plan, other) = d.plans.split_last_mut()?;
+    let (plan, other) = d.plans.split_last_mut().ok_or(PlanError::Unavailable)?;
     if inputs.is_some() {
         for p in other {
             p.guides = None;
@@ -1006,7 +1083,8 @@ unsafe fn execute_plan(
     if dbg && retain {
         eprintln!("oidn[{}]: exact guide reuse={reuse}", d.kind);
     }
-    verify_guides(key, d.kind, if reuse { 1 } else { plan.filters.len() }, reuse, retain)?;
+    verify_guides(key, d.kind, if reuse { 1 } else { plan.filters.len() }, reuse, retain)
+        .ok_or(PlanError::Unavailable)?;
     if !reuse {
         plan.guides = inputs.map(|(a, n)| GuideSnapshot {
             raw: GuideInputs {
@@ -1017,9 +1095,19 @@ unsafe fn execute_plan(
         });
     }
     if tiled {
-        let out = tiles::execute(api, dev, plan, color, albedo?, normal?, execution == Execution::Warm);
-        if out.is_none() {
-            d.plans.pop()?.release(api);
+        let out = tiles::execute(
+            api,
+            dev,
+            plan,
+            color,
+            albedo.ok_or(PlanError::Unavailable)?,
+            normal.ok_or(PlanError::Unavailable)?,
+            execution == Execution::Warm,
+        );
+        if out.is_err() {
+            if let Some(p) = d.plans.pop() {
+                p.release(api);
+            }
         }
         return out;
     }
@@ -1071,13 +1159,13 @@ unsafe fn execute_plan(
     if dbg {
         eprintln!("oidn[{}]: execute {:.1}ms", d.kind, t.elapsed().as_secs_f64() * 1000.0);
     }
-    if device_error(api, dev) {
+    if let Err(error) = check_device(api, dev) {
         if let Some(p) = d.plans.pop() {
             p.release(api);
         }
-        return None;
+        return Err(error);
     }
-    Some(out)
+    Ok(out)
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1162,8 +1250,25 @@ pub(crate) fn denoise_camera_film(
     }
     let mut d = device()?.lock().ok()?;
     let key = (w, h, 6, Guides::Prefilter, true, true, None);
-    let rgb = unsafe { run(&mut d, false, key, color, Some(albedo), Some(normal), None) }?;
+    let rgb = unsafe {
+        run(
+            &mut d,
+            false,
+            key,
+            color,
+            Some(albedo),
+            Some(normal),
+            None,
+            &warn_filter_error,
+        )
+    }
+    .ok()??;
     Some((rgb, d.kind))
+}
+
+fn warn_filter_error(error: String) -> Result<(), std::convert::Infallible> {
+    eprintln!("nb: {error}");
+    Ok(())
 }
 
 /// Select the high-quality clean-guide network for difficult specular stills, without changing process environment.
@@ -1184,13 +1289,27 @@ pub fn denoise_on_profile(
     } else {
         OidnDevice::Primary
     };
-    denoise_scaled(w, h, color, albedo, normal, spp, policy, quality, None, None)
+    denoise_scaled(
+        w,
+        h,
+        color,
+        albedo,
+        normal,
+        spp,
+        policy,
+        quality,
+        None,
+        None,
+        warn_filter_error,
+    )
+    .ok()
+    .flatten()
 }
 
 /// [`denoise_on_profile`] with a fixed input scale (OIDN `inputScale`) instead of OIDN's autoexposure when
 /// `input_scale` is set: a region of a frame must be denoised with the frame's scale (`crate::region`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn denoise_scaled(
+pub(crate) fn denoise_scaled<E>(
     w: usize,
     h: usize,
     color: &[[f32; 3]],
@@ -1201,10 +1320,11 @@ pub(crate) fn denoise_scaled(
     quality: bool,
     input_scale: Option<f32>,
     still_seed: Option<u64>,
-) -> Option<(Vec<[f32; 3]>, &'static str)> {
+    on_error: impl Fn(String) -> Result<(), E>,
+) -> Result<Option<(Vec<[f32; 3]>, &'static str)>, E> {
     let n = w * h;
     if color.len() != n || n == 0 {
-        return None;
+        return Ok(None);
     }
     let albedo = albedo.filter(|a| a.len() == n);
     let normal = if albedo.is_some() {
@@ -1225,7 +1345,7 @@ pub(crate) fn denoise_scaled(
         normal.is_some(),
         input_scale.map(f32::to_bits),
     );
-    let primary = device()?;
+    let Some(primary) = device() else { return Ok(None) };
 
     use crate::pathtracer::OidnDevice;
     // Interactive sessions reuse a fixed-size image. Compile its quality
@@ -1255,12 +1375,15 @@ pub(crate) fn denoise_scaled(
                     if let Some(plan) =
                         full_joint(gpu_key, policy, neoblender_ir::envvar::var("CORE_NET").ok().as_deref())
                     {
-                        let mut alb = albedo?.to_vec();
-                        let mut nrm = normal?.to_vec();
+                        let Some((a, n)) = albedo.zip(normal) else {
+                            return Ok(None);
+                        };
+                        let mut alb = a.to_vec();
+                        let mut nrm = n.to_vec();
                         still_band::joint(w, &mut alb, &mut nrm, 16.);
                         // Do not silently benchmark a second filter on failure.
-                        return unsafe { run(&mut g, false, plan, color, Some(&alb), Some(&nrm), None) }
-                            .map(|out| (out, "oidn-full-joint-metal"));
+                        let out = unsafe { run(&mut g, false, plan, color, Some(&alb), Some(&nrm), None, &on_error) }?;
+                        return Ok(out.map(|out| (out, "oidn-full-joint-metal")));
                     }
                 }
                 if quality
@@ -1304,18 +1427,18 @@ pub(crate) fn denoise_scaled(
                                 if region.3 == Guides::Joint {
                                     still_band::joint(region.0, &mut alb, &mut nrm, 16.);
                                 }
-                                if let Some(filtered) =
-                                    unsafe { run(&mut g, false, region, &rgb, Some(&alb), Some(&nrm), None) }
-                                {
+                                if let Some(filtered) = unsafe {
+                                    run(&mut g, false, region, &rgb, Some(&alb), Some(&nrm), None, &on_error)
+                                }? {
                                     if region.3 == Guides::Joint
                                         && neoblender_ir::envvar::var("CORE_TANGENT").as_deref() == Ok("1")
                                     {
                                         if neoblender_ir::envvar::var_os("DEBUG").is_some() {
                                             eprintln!("nb: tangent resolve within native band");
                                         }
-                                        return Some((band.expand_guided(&filtered, scale, Some((a, n))), backend));
+                                        return Ok(Some((band.expand_guided(&filtered, scale, Some((a, n))), backend)));
                                     }
-                                    return Some((band.expand_guided(&filtered, scale, None), backend));
+                                    return Ok(Some((band.expand_guided(&filtered, scale, None), backend)));
                                 }
                                 eprintln!("nb: region denoise failed, retrying full image");
                             }
@@ -1331,9 +1454,10 @@ pub(crate) fn denoise_scaled(
                         albedo,
                         normal,
                         still_seed,
+                        &on_error,
                     )
-                } {
-                    return Some((out, "metal"));
+                }? {
+                    return Ok(Some((out, "metal")));
                 }
             }
         }
@@ -1345,8 +1469,9 @@ pub(crate) fn denoise_scaled(
             // Busy = a background build is running: do not wait for it.
             if let Ok(mut g) = gd.try_lock() {
                 if g.plans.iter().any(|p| p.key == key) {
-                    if let Some(out) = unsafe { run(&mut g, false, key, color, albedo, normal, still_seed) } {
-                        return Some((out, "metal"));
+                    if let Some(out) = unsafe { run(&mut g, false, key, color, albedo, normal, still_seed, &on_error) }?
+                    {
+                        return Ok(Some((out, "metal")));
                     }
                 } else {
                     drop(g);
@@ -1355,7 +1480,7 @@ pub(crate) fn denoise_scaled(
             }
         }
     }
-    let mut d = primary.lock().ok()?;
+    let Ok(mut d) = primary.lock() else { return Ok(None) };
     let kind = d.kind;
     if policy == OidnDevice::BalancedCpu && kind == "cpu" && key.2 == 4 {
         // Keep the noisy auxiliary textures. Only the colour network changes.
@@ -1363,9 +1488,10 @@ pub(crate) fn denoise_scaled(
         // under its own cache key before falling back to a different filter.
         let mut movie = key;
         movie.2 = 5;
-        if let Some(out) = unsafe { run(&mut d, false, movie, color, albedo, normal, still_seed) } {
-            return Some((out, "oidn-balanced"));
+        if let Some(out) = unsafe { run(&mut d, false, movie, color, albedo, normal, still_seed, &on_error) }? {
+            return Ok(Some((out, "oidn-balanced")));
         }
     }
-    unsafe { run(&mut d, false, key, color, albedo, normal, still_seed) }.map(|v| (v, kind))
+    let out = unsafe { run(&mut d, false, key, color, albedo, normal, still_seed, &on_error) }?;
+    Ok(out.map(|v| (v, kind)))
 }

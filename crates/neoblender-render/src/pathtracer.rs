@@ -5985,7 +5985,7 @@ fn try_trace(
         let nn = denoise && pick_denoiser(true, spp, win.film_npx(), transmissive) == Denoiser::MetalNn;
         // Limit overlap to the same full-frame, balanced quality plan
         // that denoise_scaled will request. Never reuse prior frame guides.
-        let _early_plan = (denoise
+        let early_plan = (denoise
             && transmissive
             && spp >= 128
             && opts.denoise_scale.is_none()
@@ -6036,6 +6036,11 @@ fn try_trace(
                 if device == RenderDevice::Gpu || neoblender_ir::envvar::var_os("DEBUG").is_some() {
                     eprintln!("hb: GPU path tracer unavailable ({e}); using CPU");
                 }
+            }
+        }
+        if let Some(mut plan) = early_plan {
+            if let Err(e) = plan.finish() {
+                filter_failure_policy(require_gpu)(e)?;
             }
         }
     }
@@ -7869,10 +7874,10 @@ fn glass_resolve_preserves_channel_flux_and_dark_boundaries() {
     }
 }
 
-// Strict callers pass Err. The legacy infallible API can keep the unchanged
-// OIDN buffer on error, without launching another GPU command or a CPU trace.
+// Strict callers pass Err. The legacy infallible API can use the next
+// available filter, or keep an unchanged OIDN buffer if a residual fails.
 fn preserve_oidn<E>(error: String) -> Result<(), E> {
-    eprintln!("nb: {error}, using OIDN output");
+    eprintln!("nb: {error}, continuing with available filter output");
     Ok(())
 }
 
@@ -7929,7 +7934,7 @@ fn finish_hdr<E>(
     trace_ms: f64,
     device: &'static str,
     transmissive: bool,
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] on_filter_error: fn(String) -> Result<(), E>,
+    on_filter_error: fn(String) -> Result<(), E>,
 ) -> Result<(Vec<[f32; 3]>, PathTraceStats), E> {
     // Buffers cover the window (the whole frame unless a region is rendered).
     let (w, h) = (win.w, win.h);
@@ -8043,7 +8048,12 @@ fn finish_hdr<E>(
                 choice == Denoiser::OidnQuality,
                 opts.denoise_scale,
                 (output == Output::Still).then_some(opts.seed),
-            ) {
+                if device == "metal" {
+                    on_filter_error
+                } else {
+                    preserve_oidn
+                },
+            )? {
                 denoiser = if on.starts_with("oidn-packed-") || on == "oidn-full-joint-metal" || on == "oidn-balanced" {
                     on
                 } else if choice == Denoiser::OidnQuality && on == "metal" {

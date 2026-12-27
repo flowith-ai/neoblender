@@ -1,7 +1,7 @@
 //! Bounded synchronous Metal OIDN filters. Keep the same three RT networks
 //! as the full film. OIDN's memory limit alone does not bound the amount
 //! of work its Metal backend may encode into a single command buffer.
-use super::{as_bytes, device_error, Api, GuideInputs, Guides, Handle, Key, Plan};
+use super::{as_bytes, check_device, Api, GuideInputs, Guides, Handle, Key, Plan, PlanError};
 use std::ffi::c_void;
 
 type Pixel = [f32; 3];
@@ -94,7 +94,10 @@ impl Layout {
         }
     }
 
-    fn collect(&self, mut filter: impl FnMut(usize, &mut [Pixel]) -> Option<()>) -> Option<Vec<Pixel>> {
+    fn collect(
+        &self,
+        mut filter: impl FnMut(usize, &mut [Pixel]) -> Result<(), PlanError>,
+    ) -> Result<Vec<Pixel>, PlanError> {
         let (tw, th) = self.shape();
         let mut block = vec![[0.; 3]; tw * th];
         let mut frame = vec![[0.; 3]; self.w * self.h];
@@ -109,7 +112,7 @@ impl Layout {
                 }
             }
         }
-        Some(frame)
+        Ok(frame)
     }
 
     fn gather(&self, source: &[Pixel], offset: usize, block: &mut [Pixel]) {
@@ -130,10 +133,13 @@ pub(super) unsafe fn execute(
     albedo: &[Pixel],
     normal: &[Pixel],
     warm: bool,
-) -> Option<Vec<Pixel>> {
-    let layout = plan.tiles.as_mut()?;
-    let [alb, nrm, rgb]: [Handle; 3] = plan.filters.as_slice().try_into().ok()?;
-    let (ba, bn) = (plan.albedo?, plan.normal?);
+) -> Result<Vec<Pixel>, PlanError> {
+    let layout = plan.tiles.as_mut().ok_or(PlanError::Unavailable)?;
+    let [alb, nrm, rgb]: [Handle; 3] = plan.filters.as_slice().try_into().map_err(|_| PlanError::Unavailable)?;
+    let (ba, bn) = (
+        plan.albedo.ok_or(PlanError::Unavailable)?,
+        plan.normal.ok_or(PlanError::Unavailable)?,
+    );
     let scale = plan.key.6.map(f32::from_bits).unwrap_or_else(|| {
         if warm {
             1.0 // The synthetic black window has no luminance above the threshold.
@@ -142,7 +148,7 @@ pub(super) unsafe fn execute(
         }
     });
     if !scale.is_finite() || scale <= 0. {
-        return None;
+        return Err(PlanError::Unavailable);
     }
     let verbose = neoblender_ir::envvar::var_os("DEBUG").is_some()
         || neoblender_ir::envvar::var_os("OIDN_DEBUG").is_some()
@@ -150,11 +156,10 @@ pub(super) unsafe fn execute(
     // Set the actual full-frame scale once. Never let a tile meter its
     // own exposure or pre-multiply half precision network inputs on the host.
     if layout.scale != Some(scale.to_bits()) {
-        (api.oidnSetFilterFloat?)(rgb, c"inputScale".as_ptr(), scale);
+        (api.oidnSetFilterFloat.ok_or(PlanError::Unavailable)?)(rgb, c"inputScale".as_ptr(), scale);
         (api.oidnCommitFilter)(rgb);
-        if device_error(api, dev) {
-            return None;
-        }
+        // Tiled autoexposure defers plan setup until the first input.
+        check_device(api, dev).map_err(|_| PlanError::Unavailable)?;
         layout.scale = Some(scale.to_bits());
     }
     let window = warm.then(|| layout.one_window());
@@ -172,15 +177,13 @@ pub(super) unsafe fn execute(
         layout.gather(source, offset, block);
         let (ptr, bytes) = as_bytes(block);
         (api.oidnWriteBuffer)(buf, 0, bytes, ptr);
-        (!device_error(api, dev)).then_some(())
+        check_device(api, dev)
     };
     let dispatch = |filter, buf, block: &mut [Pixel]| {
         (api.oidnExecuteFilter)(filter);
-        if device_error(api, dev) {
-            return None;
-        }
+        check_device(api, dev)?;
         (api.oidnReadBuffer)(buf, 0, std::mem::size_of_val(block), block.as_mut_ptr() as *mut c_void);
-        (!device_error(api, dev)).then_some(())
+        check_device(api, dev)
     };
     // Each RT network sees its entire receptive field. Finish the guide
     // planes first, then gather the clean halo from neighbouring tiles too.
@@ -213,7 +216,7 @@ pub(super) unsafe fn execute(
     if let Some(snapshot) = &mut plan.guides {
         snapshot.clean = Some(clean);
     }
-    Some(result)
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -237,7 +240,7 @@ mod tests {
                         assert_eq!(offset, 0);
                         assert_eq!(block.len(), warm.w * warm.h);
                         dispatches += 1;
-                        Some(())
+                        Ok(())
                     })
                     .unwrap();
                 assert_eq!(result.len(), warm.w * warm.h);
@@ -312,7 +315,7 @@ mod tests {
                     layout.gather(src, offset, block);
                     let output = pass(block, tw, th);
                     block.copy_from_slice(&output);
-                    Some(())
+                    Ok(())
                 })
                 .unwrap()
         };
@@ -327,12 +330,17 @@ mod tests {
     fn stop_at_first_failed_window() {
         let layout = Layout::new("metal", key(1920, 1080)).unwrap();
         let mut calls = 0;
-        assert!(layout
+        let error = layout
             .collect(|_, _| {
                 calls += 1;
-                (calls != 2).then_some(())
+                if calls == 2 {
+                    Err(PlanError::Device("readback failed".into()))
+                } else {
+                    Ok(())
+                }
             })
-            .is_none());
+            .unwrap_err();
+        assert!(matches!(error, PlanError::Device(msg) if msg == "readback failed"));
         assert_eq!(calls, 2);
     }
 }

@@ -54,7 +54,7 @@ pub fn denoise_on_profile(
 
 /// Always `None` on wasm32.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn denoise_scaled(
+pub(crate) fn denoise_scaled<E>(
     _w: usize,
     _h: usize,
     _color: &[[f32; 3]],
@@ -65,6 +65,7 @@ pub(crate) fn denoise_scaled(
     _quality: bool,
     _input_scale: Option<f32>,
     _still_seed: Option<u64>,
-) -> Option<(Vec<[f32; 3]>, &'static str)> {
-    None
+    _on_error: impl Fn(String) -> Result<(), E>,
+) -> Result<Option<(Vec<[f32; 3]>, &'static str)>, E> {
+    Ok(None)
 }
