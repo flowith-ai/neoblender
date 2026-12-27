@@ -11,8 +11,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 35
     env:
-      PRODUCT: f5f1dde4b1fa38964adb7523d8756658ea30e577
-      PRODUCT_TREE: 051986e8e1d8656cfb7bdb8d51305a2209e75798
+      PRODUCT: e09ef08951a51a68380907cac453c08f4614f8dd
+      PRODUCT_TREE: acac49cee583c4d0f477c9a9b185ec168f3660d6
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -40,6 +40,7 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = arm64
           df -k .
+          test "$(df -k . | tail -1 | awk '{print $4}')" -ge 24414063
           test "$(git -C product rev-parse HEAD)" = "$PRODUCT"
           test "$(git -C product rev-parse HEAD^{tree})" = "$PRODUCT_TREE"
           if [[ -d /Applications/Xcode_16.4.app ]]; then
@@ -49,6 +50,15 @@ jobs:
           out="$RUNNER_TEMP/stan3"
           mkdir -p "$out/shaders"
           cp scripts/gpu_review/studio/observe.m "$out/"
+          (
+            cd scripts/gpu_review/studio/candidate
+            grep -q "$PRODUCT" control.mm
+            python3 -B make_mock.py
+            for pair in control:stan3 mock:mock; do
+              clang++ -arch arm64 -mmacosx-version-min=14.0 -std=c++20 -O2 -fobjc-arc -fblocks -Wno-deprecated-declarations -framework Foundation -lz -I. "${pair%:*}.mm" -o "$out/${pair#*:}"
+            done
+            shasum -a 256 control.mm mock.mm color.hpp capture.rs.inc > "$out/sources.sha256"
+          )
           # Stop on all errors, including interactivity aborts. Successful
           # commands above 100 ms are recorded by this observer.
           xcrun -sdk macosx clang -O2 -std=gnu11 -fobjc-arc -fblocks -c "$out/observe.m" -o "$RUNNER_TEMP/guard.o"
@@ -56,6 +66,22 @@ jobs:
           args=(--locked --target aarch64-apple-darwin --release -p neoblender-render --features huge-scenes,bench-linear --example instanced --example gpu_bench)
           cd product
           git rev-parse HEAD > "$out/revision"
+          python3 -B bench/core/test_instance_guides.py
+          python3 -B bench/core/test_wavefront_guides.py
+          # No changes to shader sources, command dispatch, or the product checkout on the PR branch.
+          python3 - "$out/capture.patch" <<'PY'
+          from pathlib import Path
+          import sys, difflib
+          p = "crates/neoblender-render/src/huge/instanced.rs"
+          old = Path(p).read_text()
+          needle = "                // The guided network has already separated texture from noise."
+          assert old.count(needle) == 1
+          block = Path("../scripts/gpu_review/studio/candidate/capture.rs.inc").read_text()
+          new = old.replace(needle, block + needle)
+          Path(sys.argv[1]).write_text("".join(difflib.unified_diff(old.splitlines(True),new.splitlines(True),"a/"+p,"b/"+p)))
+          PY
+          git apply --index "$out/capture.patch"
+          test "$(git diff --cached --name-only)" = crates/neoblender-render/src/huge/instanced.rs
           {
             echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
             git rev-parse HEAD HEAD^{tree}
@@ -65,7 +91,7 @@ jobs:
             xcrun -sdk macosx --show-sdk-version
             echo "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
             echo "cargo build ${args[*]}"
-            (cd "$out" && shasum -a 256 observe.m)
+            (cd "$out" && shasum -a 256 observe.m capture.patch sources.sha256)
           } | tee "$out/toolchain.txt"
           export NB_STILL_BUILD_KEY="$(shasum -a 256 "$out/toolchain.txt" | cut -d' ' -f1)"
           cargo build "${args[@]}" --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl"
@@ -84,13 +110,13 @@ jobs:
               shutil.copyfile(src, P(sys.argv[2]) / "shaders" / src.name)
           PY
           cd "$out"
-          for f in instanced gpu_bench; do
+          for f in instanced gpu_bench stan3 mock; do
             file "$f" | grep arm64
             codesign --verify --strict "$f"
           done
-          shasum -a 256 revision toolchain.txt observe.m instanced gpu_bench shaders/* > SHA256SUMS
+          shasum -a 256 revision toolchain.txt observe.m capture.patch sources.sha256 stan3 mock instanced gpu_bench shaders/* > SHA256SUMS
           shasum -a 256 -c SHA256SUMS
-          COPYFILE_DISABLE=1 tar czf "$RUNNER_TEMP/stan3.tar.gz" revision toolchain.txt observe.m instanced gpu_bench shaders SHA256SUMS
+          COPYFILE_DISABLE=1 tar czf "$RUNNER_TEMP/stan3.tar.gz" revision toolchain.txt observe.m capture.patch sources.sha256 stan3 mock instanced gpu_bench shaders SHA256SUMS
           shasum -a 256 "$RUNNER_TEMP/stan3.tar.gz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
