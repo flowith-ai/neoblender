@@ -13,7 +13,7 @@ if [[ ${1:-} != --monitored ]]; then
     exec python3 "$here/space.py" bash "$here/build.sh" --monitored
 fi
 mkdir -p .github/scripts
-cp "$here/review-metal.m" .github/scripts/
+cp "$here/observe.m" .github/scripts/review-metal.m
 pair="$RUNNER_TEMP/metal-pair"
 mkdir -p "$pair"
 export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -25,7 +25,7 @@ if ! xcrun --no-cache -sdk macosx metal --version; then
     exit 1
 fi
 test "$(uname -m)" = arm64
-xcrun -sdk macosx clang -std=gnu11 -O2 -fobjc-arc -fblocks -c .github/scripts/review-metal.m -o "$RUNNER_TEMP/guard.o"
+xcrun -sdk macosx clang -std=gnu11 -DNB_REVIEW_PASS_RECOVERY -O2 -fobjc-arc -fblocks -c .github/scripts/review-metal.m -o "$RUNNER_TEMP/guard.o"
 export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-C link-arg=$RUNNER_TEMP/guard.o -C link-arg=-framework -C link-arg=Metal -C link-arg=-framework -C link-arg=Foundation"
 args=(--release --locked --target aarch64-apple-darwin -p neoblender-cli -p neoblender-render
       --features neoblender-render/huge-scenes,neoblender-render/bench-linear
@@ -36,6 +36,7 @@ args=(--release --locked --target aarch64-apple-darwin -p neoblender-cli -p neob
     xcodebuild -version
     xcrun --no-cache -sdk macosx metal --version
     xcrun -sdk macosx --show-sdk-version
+    echo "observer=NB_REVIEW_PASS_RECOVERY"
     echo "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
     echo "cargo build ${args[*]}"
     shasum -a 256 .github/scripts/review-metal.m

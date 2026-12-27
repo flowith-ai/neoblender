@@ -66,11 +66,16 @@ def observe(log):
     check(len(rows("POLICY", "audit_ms=100 hard_ms=none")) == 1, "wrong observation policy")
     (count, peak, submitted), = rows("COMMANDS", r"count=([1-9]\d*) peak_ms=(\d+\.\d+) submitted=(\d+)")
     total, = rows("AUDIT", r"slow=(\d+)")
+    interrupted = rows("INTERRUPTED", r"i=([1-9]\d*)")
+    resumed = re.findall("^nb: resumed interrupted Metal pass .+$", log, re.M)
+    check(len(interrupted) == len(set(interrupted)) == len(resumed)
+          and all(int(i) < int(count) for i in interrupted), "unrecovered submission")
     slow = rows("SLOW", r"i=([1-9]\d*) ms=(\d+\.\d+)")
     stages = rows("STAGE", r"i=([1-9]\d*) label=.* ms=(\d+\.\d+)")
     clocks = rows("CLOCK", r"pid=([1-9]\d*) i=([1-9]\d*) start=([\d.]+) end=([\d.]+) completed_ns=(\d+)")
     measured = dict(stages)
     check(count == submitted and 0 < float(peak) < float("inf")
+          and set(measured).isdisjoint(interrupted) and len(stages) + len(interrupted) <= int(count)
           and len(stages) == len(measured) == len(clocks) > 0
           and {i for _, i, *_ in clocks} == set(measured) and len({pid for pid, *_ in clocks}) == 1
           and all(int(i) <= int(count) and 0 < float(ms) <= float(peak) for i, ms in stages)
@@ -82,10 +87,10 @@ def observe(log):
         check(0 < float(first) < float(last) and round(float(last)*1e9) <= int(completed)
               and abs((float(last)-float(first))*1000 - float(measured[i])) < .001, "bad command clock")
     return dict(registry=registry, device=GPU, rt=True, count=int(count), submitted=int(submitted),
-                peak_ms=float(peak), slow=int(total), audit_ms=100, hard_ms=None)
+                peak_ms=float(peak), recovered=len(interrupted), slow=int(total), audit_ms=100, hard_ms=None)
 
 
-def validate_lease(meta, contested, peak):
+def validate_lease(meta, contested, peak, *, imported=False):
     # The timing runner's completed() rejects >=100ms. Check the same ticket invariants
     # here against the independently verified physical peak, without claiming a timing result.
     cmd, = meta["commands"]
@@ -94,8 +99,12 @@ def validate_lease(meta, contested, peak):
           and not meta.get("watchdog") and "diagnostic_error" not in meta and not meta.get("interrupted")
           and cmd["rc"] == 0 and cmd["log"] == "post.log" and meta["take"] <= cmd["start"] < cmd["end"] <= meta["end"]
           and all(cmd["flags"].get(k) == v for k, v in s.FLAGS.items())
-          and 0 < meta["observed_command_ms"] <= peak + .001, "device, deadline or command failure")
-    if contested:
+          and (imported and meta["observed_command_ms"] is None or not imported and 0 < meta["observed_command_ms"] <= peak + .001), "device, deadline or command failure")
+    if imported:
+        check(contested and meta["valid"] is False and meta["error"] == "failed worker or non-encoder contention"
+              and {name.lower() for _, name in meta["competitors"]} == {"blender"},
+              "only a concurrent Blender after admission can be imported")
+    elif contested:
         check(meta["valid"] is False and meta["error"] == "empty or contested ticket"
               and {name.lower() for _, name in meta["competitors"]} == {"ffmpeg"}, "wrong contention")
     else:
@@ -109,15 +118,32 @@ def check_result(out, report):
     lease = rc.member(ticket, "lease.json")
     check(digest(lease) == report["lease_sha256"], "changed previous ticket")
     meta = data(lease)
-    for name in ("post.log", "post.json"):
+    imported = report.get("image_only", False)
+    for name in (("post.log",) if imported else ("post.log", "post.json")):
         check(digest(rc.member(ticket, name)) == meta["files"][name], "changed previous worker")
     guard = observe((ticket / "post.log").read_text())
-    validate_lease(meta, report["contested"], guard["peak_ms"])
+    validate_lease(meta, report["contested"], guard["peak_ms"], imported=imported)
     check(guard == report["guard"] and digest(rc.member(out, LABEL + ".jsonl")) == report["observations_sha256"],
           "changed observer")
 
 
-def previous(opt, pins, settings):
+def image_only(out, control):
+    """Decode the worker's original RESULT after a competing Blender arrived mid-ticket.
+    Never change admission, turn a failed lease into a valid one or reuse it for timing.
+    """
+    doc = data(rc.member(out, "summary.json"))
+    check(doc["status"] == "stopped" and doc["error"] == "failed worker or non-encoder contention"
+          and doc["stop"]["rc"] == [0] and doc["timing_valid"] is False, "not a completed visual worker")
+    log = rc.member(out / "tickets" / LABEL, "post.log").read_text()
+    check("UNIFIED_BLENDER_02f0899d78e3" in log.splitlines(), "wrong Blender")
+    post, = p.jsonlines(log, "RESULT ")
+    doc.update(guard=observe(log), contested=True, image_only=True)
+    check_result(out, doc)
+    validate_frame(out, doc, log, post, control)
+    return doc
+
+
+def previous(opt, pins, settings, control=None):
     out = opt.batch / opt.side
     check(out.resolve() == out and not out.exists(), "already reserved; never replay a side")
     prior = {}
@@ -127,6 +153,8 @@ def previous(opt, pins, settings):
             continue
         path = rc.member(folder, "summary.json")
         doc = data(path)
+        if control and doc["status"] == "stopped":
+            doc = image_only(folder, control)
         sha = doc["binary"]["sha256"]
         check(doc["side"] == side and doc["status"] == "captured" and doc["timing_valid"] is False
               and doc["settings"] == settings and sha != pins["old" if opt.side == "old" else "new"]
@@ -198,7 +226,7 @@ def prepare(opt, scratch):
                     source_summary_sha256=digest(folder / "summary.json"),
                     blender_sha256=origin["blender_sha256"], oidn_sha256=origin["oidn_sha256"],
                     workers=origin["workers"])
-    prior = previous(opt, pins, settings)
+    prior = previous(opt, pins, settings, ctx.control)
     binary = getattr(opt, key)
     artifact = scratch / "artifacts"
     copy = artifact / "candidate/instanced"
@@ -264,9 +292,15 @@ def capture(ctx, out, job, report):
     guard = observe(log)
     report.update(guard=guard, contested=contested)
     check_result(out, report)
+    validate_frame(out, report, log, post, ctx.control)
+
+
+def validate_frame(out, report, log, post, control):
+    settings, guard = report["settings"], report["guard"]
+    monitor = out / (LABEL + ".jsonl")
     camera, = p.jsonlines(log, "REVIEW_CAMERA ")
     check(camera == settings["saved_camera"] and post["compositor"] is False and post["passes"] == [0]
-          and all(post[k] == ctx.control[k] for k in ("configured", "project_device", "version"))
+          and all(post[k] == control[k] for k in ("configured", "project_device", "version"))
           and all(post[k] == settings["transport"][k] for k in ("view", "look", "exposure", "gamma", "camera", "frame")),
           "camera, compositor, display or device changed")
     trace = post["trace"]
@@ -275,7 +309,7 @@ def capture(ctx, out, job, report):
     check(trace["device"] == GPU and not trace.get("border") and not trace.get("replay")
           and info["pilot"] == settings["pilot"] and peak <= guard["peak_ms"] + .001, "wrong native receipt")
     frame, = post["rows"]
-    p.read(out / "frame.rgb", ctx.shape, frame["sha"])
+    p.read(out / "frame.rgb", (1080, 1080, 3), frame["sha"])
     with p.Image.open(out / "frame.png") as image:
         check(image.mode == "RGB" and image.format == "PNG" and image.size == (1080, 1080), "invalid PNG")
         image.load()

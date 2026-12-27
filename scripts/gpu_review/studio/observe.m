@@ -10,6 +10,7 @@ static enum verdict classify(int completed, double start, double end, unsigned a
     if (!completed || !isfinite(start) || !isfinite(end) || start <= 0 || end <= start)
         return STOP;
     double ms = 1e3 * (end - start);
+    if (!isfinite(ms)) return STOP;
     return ms >= audit ? SLOW : OK;
 }
 
@@ -36,6 +37,21 @@ static void record(id<MTLCommandBuffer> buffer, SEL selector) {
         double duration = 1e3 * (end - start);
         enum verdict action = classify(finished.status == MTLCommandBufferStatusCompleted,
                                        start, end, limit_ms);
+#ifdef NB_REVIEW_PASS_RECOVERY
+        // Failed buffers can have no clock. Only the renderer knows whether
+        // the failed writes are recoverable. Account for the interruption
+        // separately and require a matching successful pass in the log.
+        if (finished.status == MTLCommandBufferStatusError) {
+            NSError *e = finished.error;
+            if ([e.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+                e.code == MTLCommandBufferErrorInternal &&
+                [e.localizedDescription containsString:@"kIOGPUCommandBufferCallbackErrorImpactingInteractivity"]) {
+                fprintf(stderr, "NB_REVIEW_INTERRUPTED i=%llu\n", serial);
+                atomic_fetch_add(&completed, 1);
+                return;
+            }
+        }
+#endif
         if (duration >= 10 || serial <= 5 || action != OK)
             fprintf(stderr, "NB_REVIEW_STAGE i=%llu label=%s ms=%.6f\n",serial,finished.label.UTF8String ?: "(private)", duration);
         if (duration >= 10 || serial <= 5 || action != OK)

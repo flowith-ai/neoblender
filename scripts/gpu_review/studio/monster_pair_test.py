@@ -44,6 +44,28 @@ class Audit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pair.validate_lease(dict(meta, **change), False, 303)
 
+    def test_only_a_verified_interruption_and_completed_pass_can_pair(self):
+        log = LOG.replace("i=1 ", "i=2 ").replace("count=1", "count=2").replace("submitted=1", "submitted=2")
+        log += "NB_REVIEW_INTERRUPTED i=1\n"
+        with self.assertRaises(ValueError):
+            pair.observe(log)
+        log += "nb: resumed interrupted Metal pass 4\n"
+        self.assertEqual(pair.observe(log)["recovered"], 1)
+        for bad in [log.replace("INTERRUPTED i=1", "INTERRUPTED i=2"), log + "GPU Hang"]:
+            with self.assertRaises(ValueError):
+                pair.observe(bad)
+
+    def test_only_a_complete_worker_can_supply_a_contested_image(self):
+        meta = dict(ticket=pair.LABEL, limit_s=570, held=5, take=1, end=6, device=False, events=[],
+                    commands=[dict(rc=0, log="post.log", start=2, end=5, flags=pair.s.FLAGS)],
+                    valid=False, competitors=[[3, "Blender"]], device_streak=0, observed_command_ms=None,
+                    error="failed worker or non-encoder contention")
+        pair.validate_lease(meta, True, 303, imported=True)
+        for change in [dict(valid=True), dict(events=["GPU hang"]), dict(held=570), dict(competitors=[]),
+                       dict(commands=[dict(meta["commands"][0], rc=1)])]:
+            with self.assertRaises(ValueError):
+                pair.validate_lease(dict(meta, **change), True, 303, imported=True)
+
     def test_spp_does_not_change_sampling_policy(self):
         t = dict(res=[1080, 1080], use_adaptive_sampling=True, use_denoising=True, compositor=False,
                  adaptive_threshold=.01, adaptive_min_samples=0, layers=[["View Layer", True, 0]])

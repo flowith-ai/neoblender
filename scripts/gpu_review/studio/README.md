@@ -1,8 +1,8 @@
 # Studio capture for PR 72
 
-This runner uses a disposable candidate worktree. Keep the product tree, this benchmark branch, and the output directory separate. Set `RUNNER_TEMP` to an absolute private scratch directory on the checkout volume with a clean detached candidate checkout under `trees/candidate`. Confirm free space with `df -k` before building. Run `bash scripts/gpu_review/studio/build.sh` on macOS arm64 with an existing offline Cargo cache and Metal toolchain. It checks space during the build and stops below 25 GB. The linked command observer requires ray tracing, records every interval at or above 100 ms and stops on a failed command, invalid clock or interval of at least 250 ms. The checkout receives the included no-retry edit. The artifacts include the exact change, source revision, build flags and hashes.
+This runner uses a disposable candidate worktree. Keep the product tree, this benchmark branch, and the output directory separate. Set `RUNNER_TEMP` to an absolute private scratch directory on the checkout volume with a clean detached candidate checkout under `trees/candidate`. Confirm free space with `df -k` before building. Run `bash scripts/gpu_review/studio/build.sh` on macOS arm64 with an existing offline Cargo cache and Metal toolchain. It checks space during the build and stops below 25 GB. The linked command observer requires ray tracing and records every completed interval at or above 100 ms. Invalid completion clocks and device errors stop the job. A desktop interruption requires matching evidence of a restored pass from the renderer. The 250 ms abort belongs to the historical pressure experiment only. The checkout receives the included no-retry edit. The artifacts include the exact change, source revision, build flags and hashes.
 
-Verify the manifest via `verify_ci.verify_package(..., candidate_only=True)` with the full expected revision and the build ID in toolchain.txt. Check the compiled shader defines against the checkout. Write the returned metadata to package.json in the batch root and put all scene folders under its work directory.
+Verify the manifest via `verify_ci.verify_package(..., candidate_only=True, observer_only=True)` with the full expected revision and the build ID in toolchain.txt. Check the compiled shader defines against the checkout. Write the returned metadata to package.json in the batch root and put all scene folders under its work directory.
 
 On the Studio, use the existing lease implementation. Work on one scene at a time. Stop and retain a failed scene, including an invalid or incomplete command. Never resume into the same output. The per-ticket budget is 570 s with a 4 GB free-space floor. Cycles is an external process, so only Neo uses the linked command observer. If a successful image ticket overlaps ffmpeg it can be marked visual only. A contested ticket can never supply a time.
 
@@ -115,3 +115,25 @@ The evidence digest identifies the original Studio controls. The new worker
 checks registration, device, sampling, input and geometry hashes, verified
 binary and embedded libraries. The reused control has a separate provenance
 record. Neither timing measurements nor candidate outputs are imported.
+
+
+## Untimed Monster control
+
+Build the two pinned revisions using the Monster control workers workflow. Verify
+the archive against the CI log, both revision files against Git and both binary
+hashes against SHA256SUMS. Use monster_pair.py with an independent absolute
+--batch, --old, --old-sha256, --new and --new-sha256. Use --spp 16 and --offline
+on both sides before requesting --side old and --side new in that order.
+Each invocation without --offline takes one FIFO ticket. Never retry a scene
+after a failed GPU command. A blocked admission with zero commands is a separate
+record. The original controls observe all failures and retain the original product
+behavior. The candidate build uses NB_REVIEW_PASS_RECOVERY.
+
+A competing Blender that arrives after the ticket started can invalidate the
+lease after the image is written. Keep the failed lease and the original summary.
+For images only, image_only() validates the original RESULT line, PNG, linear
+film, device, command receipts, end status, inputs and observer hashes offline.
+It never makes the lease eligible for timing. monster_load.py compares recorded
+external-client windows. The first and last observable clocks bound each window.
+Unknown windows are excluded from the median. Adjacent tickets cannot guarantee
+identical background work.
