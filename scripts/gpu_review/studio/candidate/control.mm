@@ -47,7 +47,7 @@ static bool captureJob(int i){return i==1 || i==2;}
 static int pilot(int){return 80;}
 static int minimum(int){return 64;}
 static string sceneName(int i){const auto &k=names.at(i);return k.substr(0,k.rfind('-'));}
-static const string head="e09ef08951a51a68380907cac453c08f4614f8dd";
+static const string head="4bc4a94f39c0348e3a0902db425e04748496ba63";
 static constexpr size_t packageFiles=342;
 static const string transport="0.0,10.0,1.0,12,4,4,12,0,8";
 static NSString* pixelFilter(int i){return sceneName(i)=="classroom"?@"GAUSSIAN":@"BLACKMAN_HARRIS";}

@@ -11,8 +11,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 35
     env:
-      PRODUCT: e09ef08951a51a68380907cac453c08f4614f8dd
-      PRODUCT_TREE: acac49cee583c4d0f477c9a9b185ec168f3660d6
+      PRODUCT: 4bc4a94f39c0348e3a0902db425e04748496ba63
+      PRODUCT_TREE: debfe248bd14d05e35c05ae6952418367d688083
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -68,6 +68,31 @@ jobs:
           git rev-parse HEAD > "$out/revision"
           python3 -B bench/core/test_instance_guides.py
           python3 -B bench/core/test_wavefront_guides.py
+          python3 -B bench/core/test_instance_shadow.py
+          # Compile the shadow code as MSL, including the ray and address space types. No device creation.
+          PYTHONPATH=bench/core python3 -B - > "$RUNNER_TEMP/shadow.metal" <<'PY'
+          from test_instance_shadow import helpers, SOURCE, section
+          src=SOURCE.read_text()
+          print("""
+          #include <metal_stdlib>
+          #include <metal_raytracing>
+          using namespace metal;
+          using namespace raytracing;
+          inline float maxc(float3 v){return max(v.x, max(v.y, v.z));}
+          struct NodePoint{float3 n,bary;};
+          struct SampledLamp{float3 dir,le;float dist;};
+          """)
+          print(section(src,"using SceneAS=", "struct LampData"))
+          print("""
+          struct SceneBuffers{
+             device const ProjectPlacement *places;
+             device const ProjectMesh *mesh;
+             device const Corner *corners;
+          };
+          """)
+          print(helpers(src))
+          PY
+          xcrun -sdk macosx metal -std=metal3.1 -c "$RUNNER_TEMP/shadow.metal" -o "$RUNNER_TEMP/shadow.air"
           # No changes to shader sources, command dispatch, or the product checkout on the PR branch.
           python3 - "$out/capture.patch" <<'PY'
           from pathlib import Path
@@ -96,6 +121,9 @@ jobs:
           export NB_STILL_BUILD_KEY="$(shasum -a 256 "$out/toolchain.txt" | cut -d' ' -f1)"
           cargo build "${args[@]}" --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.jsonl"
           git diff --exit-code
+          # Never link the device-observer constructor into the CPU metadata test.
+          env -u CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS cargo test --locked -p neoblender-render --lib --features huge-scenes,bench-linear shadow_terminator_offset_is_per_mesh_and_keeps_curve_indices -- --show-output | tee "$RUNNER_TEMP/asset-test.txt"
+          grep -q '1 passed; 0 failed' "$RUNNER_TEMP/asset-test.txt"
           cp target/aarch64-apple-darwin/release/examples/{instanced,gpu_bench} "$out/"
           cp crates/neoblender-render/src/metal_pt/still.defines "$out/shaders/"
           python3 - "$RUNNER_TEMP/build.jsonl" "$out" <<'PY'
