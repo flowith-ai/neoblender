@@ -1,0 +1,6 @@
+units("m")
+plate = box(1.2,0.8,0.1)
+  | cut(cyl(0.15,0.3,segs=48))
+  | cut(cyl(0.05,0.3,segs=32), at=[(-0.45,-0.25,0),(-0.45,0.25,0),(0.45,-0.25,0),(0.45,0.25,0)])
+  | ground()
+  | mat("brushed_steel",base_color=(0.64,0.67,0.72),metallic=0.95,roughness=0.3)

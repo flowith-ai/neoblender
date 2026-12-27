@@ -1,5 +1,5 @@
 {
-  "_about": "Single source for every number and figure on the README. Edit here, then run docs/images/readme/src/build.sh. Every number entry names its report in `source` and the renderer build it was measured on in `build`. With status 'final', anything whose build is not final_build.commit is dropped from the page.",
+  "_about": "Inputs for the historical GPU figures and tables in docs/images/readme/README*.md. Edit here, then run docs/images/readme/src/build.sh. Every number entry names its report in `source` and the renderer build it was measured on in `build`. With status 'final', anything whose build is not final_build.commit is dropped from the page.",
   "status": "final",
   "updated": "2026-12-21",
   "final_build": {

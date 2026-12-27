@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1164 176" role="img" aria-labelledby="title" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif">
+  <title id="title">NeoBlender 与 Blender 对照。每次新进程导出 GLB 的速度为 Blender 的 12.1–15.8 倍，三景 CPU 渲染速度为 Cycles 的 1.55–1.79 倍，进程峰值内存减少 50.3–50.7%。</title>
+  <rect width="100%" height="100%" fill="#0c1b1e"/>
+  <g transform="translate(0 0)">
+    <g fill="none" stroke="#ffcb82" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" transform="translate(30 24)"><path d="M1 3h22v18H1zM5 8l4 4-4 4m7 0h6"/></g>
+    <text x="65" y="44" font-size="23" font-weight="600" fill="#f6f4ec">脚本导出 GLB</text>
+    <text x="28" y="106" font-size="55" letter-spacing="-1.2" font-weight="700" fill="#ffcb82">12.1–15.8×</text>
+    <text x="31" y="144" font-size="20" fill="#bed1cd">6 个 bpy 脚本 · 每次新启动</text>
+  </g>
+  <g transform="translate(388 0)">
+    <path d="M0 32V144" stroke="#384644"/>
+    <g fill="none" stroke="#79e2d1" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" transform="translate(30 24)"><circle cx="12" cy="12" r="10.7"/><path d="M4 6h11l5 9M14 2l-5 10 5 9M3 15h12l5-9"/></g>
+    <text x="65" y="44" font-size="23" font-weight="600" fill="#f6f4ec">CPU 渲染速度</text>
+    <text x="28" y="106" font-size="55" letter-spacing="-1.2" font-weight="700" fill="#79e2d1">1.55–1.79×</text>
+    <text x="31" y="144" font-size="20" fill="#bed1cd">3 张静帧 · 128 spp 上限</text>
+  </g>
+  <g transform="translate(776 0)">
+    <path d="M0 32V144" stroke="#384644"/>
+    <g fill="none" stroke="#ffc68a" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" transform="translate(30 24)"><path d="M2 5h20v14H2zM7 1v4m5-4v4m5-4v4M7 19v4m5-4v4m5-4v4M7 10h10v4H7z"/></g>
+    <text x="65" y="44" font-size="23" font-weight="600" fill="#f6f4ec">峰值内存降幅</text>
+    <text x="28" y="106" font-size="55" letter-spacing="-1.2" font-weight="700" fill="#ffc68a">50.3–50.7%</text>
+    <text x="31" y="144" font-size="20" fill="#bed1cd">同组 CPU 静帧 · 单进程</text>
+  </g>
+</svg>

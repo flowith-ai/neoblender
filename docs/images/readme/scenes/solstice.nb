@@ -1,0 +1,87 @@
+# Solstice · a brass armillary in a flooded observatory
+# Render from the repository root. No external assets are required.
+# NB_DENOISER=quality neoblender eval docs/images/readme/scenes/solstice.nb --device cpu --seed 42 --look agx-punchy --pathtrace solstice.png -W 1600 -H 640 -s 96
+# For a quick preview, use -W 800 -H 320 -s 8. Change the marble colors on globe for a new planet.
+
+units("m")
+env("sky", turbidity=3, strength=0.85, visibility=375, ground_fog=290, fog_height=0.5)
+light_sun("day", dir=(-0.69,-0.35,-0.29), energy=29, angle=1.3, color=#ffbc6b)
+light_area("east", pos=(-3.4,-2.1,6.5), target=(0,0,2), size=(3.4,5), energy=1400, color=#7ae5ff)
+light_area("spark", pos=(4,-1,3.5), target=(0,0,2), size=(0.9,4), energy=570, color=#ffbc6b)
+light_point("moon_glow",pos=(-1.8,-0.07,1.45),energy=42,color=#ff822b)
+light_area("rim_light",pos=(-1,4,6),target=(0,0,2.1),size=(5,1),energy=1400,color=#ffba63)
+sun_back = sphere(3.68,segs=128) | move(0,21,5.3) | mat("matte_white",emission_color=#ffb771,emission_strength=6.2)
+
+# Reuse a single arch and repeat the brass trim on each pier.
+_portal = box(9.6,1.05,9.5)
+  | cut(cyl(3.1,2,segs=96) | rot(90,0,0) | move(0,0,-1.44))
+  | cut(box(6.2,1.6,5.2) | move(0,0,-4.04))
+  | bevel(0.026,segs=2)
+  | mat("concrete",base_color=#366070,color2=#122e41,tex="noise",scale=2,bump=0.07,roughness=0.69)
+inst(_portal, at=[(0,-5,-0.15),(0,-1.8,-0.15),(0,1.4,-0.15),(0,4.6,-0.15),(0,7.8,-0.15)],prefix="gate")
+_seat = box(2,1.38,0.62) | bevel(0.05,segs=3) | mat("concrete",base_color=#41525b,color2=#1f2e35,tex="noise",scale=3)
+inst(_seat, at=[(-3.94,-5,0),(3.94,-5,0),(-3.94,-1.8,0),(3.94,-1.8,0),(-3.94,1.4,0),(3.94,1.4,0),(-3.94,4.6,0),(3.94,4.6,0),(-3.94,7.8,0),(3.94,7.8,0)],prefix="foot")
+_sill = box(1.98,1.32,0.06) | bevel(0.015) | mat("gold",roughness=0.34)
+inst(_sill, at=[(-3.94,-5,0.62),(3.94,-5,0.62),(-3.94,-1.8,0.62),(3.94,-1.8,0.62),(-3.94,1.4,0.62),(3.94,1.4,0.62),(-3.94,4.6,0.62),(3.94,4.6,0.62),(-3.94,7.8,0.62),(3.94,7.8,0.62)],prefix="lip")
+_rod = cyl(0.08,6.7,segs=32) | mat("gold",roughness=0.42)
+inst(_rod,at=[(-3.3,-5.55,0.67),(-3.3,-2.35,0.67),(-3.3,0.85,0.67),(-3.3,4.05,0.67),(3.3,-5.55,0.67),(3.3,-2.35,0.67),(3.3,0.85,0.67),(3.3,4.05,0.67)],prefix="reed")
+_facet = box(0.05,0.036,0.05) | rot(0,45,0) | array_linear(16,offset=(0,0,0.168)) | mat("gold")
+inst(_facet,at=[(-3.51,-5.53,0.81),(-3.51,-2.33,0.81),(-3.51,0.87,0.81),(-3.51,4.07,0.81),(3.51,-5.53,0.81),(3.51,-2.33,0.81),(3.51,0.87,0.81),(3.51,4.07,0.81)],prefix="tile")
+_ridge = box(0.085,0.14,6.7) | bevel(0.037) | array_linear(11,offset=(0.15,0,0)) | mat("matte_white",base_color=#1a3646,roughness=0.28,metallic=0.42)
+inst(_ridge,at=[(-4.46,-5.54,0.68),(-4.46,-2.34,0.68),(-4.46,0.86,0.68),(-4.46,4.06,0.68),(4.46,-5.54,0.68),(4.46,-2.34,0.68),(4.46,0.86,0.68),(4.46,4.06,0.68)],prefix="groove")
+_rib = box(0.09,0.035,0.07) | move(0,0.07,0) | array_linear(6,offset=(0,0.145,0)) | mat("gold")
+inst(_rib,at=[(-3.08,-5,0.78),(-3.08,-1.8,0.78),(3.08,-5,0.78),(3.08,-1.8,0.78)],prefix="seal")
+_accent = box(0.025,0.04,0.16) | array_linear(56,offset=(0.033,0,0)) | mat("gold",roughness=0.42)
+inst(_accent,at=[(-3.94,-5.69,0.33),(-3.94,-2.49,0.33),(3.94,-5.69,0.33),(3.94,-2.49,0.33)],prefix="frieze")
+
+# A procession of lights leads to the instrument.
+_ledge = box(1.12,1.05,0.1) | bevel(0.02) | mat("matte_white",base_color=#1b3743,metallic=0.3)
+inst(_ledge,at=[(-2.63,-5,0),(-2.63,-1.8,0),(-2.63,1.4,0),(-2.63,4.6,0),(2.63,-5,0),(2.63,-1.8,0),(2.63,1.4,0),(2.63,4.6,0)],prefix="ledge")
+_lamp = revolve([(0.22,0),(0.21,0.028),(0.12,0.085),(0.085,0.18),(0.10,0.23),(0.26,0.27),(0.32,0.4)],segs=64) | mat("gold")
+inst(_lamp,at=[(-2.6,-5,0.1),(-2.6,-1.8,0.1),(-2.6,1.4,0.1),(-2.6,4.6,0.1),(2.6,-5,0.1),(2.6,-1.8,0.1),(2.6,1.4,0.1),(2.6,4.6,0.1)],prefix="lamp")
+_flame = sphere(0.135,segs=48) | mat("matte_white",emission_color=#ff9449,emission_strength=6.5)
+inst(_flame,at=[(-2.6,-5,0.435),(-2.6,-1.8,0.435),(-2.6,1.4,0.435),(-2.6,4.6,0.435),(2.6,-5,0.435),(2.6,-1.8,0.435),(2.6,1.4,0.435),(2.6,4.6,0.435)],prefix="flame")
+
+# Ripples come from a noise bump map on a reflective plane.
+water = plane(500,500) | mat("matte_white",base_color=#134c54,metallic=0.88,roughness=0.11,tex="noise",scale=8,bump=0.46,color2=#06262d)
+rock = cyl(1.9,0.24,segs=128) | bevel(0.05,segs=3) | ground() | mat("concrete",base_color=#18454b,color2=#39757a,tex="noise",scale=4)
+inlay = cyl(1.64,0.06,segs=128) | bevel(0.018,segs=2) | on(rock) | mat("gold")
+pedestal = cyl(1.61,0.24,segs=128) | bevel(0.04,segs=4) | on(inlay) | mat("matte_white",base_color=#164354,color2=#0e2229,tex="noise",scale=5,bump=0.16,roughness=0.43)
+support = cyl(0.28,0.15,segs=64) | bevel(0.03,segs=2) | on(pedestal) | mat("gold")
+band = torus(1.58,0.026,segs=160) | move(0,0,0.53) | mat("gold")
+slats = box(0.035,0.06,0.2) | move(0,1.614,0) | array_radial(140,axis="z") | move(0,0,0.4) | mat("copper")
+flange = cyl(1.91,0.035,segs=140) | bevel(0.012) | move(0,0,0.098) | mat("gold")
+
+# Rotate the tick marks in the plane of the dial before tilting it into place.
+rim = revolve([(1.435,-0.09),(1.50,-0.09),(1.50,0.09),(1.435,0.09)],closed=true,segs=160)
+  | rot(90,0,-15) | move(0,0,2.08) | mat("gold",roughness=0.24)
+ticks = box(0.012,0.079,0.02) | move(0,1.41,0) | array_radial(120,axis="z")
+  | rot(90,0,-15) | move(0,0,2.08) | mat("gold")
+track = torus(1.326,0.018,segs=160) | rot(90,0,-15) | move(0,0,2.08) | mat("gold")
+dial = torus(1.29,0.036,segs=160) | rot(90,0,55) | rot(0,-29,0) | move(0,0,2.08) | mat("gold")
+fire = torus(1.448,0.01,segs=180) | move(0,0,0.093) | rot(90,0,-15) | move(0,0,2.08) | mat("matte_white",emission_color=#ff9e49,emission_strength=9)
+star = sphere(0.064,segs=32) | move(1.385,0,0) | array_radial(12,axis="z") | rot(90,0,-15) | move(0,0,2.08) | mat("gold")
+rim2 = torus(1.505,0.014,segs=180) | move(0,0,-0.09) | rot(90,0,-15) | move(0,0,2.08) | mat("gold")
+spring = torus(1.315,0.014,segs=160) | rot(90,0,55) | rot(0,-29,0) | move(0,0,2.08) | mat("gold")
+
+# The outer track carries a pair of moons.
+orbit = torus(1.82,0.025,segs=160) | rot(16,-23,0) | move(0,0,2.08) | mat("copper")
+moon = sphere(0.208,segs=64) | move(-1.82,0,0) | rot(16,-23,0) | move(0,0,2.08) | mat("matte_white",base_color=#ff9e4b,emission_color=#ff9c3b,emission_strength=12)
+bead = sphere(0.095,segs=48) | move(1.82,0,0) | rot(16,-23,0) | move(0,0,2.08) | mat("chrome")
+wire = torus(1.765,0.009,segs=160) | rot(16,-23,0) | move(0,0,2.08) | mat("gold")
+night = sphere(0.142,segs=64) | move(1.82,0,0) | rot(0,0,26) | rot(16,-23,0) | move(0,0,2.08) | mat("copper",roughness=0.22)
+gems = sphere(0.033,segs=16) | move(1.765,0,0) | array_radial(36,axis="z") | rot(16,-23,0) | move(0,0,2.08) | mat("gold")
+
+# The globe and all its bands share one tilt.
+globe = sphere(0.89,segs=96) | move(0,0,2.08) | mat("matte_white",base_color=#42b1a6,color2=#083e48,tex="marble",bump=0.105,scale=2.4,metallic=0.58,roughness=0.24,coat_weight=0.55)
+equator = torus(0.892,0.013,segs=128) | rot(-24,38,0) | move(0,0,2.08) | mat("gold")
+axis = cyl(0.023,2.59,segs=32) | rot(-24,38,0) | move(0,0,2.08) | mat("gold")
+north = sphere(0.093,segs=32) | move(0,0,0.9) | rot(-24,38,0) | move(0,0,2.08) | mat("gold")
+south = sphere(0.093,segs=32) | move(0,0,-0.9) | rot(-24,38,0) | move(0,0,2.08) | mat("gold")
+chase = torus(0.786,0.01,segs=128) | move(0,0,0.426) | rot(-24,38,0) | move(0,0,2.08) | mat("gold")
+tropic = torus(0.786,0.01,segs=128) | move(0,0,-0.426) | rot(-24,38,0) | move(0,0,2.08) | mat("gold")
+arc = torus(0.899,0.014,segs=128) | rot(90,0,-39) | rot(-24,38,0) | move(0,0,2.08) | mat("gold")
+arc2 = torus(0.899,0.009,segs=128) | rot(90,0,51) | rot(-24,38,0) | move(0,0,2.08) | mat("gold")
+
+cam("floor",pos=(0,-9.9,0.55),target=(0,0,1.71),lens=24)
+look("cinema",vignette=0.40,chromatic=0,halation=0.31,grain=0)

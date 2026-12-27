@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 321" role="img" aria-labelledby="title" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif">
+  <title id="title">Compared with Blender, 12.1–15.8× the GLB export speed on six fresh-process bpy jobs. On three CPU stills at up to 128 spp, 1.55–1.79× Cycles speed and 50.3–50.7% lower peak RSS.</title>
+  <rect width="100%" height="100%" fill="#0c1b1e"/>
+  <g transform="translate(0 0)">
+    <text x="274" y="45" font-size="25" font-weight="600" fill="#f6f4ec">Scripts to GLB</text>
+    <text x="24" y="68" font-size="42" letter-spacing="-1.2" font-weight="700" fill="#ffcb82">12.1–15.8×</text>
+    <text x="274" y="79" font-size="19" fill="#bed1cd">6 bpy scripts · fresh processes</text>
+  </g>
+  <g transform="translate(0 107)">
+    <path d="M26 0H534" stroke="#384644"/>
+    <text x="274" y="45" font-size="25" font-weight="600" fill="#f6f4ec">CPU render speed</text>
+    <text x="24" y="68" font-size="42" letter-spacing="-1.2" font-weight="700" fill="#79e2d1">1.55–1.79×</text>
+    <text x="274" y="79" font-size="19" fill="#bed1cd">3 stills · 128 spp cap</text>
+  </g>
+  <g transform="translate(0 214)">
+    <path d="M26 0H534" stroke="#384644"/>
+    <text x="274" y="45" font-size="25" font-weight="600" fill="#f6f4ec">Lower peak RSS</text>
+    <text x="24" y="68" font-size="42" letter-spacing="-1.2" font-weight="700" fill="#ffc68a">50.3–50.7%</text>
+    <text x="274" y="79" font-size="19" fill="#bed1cd">Same CPU stills · per process</text>
+  </g>
+</svg>

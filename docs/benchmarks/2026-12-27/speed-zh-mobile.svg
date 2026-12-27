@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 321" role="img" aria-labelledby="title" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif">
+  <title id="title">NeoBlender 与 Blender 对照。每次新进程导出 GLB 的速度为 Blender 的 12.1–15.8 倍，三景 CPU 渲染速度为 Cycles 的 1.55–1.79 倍，进程峰值内存减少 50.3–50.7%。</title>
+  <rect width="100%" height="100%" fill="#0c1b1e"/>
+  <g transform="translate(0 0)">
+    <text x="274" y="45" font-size="25" font-weight="600" fill="#f6f4ec">脚本导出 GLB</text>
+    <text x="24" y="68" font-size="42" letter-spacing="-1.2" font-weight="700" fill="#ffcb82">12.1–15.8×</text>
+    <text x="274" y="79" font-size="19" fill="#bed1cd">6 个 bpy 脚本 · 每次新启动</text>
+  </g>
+  <g transform="translate(0 107)">
+    <path d="M26 0H534" stroke="#384644"/>
+    <text x="274" y="45" font-size="25" font-weight="600" fill="#f6f4ec">CPU 渲染速度</text>
+    <text x="24" y="68" font-size="42" letter-spacing="-1.2" font-weight="700" fill="#79e2d1">1.55–1.79×</text>
+    <text x="274" y="79" font-size="19" fill="#bed1cd">3 张静帧 · 128 spp 上限</text>
+  </g>
+  <g transform="translate(0 214)">
+    <path d="M26 0H534" stroke="#384644"/>
+    <text x="274" y="45" font-size="25" font-weight="600" fill="#f6f4ec">峰值内存降幅</text>
+    <text x="24" y="68" font-size="42" letter-spacing="-1.2" font-weight="700" fill="#ffc68a">50.3–50.7%</text>
+    <text x="274" y="79" font-size="19" fill="#bed1cd">同组 CPU 静帧 · 单进程</text>
+  </g>
+</svg>

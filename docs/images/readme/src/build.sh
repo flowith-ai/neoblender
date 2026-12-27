@@ -1,5 +1,5 @@
 #!/bin/sh
-# Re-make every README figure and number from results.json.
+# Rebuild the archived GPU figures and tables from results.json.
 #   docs/images/readme/src/build.sh [lane outputs root] [fonts dir]
 # Needs Python 3 with Pillow (WebP). Fonts: Inter 4.1 (extras/ttf) + NotoSansSC.ttf (both OFL), not in the repo.
 # Split banner: FFmpeg with median and nlmeans filters.

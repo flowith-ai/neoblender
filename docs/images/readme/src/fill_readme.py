@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the numbers from results.json into README.md and README.zh-CN.md.
+"""Update the archived GPU tables in docs/images/readme/README*.md.
 
 usage: fill_readme.py <results.json> <repo root>
 
@@ -13,7 +13,7 @@ import sys
 
 from results_lib import geomean, load
 
-IMG = "docs/images/readme"
+IMG = "."
 BLOCKS = ("hero", "scoreboard", "compare", "records", "firstframe", "film", "suite-table", "records-table",
           "records-note", "why-inline", "scene-credits")
 
@@ -199,10 +199,10 @@ def fill(path, blk):
 
 def main():
     res = load(sys.argv[1], quiet=True)
-    root = sys.argv[2]
+    root = os.path.join(sys.argv[2], "docs", "images", "readme")
     fill(os.path.join(root, "README.md"), blocks(res, "en"))
     fill(os.path.join(root, "README.zh-CN.md"), blocks(res, "zh"))
-    print("filled README.md, README.zh-CN.md")
+    print("Updated GPU archive in", root)
 
 
 if __name__ == "__main__":

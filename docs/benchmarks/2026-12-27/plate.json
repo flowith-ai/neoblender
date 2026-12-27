@@ -1,0 +1,147 @@
+{
+  "artifacts": [
+    {
+      "bytes": 29184,
+      "details": {},
+      "kind": "glb",
+      "path": "out/plate.glb",
+      "readback": {
+        "animation": {
+          "checked_keys": 0,
+          "end_seconds": 0.0,
+          "expected_channels": 0,
+          "file_channels": 0
+        },
+        "clean": true,
+        "compared": [
+          "objects",
+          "tris",
+          "bounds",
+          "materials",
+          "textures",
+          "animation"
+        ],
+        "file_objects": 1,
+        "file_tris": 736,
+        "findings": [],
+        "format": "glb",
+        "frame": 0.0,
+        "ms": 0.519291,
+        "objects": 1,
+        "text": "",
+        "tris": 736
+      }
+    },
+    {
+      "bytes": 241387,
+      "details": {
+        "height": 460,
+        "ms": 8.020458,
+        "studio_samples": 1,
+        "width": 800
+      },
+      "kind": "studio",
+      "path": "out/plate.png"
+    },
+    {
+      "bytes": 114981,
+      "details": {},
+      "kind": "svg",
+      "path": "out/plate.svg"
+    }
+  ],
+  "command": "eval",
+  "eval_ms": 0.5697500000000001,
+  "lint": {
+    "clean": true,
+    "report": {
+      "contacts": [],
+      "framing": {
+        "aspect": 1.7391304347826086,
+        "behind_camera": [],
+        "camera_id": "main",
+        "clipped_objects": [],
+        "coverage_x": 0.3965048556145904,
+        "coverage_y": 0.3140473797677542,
+        "hint": null
+      },
+      "parts": [
+        {
+          "aabb_max": [
+            0.6,
+            0.4,
+            0.1
+          ],
+          "aabb_min": [
+            -0.6,
+            -0.4,
+            0.0
+          ],
+          "floating_gap_m": null,
+          "id": "plate",
+          "stats": {
+            "boundary_edges": 0,
+            "degenerate_tris": 0,
+            "euler_characteristic": -8,
+            "genus": 5,
+            "non_manifold_edges": 0,
+            "surface_area": 2.3362452550703896,
+            "triangles": 736,
+            "vertices": 360,
+            "volume": 0.08583014046785928,
+            "watertight": true
+          }
+        }
+      ],
+      "temporal_issues": [],
+      "warnings": []
+    },
+    "text": ""
+  },
+  "ok": true,
+  "schema": "neoblender-cli-v1",
+  "summary": {
+    "anim_tracks": 0,
+    "bounds_max": [
+      0.6,
+      0.4,
+      0.1
+    ],
+    "bounds_min": [
+      -0.6,
+      -0.4,
+      0.0
+    ],
+    "fps": 30.0,
+    "frames": [
+      0,
+      0
+    ],
+    "object_count": 1,
+    "objects": {
+      "plate": {
+        "hash": 6793756252703491301,
+        "id": "plate",
+        "mat": "brushed_steel_1",
+        "mesh": "mesh_plate",
+        "pos": [
+          0.0,
+          0.0,
+          0.05
+        ],
+        "size": [
+          1.2,
+          0.8,
+          0.1
+        ],
+        "tris": 736,
+        "wt": true
+      }
+    },
+    "rig_count": 0,
+    "total_tris": 736,
+    "unique_meshes": 1
+  },
+  "total_ms": 12.141667,
+  "wall_ms": 12.151416
+}
