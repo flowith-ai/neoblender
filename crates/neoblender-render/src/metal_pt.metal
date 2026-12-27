@@ -113,6 +113,11 @@ constant bool SIMPLE_SURFACES = (FEATURES & 1u) != 0u;
 constant bool NO_METAL = (FEATURES & 2u) != 0u;
 constant bool ONLY_RECT = (FEATURES & 4u) != 0u;
 constant bool ONLY_SUN = (FEATURES & 8u) != 0u;
+// StillLights::classify proves a static camera, solid world, no portal,
+// no sampled mesh light and ordinary light selection. Materials, contact
+// precision and visibility are independent of this specialization.
+constant bool SOLID_STILL = (FEATURES & 16u) != 0u;
+constant bool SOLID_LIGHTS = SIMPLE_SURFACES || SOLID_STILL;
 #if NB_INLINE_OPAQUE
 constant bool FC_INLINE_RAYS [[function_constant(17)]];
 #endif
@@ -2295,7 +2300,7 @@ inline float3 env_texture(thread const Ctx &c, float3 d) {
     return (top + (bot - top) * fy) * c.P->env_strength;
 }
 inline float3 env_eval(thread const Ctx &c,float3 d) {
-    if (SIMPLE_SURFACES || (c.P->env_solid & 1u) != 0u) return c.P->env_solid_color.xyz * c.P->env_strength;
+    if (SOLID_LIGHTS || (c.P->env_solid & 1u) != 0u) return c.P->env_solid_color.xyz * c.P->env_strength;
     return env_texture(c,d);
 }
 inline uint find_cdf(device const float *cdf, uint n, float u) {
@@ -2315,7 +2320,7 @@ inline float env_pdf_texel(thread const Ctx &c, uint i, uint j) {
 }
 inline float env_pdf(thread const Ctx &c, float3 d) {
     if (env_black(c)) return 0.0f;
-    if (SIMPLE_SURFACES || (c.P->env_solid & 1u) != 0u) return 1.0f / (4.0f * PI_F);
+    if (SOLID_LIGHTS || (c.P->env_solid & 1u) != 0u) return 1.0f / (4.0f * PI_F);
     float2 uv = dir_to_uv(d);
     uv.x -= c.P->env_solid_color.w;
     uv.x -= floor(uv.x);
@@ -2325,7 +2330,7 @@ inline float env_pdf(thread const Ctx &c, float3 d) {
 }
 inline bool env_sample(thread const Ctx &c, float u1, float u2, float coin, thread float3 &d, thread float3 &le, thread float &pdf) {
     if (env_black(c)) return false;
-    if (SIMPLE_SURFACES || (c.P->env_solid & 1u) != 0u) {
+    if (SOLID_LIGHTS || (c.P->env_solid & 1u) != 0u) {
         float z = 1.0f - 2.0f * u1;
         float r = sqrt(max(1.0f - z * z, 0.0f));
         float phi = TAU_F * u2;
@@ -2478,7 +2483,7 @@ inline bool round_light_hit(LightG l, float3 o, float3 d, float3 source, float l
 // A finite back-facing sky emitter is transparent from outside. Ordinary
 // world portals have zero flags and never clip the environment.
 inline bool finite_sky(thread const Ctx &c) {
-    return c.P->limits.w>1u && (c.lights[c.P->n_lights].has_spot&1u);
+    return !SOLID_STILL && c.P->limits.w>1u && (c.lights[c.P->n_lights].has_spot&1u);
 }
 inline float sky_distance(thread const Ctx &c,float3 origin,float3 dir,uint mask) {
     float dist=INFINITY;
@@ -2513,7 +2518,7 @@ inline float window_solid(LightG l,float3 p,bool draw,float2 u,thread float3 &q)
 }
 inline float window_pdf(thread const Ctx &c,float3 p,float3 d,bool source_weights=false) {
     float uniform=env_pdf(c,d);
-    if (c.P->limits.w<=1u) return uniform;
+    if (SOLID_STILL || c.P->limits.w<=1u) return uniform;
     bool equal=source_weights || c.P->fast_gi.z==9.f;
     float total=0.f, xp=0.f;
     for(uint k=1u;k<c.P->limits.w;k++){
@@ -2533,7 +2538,7 @@ inline float window_pdf(thread const Ctx &c,float3 p,float3 d,bool source_weight
     return equal ? .5f*(uniform+xp/total) : .15f*uniform+.85f*xp/total;
 }
 inline bool window_sample(thread const Ctx &c,float3 p,float4 u,thread float3 &d,thread float3 &le,thread float &pdf){
-    if(c.P->limits.w<=1u) return env_sample(c,u.y,u.z,u.w,d,le,pdf);
+    if(SOLID_STILL || c.P->limits.w<=1u) return env_sample(c,u.y,u.z,u.w,d,le,pdf);
     float sum=0.f;
     bool equal=c.P->fast_gi.z==9.f;
     float mass=equal ? .5f : .85f;
@@ -2601,7 +2606,7 @@ inline float light_local_weight(thread const Ctx &c, float3 p, uint idx) {
     if (int(idx) == c.P->env_entry) {
         return c.P->light_irrad.x;
     }
-    if (!SIMPLE_SURFACES && int(idx) == c.P->mesh_entry) {
+    if (!SOLID_LIGHTS && int(idx) == c.P->mesh_entry) {
         float mr = c.P->mesh_sphere.w;
         float d = max(length(c.P->mesh_sphere.xyz - p) - mr, max(mr, 0.25f));
         return c.P->light_irrad.y / (4.0f * PI_F * d * d);
@@ -2719,25 +2724,26 @@ __attribute__((noinline)) float panel_distribution(thread const Ctx &c, float3 p
 inline float light_sel_pdf(thread const Ctx &c, float3 p, uint target, float3 normal=float3(0)) {
     uint n = FC_RECT_ENTRIES != 0u ? FC_RECT_ENTRIES : (FC_ANIM_LIGHTS ? FC_ANIM_LIGHTS : c.P->n_sel);
     if (n == 0u) return 0.0f;
+    float mode = SOLID_STILL ? 0.f : c.P->fast_gi.z;
     // Flat light distribution uses the same CDF and masses on both MIS paths.
-    if (!FC_GRID && c.P->transport.flat_lights && c.P->fast_gi.z==0.f && !c.P->limits.w) {
+    if (!FC_GRID && c.P->transport.flat_lights && mode==0.f && !c.P->limits.w) {
         return c.sel_pdf[target];
     }
-    if ((c.P->fast_gi.z >= 4.f && c.P->fast_gi.z < 6.f) || c.P->fast_gi.z>=10.f) {
+    if ((mode >= 4.f && mode < 6.f) || mode>=10.f) {
         int index;
         float mass = group_mass(c,index);
         if (mass > 0.f) return int(target) == index ? mass : (1.f-mass)/float(n-1u);
     }
-    if (c.P->fast_gi.z==8.f) {
+    if (mode==8.f) {
         if (int(target)==c.P->env_entry) return c.P->light_irrad.x;
         if (int(target)==c.P->mesh_entry) return .5f-c.P->light_irrad.x;
         return .5f/float(c.P->n_lights);
     }
-    if (c.P->fast_gi.z==9.f && c.P->mesh_entry>=0 && n>1u)
+    if (mode==9.f && c.P->mesh_entry>=0 && n>1u)
         return int(target)==c.P->mesh_entry ? .5f : .5f/float(n-1u);
-    if (c.P->fast_gi.z>=2.f) return 1.f/float(n);
-    if (n > MAX_LOCAL_LIGHTS || c.P->fast_gi.z>0.f) {
-        if (FC_GRID && c.P->light_irrad.w != 0.f || c.P->fast_gi.z > 0.f) return c.sel_pdf[target];
+    if (mode>=2.f) return 1.f/float(n);
+    if (n > MAX_LOCAL_LIGHTS || mode>0.f) {
+        if (FC_GRID && c.P->light_irrad.w != 0.f || mode > 0.f) return c.sel_pdf[target];
         return panel_distribution(c, p, -1.f, target);
     }
     if (n == 1u) return light_local_weight(c, p, 0u) > 0.0f ? 1.0f : 0.0f;
@@ -2758,13 +2764,14 @@ inline float light_sel_pdf(thread const Ctx &c, float3 p, uint target, float3 no
 inline bool select_light(thread const Ctx &c, float3 p, float u, thread uint &out_idx, thread float &out_psel, float3 normal) {
     uint n = FC_RECT_ENTRIES != 0u ? FC_RECT_ENTRIES : (FC_ANIM_LIGHTS ? FC_ANIM_LIGHTS : c.P->n_sel);
     if (n == 0u) return false;
+    float mode = SOLID_STILL ? 0.f : c.P->fast_gi.z;
     // Flat light distribution uses the same CDF and masses on both MIS paths.
-    if (!FC_GRID && c.P->transport.flat_lights && c.P->fast_gi.z==0.f && !c.P->limits.w) {
+    if (!FC_GRID && c.P->transport.flat_lights && mode==0.f && !c.P->limits.w) {
         out_idx = find_cdf(c.sel_cdf, n, u);
         out_psel = c.sel_pdf[out_idx];
         return out_psel > 0.f;
     }
-    if ((c.P->fast_gi.z >= 4.f && c.P->fast_gi.z < 6.f) || c.P->fast_gi.z>=10.f) {
+    if ((mode >= 4.f && mode < 6.f) || mode>=10.f) {
         int index;
         float mass = group_mass(c,index);
         if (mass > 0.f) {
@@ -2777,14 +2784,14 @@ inline bool select_light(thread const Ctx &c, float3 p, float u, thread uint &ou
             return true;
         }
     }
-    if (c.P->fast_gi.z==8.f) {
+    if (mode==8.f) {
         uint lamps=c.P->n_lights;
         if(u<.5f) out_idx=min(uint(2.f*u*float(lamps)),lamps-1u);
         else out_idx=uint(u-.5f<c.P->light_irrad.x ? c.P->env_entry : c.P->mesh_entry);
         out_psel=light_sel_pdf(c,p,out_idx);
         return out_psel>0.f;
     }
-    if (c.P->fast_gi.z==9.f && c.P->mesh_entry>=0 && n>1u) {
+    if (mode==9.f && c.P->mesh_entry>=0 && n>1u) {
         // Half the probability goes to the mesh group. All other entries
         // (including the background) share the rest. Slot order is arbitrary.
         uint mesh=uint(c.P->mesh_entry);
@@ -2793,13 +2800,13 @@ inline bool select_light(thread const Ctx &c, float3 p, float u, thread uint &ou
         out_psel=light_sel_pdf(c,p,out_idx);
         return true;
     }
-    if (c.P->fast_gi.z>=2.f) {
+    if (mode>=2.f) {
         out_idx=min(uint(u*float(n)),n-1u); out_psel=1.f/float(n);
         return true;
     }
-    if (n > MAX_LOCAL_LIGHTS || c.P->fast_gi.z>0.f) {
+    if (n > MAX_LOCAL_LIGHTS || mode>0.f) {
         uint idx = find_cdf(c.sel_cdf, n, u);
-        float psel = (FC_GRID && c.P->light_irrad.w != 0.f || c.P->fast_gi.z > 0.f) ? c.sel_pdf[idx] : panel_distribution(c, p, u, idx);
+        float psel = (FC_GRID && c.P->light_irrad.w != 0.f || mode > 0.f) ? c.sel_pdf[idx] : panel_distribution(c, p, u, idx);
         if (psel <= 0.0f) return false;
         out_idx = idx; out_psel = psel;
         return true;
@@ -2971,7 +2978,7 @@ inline bool sample_emitter(thread const Ctx &c, float3 p, float4 u, uint idx, fl
         out.dir = d; out.dist = dist; out.le = le; out.pdf = pdf * psel; out.mis = true;
         return true;
     }
-    if (!SIMPLE_SURFACES && int(idx) == c.P->mesh_entry) {
+    if (!SOLID_LIGHTS && int(idx) == c.P->mesh_entry) {
         uint nm = c.P->n_mesh;
         if (nm == 0u) return false;
         float scaled = u.w * float(nm);
@@ -5245,7 +5252,7 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
         // glossy reflection. The terminal segment may still see emission,
         // alpha transparency or the world. Its tmax applies to lamps too.
         uint ao_depth = st.bounce - st.n_trans - uint(st.n_gloss > 0u);
-        bool ao_ray = P.fast_gi.x > 0.f && ao_depth >= uint(P.fast_gi.x);
+        bool ao_ray = !SOLID_STILL && P.fast_gi.x > 0.f && ao_depth >= uint(P.fast_gi.x);
         // Cycles advances tmin at a transparent hit without changing the
         // ray origin. Here a skipped pane moves o, so it must consume the
         // distance already traveled since the last scattering event.
@@ -5825,7 +5832,7 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
 
         // Two antithetic estimates of the same conditional integral.
         // Both retain the single-proposal PDF used on emitter hits.
-        bool paired_nee = P.fast_gi.z == 6.f && !st.camera_ray;
+        bool paired_nee = !SOLID_STILL && P.fast_gi.z == 6.f && !st.camera_ray;
         uint sun = !FC_LIGHTMIX && P.limits.w ? P.group_count : 0u;
         bool split_sun = false;
         if (sun && !paired_nee && rough < .45f && blur < .18f) {
@@ -6736,7 +6743,7 @@ kernel void render(primitive_acceleration_structure accel [[buffer(0)]],
     // One sample at a time for the whole SIMD group: lanes start camera rays together, which keeps rays and
     // shading coherent (measured faster than regenerating finished lanes with new samples).
     if (!skip_pixel) {
-        bool guiding = P.fast_gi.z==7.f;
+        bool guiding = !SOLID_STILL && P.fast_gi.z==7.f;
         uint moment_idx=P.width*P.height+idx;
         float4 guide_moment=guiding && P.sample_start>0u ? acc_c[moment_idx] : float4(0);
         for (uint k = 0; k < P.sample_count; k++) {
@@ -6749,7 +6756,7 @@ kernel void render(primitive_acceleration_structure accel [[buffer(0)]],
             float fy = float(py) + 0.5f + filter_offset(ftab, P, uc.y) * (P.limits.w ? P.controls.w : 1.f);
             float4 optics = float4(P.half_w, P.half_h, P.aperture, P.focus);
             float3 c_eye = eye, c_fwd = fwd, c_right = right, c_up = up;
-            if (P.has_cam_motion != 0u) {
+            if (!SOLID_STILL && P.has_cam_motion != 0u) {
                 float rt = to_unit(hash_u32(hash_combine(s.pixel_seed ^ 0x517cc1b7u, si)));
                 optics = shutter_optics(P, rt);
                 c_eye = mix(eye, P.eye1.xyz, rt);
@@ -6821,7 +6828,7 @@ kernel void render(primitive_acceleration_structure accel [[buffer(0)]],
     // Uneven shutter intervals scale only the local sum, including the
     // second moment. albedo.w stays an exact count of completed paths.
     // Ordered packets already contain a prefix and always have zero weight.
-    if (P.fwd.w > 0.f) {
+    if (!SOLID_STILL && P.fwd.w > 0.f) {
         float weight = P.fwd.w;
         sc *= weight; sa *= weight; sn *= weight;
         sum_lum2 *= weight; sum_depth *= weight;

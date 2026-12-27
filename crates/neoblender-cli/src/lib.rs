@@ -1136,6 +1136,20 @@ fn eval_with_sheet(
     // unseeded explicit devices, before prewarming or writing any companion file.
     let traced_movie = mp4_out.is_some() && mp4_pathtrace;
     let traced_still = pathtrace_out.is_some() || lightmix_out.is_some() || lights_out.is_some() || shots_out.is_some();
+    // The Metal availability query initializes the entire device and its
+    // shader library. For an ordinary file still, prewarm those on the
+    // existing worker while parsing the DSL. Join via the device OnceLock
+    // before validating visibility and before any companion file is opened.
+    // Do not block on stdin in lieu of reporting an unavailable device.
+    let overlap_probe = cfg!(target_os = "macos")
+        && !traced_movie
+        && device == neoblender_render::RenderDevice::Gpu
+        && pathtrace_out.is_some()
+        && ir.is_none()
+        && sheet.is_none()
+        && script_path
+            .as_deref()
+            .is_some_and(|p| p != "-" && Path::new(p).is_file());
     let (movie_mode, movie_policy) = if traced_movie {
         let (samples, default_policy) = movie_sampling(samples)?;
         let mode = VideoMode::PathTrace {
@@ -1163,7 +1177,7 @@ fn eval_with_sheet(
         }
         (mode, policy)
     } else {
-        if traced_still {
+        if traced_still && !overlap_probe {
             requests::check_still_device(device)?;
         }
         (VideoMode::Studio, VideoSampling::Preview)
@@ -1233,6 +1247,9 @@ fn eval_with_sheet(
         )?;
         neoblender_render::prepare_persistent();
     } else if traced_still {
+        if overlap_probe {
+            requests::check_still_device(device)?;
+        }
         neoblender_render::pathtracer::validate_gpu_visibility(&session.scene, device)?;
     }
     write_ir(&session.scene)?;

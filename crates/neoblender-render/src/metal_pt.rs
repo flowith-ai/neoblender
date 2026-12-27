@@ -1502,12 +1502,109 @@ struct WfCommonPsos {
     camera: OnceLock<Result<volume_camera::Kernels, String>>,
 }
 
+// Native stills can have a constant world and analytic lights without
+// having simple *materials*. Never select the animation SIMPLE_SURFACES
+// shortcut here: noise, coating and metal remain completely dynamic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StillLights {
+    Mixed,
+    Panels,
+    Suns,
+}
+
+impl StillLights {
+    fn classify(p: &Params, lights: &[LightG]) -> Option<Self> {
+        if p.env_solid != 1
+            || p.mesh_entry != -1
+            || p.n_mesh != 0
+            || p.limits[3] != 0
+            || p.has_cam_motion != 0
+            || p.fwd[3] != 0.
+            || p.fast_gi != [0.; 4]
+            || p.n_lights as usize != lights.len()
+        {
+            return None;
+        }
+        Some(if lights.iter().all(|l| l.kind == 0) {
+            Self::Panels
+        } else if lights.iter().all(|l| l.kind == 2) {
+            Self::Suns
+        } else {
+            Self::Mixed
+        })
+    }
+
+    // Bit 4 selects native still lighting. Bits 2/3 are the existing
+    // ONLY_RECT and ONLY_SUN constants. Keep animation's low two bits off.
+    fn mask(self) -> u32 {
+        16 | match self {
+            Self::Mixed => 0,
+            Self::Panels => 4,
+            Self::Suns => 8,
+        }
+    }
+}
+
+#[test]
+fn analytic_still_requires_static_solid_world_without_mesh_emitters() {
+    let p = Params {
+        env_solid: 1,
+        mesh_entry: -1,
+        n_lights: 1,
+        ..Default::default()
+    };
+    for (kind, program, mask) in [
+        (0, StillLights::Panels, 20),
+        (1, StillLights::Mixed, 16),
+        (2, StillLights::Suns, 24),
+    ] {
+        let light = LightG {
+            kind,
+            ..Default::default()
+        };
+        assert_eq!(StillLights::classify(&p, &[light]), Some(program));
+        assert_eq!(program.mask(), mask);
+    }
+    let sun = LightG {
+        kind: 2,
+        ..Default::default()
+    };
+    let panel = LightG::default();
+    assert_eq!(StillLights::classify(&p, &[]), None);
+    assert_eq!(
+        StillLights::classify(&Params { n_lights: 2, ..p }, &[sun, panel]),
+        Some(StillLights::Mixed)
+    );
+    for other in [
+        Params { env_solid: 0, ..p },
+        Params { env_solid: 3, ..p },
+        Params { mesh_entry: 0, ..p },
+        Params { n_mesh: 1, ..p },
+        Params {
+            limits: [0, 0, 0, 1],
+            ..p
+        },
+        Params { has_cam_motion: 1, ..p },
+        Params {
+            fwd: [0., 0., 0., 0.5],
+            ..p
+        },
+        Params {
+            fast_gi: [0., 0., 2., 0.],
+            ..p
+        },
+    ] {
+        assert_eq!(StillLights::classify(&other, &[sun]), None);
+    }
+}
+
 // Slots with 1..=8 entries have the same ordered local MIS distribution
 // as the generic path. Only wf_shade may specialize these choices. The
 // environment and emissive mesh remain separate, dynamically tested cases.
 const MAX_RECT_ENTRIES: u32 = 8;
 #[derive(Clone, Copy, Default)]
 struct ShadeSpec {
+    lights: Option<StillLights>,
     inline_rays: bool,
     fixed_lobes: bool,
     directional: bool,
@@ -1526,6 +1623,7 @@ impl ShadeSpec {
             && lights.len() <= entries as usize
             && lights.iter().all(|l| l.kind == 0);
         Self {
+            lights: None,
             inline_rays: false,
             fixed_lobes,
             directional: false,
@@ -1895,6 +1993,10 @@ struct Gpu {
     /// Lazy fused pipelines keyed by all function constants, including prepared path features.
     psos: Box<[OnceLock<Result<Pso, String>>]>,
     uniform_psos: [OnceLock<Result<Pso, String>>; 16],
+    // The native still banks are disjoint from all animation, prepared
+    // scene and generic pipelines, even when the geometry is reused.
+    solid_fused: [[OnceLock<Result<Pso, String>>; 4]; 3],
+    solid_wave: [OnceLock<WfSlots>; 3],
     node_lib: OnceLock<Result<Retained<ProtocolObject<dyn MTLLibrary>>, String>>,
     node_psos: OnceLock<Box<[OnceLock<Result<Pso, String>>]>>,
     /// Wavefront unspecialized helper pipelines.
@@ -2377,7 +2479,14 @@ impl Gpu {
                 | ((mesh_volume as usize) << 1)
                 | transport as usize)
                 << 6);
-        let slots = if variant == RIG_FOG {
+        let slots = if let Some(lights) = shade.lights {
+            // Only default shade layouts, no fog, volume or transport
+            // tables. All six varying geometry bits fit these 64 slots.
+            if idx >= 64 || variant != 0 || shade.emitters || shade.lobe_limit != 0 {
+                return Err("invalid native still pipeline key".into());
+            }
+            self.solid_wave[lights as usize].get_or_init(|| (0..64).map(|_| OnceLock::new()).collect())
+        } else if variant == RIG_FOG {
             // Different shader even when its density field is homogeneous.
             let (bank, n) = if shade.lobe_limit != 0 {
                 (2, 3 << 10)
@@ -2435,7 +2544,7 @@ impl Gpu {
                         transport,
                         mesh_volume,
                         0,
-                        0,
+                        shade.lights.map_or(0, StillLights::mask),
                         variant,
                     )?,
                     shadow: specialize("wf_shadow")?,
@@ -2540,6 +2649,13 @@ fn load_precompiled_library(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Retai
         || inline_mode()!=0
     {
         return None;
+    }
+    // Same profile and bytes as the disk library below. Avoid hashing and
+    // materializing the library on every fresh CLI launch. A driver that
+    // cannot map these bytes can still load by URL or compile the source.
+    #[cfg(feature = "still-metallib")]
+    if let Ok(lib) = dev.newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(PRECOMPILED_LIB)) {
+        return Some(lib);
     }
     let home = std::env::var("HOME").ok()?;
     let hash = fnv1a_128(&[PRECOMPILED_LIB]);
@@ -2768,6 +2884,8 @@ fn init() -> Result<Gpu, String> {
         // Three prepared-only shader features. Allocate lazy slots off the stack.
         psos: (0..(1024 * 8)).map(|_| OnceLock::new()).collect(),
         uniform_psos: std::array::from_fn(|_| OnceLock::new()),
+        solid_fused: Default::default(),
+        solid_wave: Default::default(),
         node_lib: OnceLock::new(),
         node_psos: OnceLock::new(),
         wf_common: OnceLock::new(),
@@ -6093,6 +6211,21 @@ fn render_attempt(
     } else {
         None
     };
+    let solid_lighting = if native_input
+        && !core
+        && !nodes
+        && !has_volume
+        && !textured
+        && !raster
+        && !has_transparent
+        && params.medium.liquid_offset == 0
+        && plan.is_none()
+        && di == 0
+    {
+        StillLights::classify(&params, &lights)
+    } else {
+        None
+    };
     let reference = core && spp >= 1024 && adaptive.is_none() && plan.is_none();
     let preset = core && trace_preset();
     let use_wf = plan.is_none()
@@ -7132,6 +7265,18 @@ fn render_attempt(
         } else {
             None
         };
+        if !rig
+            && field.is_none()
+            && params.single_fog_mode() == 0
+            && !lean
+            && !track_emitters
+            && transport.is_none()
+            && !shade.directional
+            && shade.lobe_limit == 0
+            && shade.cache_group() == 0
+        {
+            shade.lights = solid_lighting;
+        }
         let wfs = if lean {
             None
         } else {
@@ -8369,7 +8514,32 @@ fn render_attempt(
         }
         _wf_guard_hold = Some(wf_guard);
     } else {
-        let pso = if nodes {
+        let pso = if let Some(lights) = solid_lighting.filter(|_| plain_fused && !has_transmission) {
+            let index = usize::from(adaptive.is_some()) | (usize::from(source_query) << 1);
+            g.solid_fused[lights as usize][index]
+                .get_or_init(|| {
+                    g.specialize(
+                        "render",
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        adaptive.is_some(),
+                        false,
+                        false,
+                        source_query,
+                        ShadeSpec::default(),
+                        false,
+                        false,
+                        0,
+                        lights.mask(),
+                        0,
+                    )
+                })
+                .as_deref()
+                .map_err(Clone::clone)?
+        } else if nodes {
             g.node_pso([
                 has_transparent,
                 has_volume,
@@ -8442,17 +8612,18 @@ fn render_attempt(
             }
             _ => 393_216,
         };
-        // Use the existing opaque preview planner's tile-aligned first
-        // grant. Do not prime recovery, specialty kernels or partial films.
-        let preview = plain_fused
+        // An opaque 128-sample film grouped into 16-sample passes has
+        // the same first dispatch as a 16-sample preview. Limit the grant
+        // by the work that can actually be issued, not by total film spp.
+        let aligned_start = plain_fused
             && !attempt.recovering()
             && !progress.backed_off
             && !raster
             && npx == film_npx
-            && spp <= 16
+            && batch <= 16
             && budget != 0;
         let mut scheduler = crate::metal_budget::Budget::fused(
-            preview.then(|| attempt.band_rows(w, h, batch, budget) as usize * w as usize * batch as usize),
+            aligned_start.then(|| attempt.band_rows(w, h, batch, budget) as usize * w as usize * batch as usize),
         );
         while s0 < stop {
             params.sample_start = s0;
