@@ -97,7 +97,7 @@ jobs:
           # Successful tests can still skip their device assertions on a VM.
           cargo test --release -p neoblender-render tests::gpu_matches_cpu -- --show-output
           cargo test --release -p neoblender-render metal_nn::tests -- --show-output
-          cargo test --release -p neoblender-render metal_budget::tests
+          cargo test --release -p neoblender-render --lib -- metal_budget::tests still_auxiliary_commands_require_completion_and_valid_clocks
           cargo test --release -p neoblender-render camera_sampling::
           cargo test --release -p neoblender-render metal_pt::offline::tests
           cargo test --release -p neoblender-render metal_pt::shutter_tests

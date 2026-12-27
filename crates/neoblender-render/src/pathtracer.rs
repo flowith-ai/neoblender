@@ -6204,7 +6204,8 @@ fn try_trace(
             shutter: Vec::new(),
             output: Output::for_film(movie, used_device, aperture == 0.),
         }),
-    );
+        filter_failure_policy(require_gpu),
+    )?;
     if used_device == "optix" && st.denoiser == "optix" {
         st.denoiser = cuda_denoiser;
     }
@@ -7868,8 +7869,55 @@ fn glass_resolve_preserves_channel_flux_and_dark_boundaries() {
     }
 }
 
+// Strict callers pass Err. The legacy infallible API can keep the unchanged
+// OIDN buffer on error, without launching another GPU command or a CPU trace.
+fn preserve_oidn<E>(error: String) -> Result<(), E> {
+    eprintln!("nb: {error}, using OIDN output");
+    Ok(())
+}
+
+fn filter_failure_policy(require_gpu: bool) -> fn(String) -> Result<(), String> {
+    if require_gpu {
+        Err
+    } else {
+        preserve_oidn
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn apply_residual<E>(
+    enabled: bool,
+    filter: impl FnOnce() -> Result<(), String>,
+    on_error: fn(String) -> Result<(), E>,
+) -> Result<bool, E> {
+    if !enabled {
+        return Ok(false);
+    }
+    if let Err(error) = filter() {
+        on_error(error)?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[test]
+fn optional_metal_residual_does_not_mask_strict_failures() {
+    assert!(!apply_residual(false, || unreachable!(), Err).unwrap());
+    assert!(apply_residual(true, || Ok(()), Err).unwrap());
+    for error in [
+        "Metal residual filter failed: device fault",
+        "invalid Metal command timestamps",
+    ] {
+        let rejected = apply_residual(true, || Err(error.to_owned()), filter_failure_policy(true));
+        assert_eq!(rejected.unwrap_err(), error);
+        // The infallible API can only retain OIDN's untouched image. Never
+        // apply receiver mean correction to an unsmoothed substitute.
+        assert!(!apply_residual(true, || Err(error.to_owned()), filter_failure_policy(false)).unwrap());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn finish_hdr(
+fn finish_hdr<E>(
     output: Output,
     opts: &PathTraceOptions,
     win: Window,
@@ -7881,7 +7929,8 @@ fn finish_hdr(
     trace_ms: f64,
     device: &'static str,
     transmissive: bool,
-) -> (Vec<[f32; 3]>, PathTraceStats) {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] on_filter_error: fn(String) -> Result<(), E>,
+) -> Result<(Vec<[f32; 3]>, PathTraceStats), E> {
     // Buffers cover the window (the whole frame unless a region is rendered).
     let (w, h) = (win.w, win.h);
     let wu = w as usize;
@@ -7926,6 +7975,8 @@ fn finish_hdr(
                     denoise_scale = Some(scale);
                     out = Some(v);
                 }
+                #[cfg(target_os = "macos")]
+                Err(e) if device == "metal" => on_filter_error(format!("Metal denoiser failed: {e}"))?,
                 Err(e) => {
                     #[cfg(target_os = "macos")]
                     crate::metal_nn::warn_once(&e);
@@ -8010,18 +8061,18 @@ fn finish_hdr(
                         .unwrap_or_else(|| crate::denoiser::oidn_autoexposure(wu, h as usize, &color)),
                 );
                 #[cfg(target_os = "macos")]
-                let v = if policy == OidnDevice::PreferMetalPlane && on == "metal" {
+                let v = {
                     let mut v = v;
-                    if let Err(e) = crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal) {
-                        eprintln!("nb: {e}, preserving original OIDN output");
-                    } else {
+                    if apply_residual(
+                        policy == OidnDevice::PreferMetalPlane && on == "metal",
+                        || crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal),
+                        on_filter_error,
+                    )? {
                         let corrected = preserve_receiver_mean(&color, &mut v, &albedo, &normal);
                         if corrected && neoblender_ir::envvar::var_os("DEBUG").is_some() {
                             eprintln!("nb: preserving uniform receiver mean");
                         }
                     }
-                    v
-                } else {
                     v
                 };
                 #[cfg(target_os = "macos")]
@@ -8030,15 +8081,15 @@ fn finish_hdr(
                     && neoblender_ir::envvar::var("CAUSTICS_FUSED").as_deref() == Ok("1")
                 {
                     let mut v = v;
-                    if neoblender_ir::envvar::var("CAUSTICS_RECEIVER").as_deref() == Ok("1")
-                        && neoblender_ir::envvar::var("CAUSTICS_TRANSPORT").as_deref() == Ok("studio")
-                    {
-                        let start = std::time::Instant::now();
-                        if let Err(e) = crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal) {
-                            eprintln!("nb: {e}, preserving original OIDN output");
-                        } else {
-                            eprintln!("caustic-receiver: {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
-                        }
+                    let receiver = neoblender_ir::envvar::var("CAUSTICS_RECEIVER").as_deref() == Ok("1")
+                        && neoblender_ir::envvar::var("CAUSTICS_TRANSPORT").as_deref() == Ok("studio");
+                    let start = std::time::Instant::now();
+                    if apply_residual(
+                        receiver,
+                        || crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal),
+                        on_filter_error,
+                    )? {
+                        eprintln!("caustic-receiver: {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
                     }
                     match neoblender_ir::envvar::var("CAUSTICS_LOCAL_GAIN").as_deref() {
                         Ok("1" | "2") => {
@@ -8162,7 +8213,7 @@ fn finish_hdr(
         final_hdr
     };
 
-    (
+    Ok((
         final_hdr,
         PathTraceStats {
             trace_ms,
@@ -8171,7 +8222,7 @@ fn finish_hdr(
             device,
             denoise_scale,
         },
-    )
+    ))
 }
 
 /// Auxiliary scene-linear passes that only Metal stills can supply.
@@ -8183,7 +8234,7 @@ struct StillPasses {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_render(
+fn finish_render<E>(
     opts: &PathTraceOptions,
     win: Window,
     spp: u32,
@@ -8199,7 +8250,8 @@ fn finish_render(
     bloom: Option<&neoblender_ir::BloomSettings>,
     post: Option<&crate::haze::CameraPost>,
     state: Option<FilmState<'_>>,
-) -> (ImageBuffer, PathTraceStats) {
+    on_filter_error: fn(String) -> Result<(), E>,
+) -> Result<(ImageBuffer, PathTraceStats), E> {
     let StillPasses {
         volume_focus,
         variance,
@@ -8239,7 +8291,8 @@ fn finish_render(
         trace_ms,
         device,
         transmissive,
-    );
+        on_filter_error,
+    )?;
     let (w, h) = (win.w, win.h);
     #[cfg(target_os = "macos")]
     if let Some(variance) = variance.filter(|_| stats.denoiser == "oidn-quality-metal") {
@@ -8306,7 +8359,7 @@ fn finish_render(
             slot.set(Some(final_hdr));
         }
     });
-    (image, stats)
+    Ok((image, stats))
 }
 
 // The benchmark arms only the final frame. Move the buffer after display conversion.
@@ -8434,7 +8487,7 @@ pub(crate) fn relight_hdr(
     if mixed.iter().flatten().any(|v| !v.is_finite()) {
         return Err("non-finite radiance after mixing".into());
     }
-    Ok(finish_hdr(
+    finish_hdr(
         Output::edit(quality),
         opts,
         Window::full(frame.width, frame.height),
@@ -8446,7 +8499,8 @@ pub(crate) fn relight_hdr(
         0.,
         frame.stats.device,
         frame.transmissive,
-    ))
+        Err,
+    )
 }
 
 pub(crate) fn capture_hdr(
@@ -8526,7 +8580,8 @@ fn capture_metal(
         trace_ms,
         "metal",
         transmissive,
-    );
+        Err,
+    )?;
     Ok(crate::HdrFrame {
         width,
         height,
@@ -9766,7 +9821,8 @@ impl AnimSequenceRenderer {
                         0.,
                         "metal",
                         scene.materials.values().any(|m| m.transmission > 1e-4),
-                    );
+                        filter_failure_policy(require_gpu),
+                    )?;
                     self.stats.denoiser = stats.denoiser;
                     self.stats.filter_host_ms += stats.denoise_ms;
                     f.hdr_color = color;

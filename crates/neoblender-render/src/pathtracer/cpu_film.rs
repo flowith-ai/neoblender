@@ -292,7 +292,8 @@ fn transparent(
         None,
         None,
         None,
-    );
+        Err,
+    )?;
     let (mut img, mut stats) = apply_still_look(scene, opts, result);
     if let Some(c) = contact {
         let t = Instant::now();

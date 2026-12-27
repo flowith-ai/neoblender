@@ -364,7 +364,9 @@ pub(super) fn render_poses<'f>(
             shutter,
             accumulator: None,
         }),
+        preserve_oidn::<std::convert::Infallible>,
     )
+    .unwrap_or_else(|never| match never {})
 }
 
 #[cfg(test)]

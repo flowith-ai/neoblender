@@ -279,7 +279,8 @@ fn key(
             0.,
             "metal",
             transmission,
-        );
+            Err,
+        )?;
         renderer.stats.denoiser = st.denoiser;
         renderer.stats.filter_host_ms += st.denoise_ms;
         hdr

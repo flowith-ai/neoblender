@@ -3315,6 +3315,61 @@ fn gpu() -> Result<&'static Gpu, String> {
     G.get_or_init(init).as_ref().map_err(|e| e.clone())
 }
 
+// These still-only commands retire synchronously. Neither a partially
+// written film nor a partially built photon map has a safe replay point.
+fn auxiliary_ms(
+    pressure: &mut crate::metal_budget::Pressure,
+    stage: &str,
+    completed: bool,
+    times: [f64; 2],
+    error: impl FnOnce() -> String,
+) -> Result<f64, String> {
+    if !completed {
+        return Err(format!("Metal {stage} failed: {}", error()));
+    }
+    pressure
+        .observe(times, crate::metal_budget::LIMIT_MS)
+        .map_err(|e| format!("Metal {stage} failed: {e}"))?;
+    Ok((times[1] - times[0]) * 1000.)
+}
+
+fn wait_auxiliary(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    stage: &str,
+    pressure: &mut crate::metal_budget::Pressure,
+) -> Result<f64, String> {
+    cb.waitUntilCompleted();
+    auxiliary_ms(
+        pressure,
+        stage,
+        cb.status() == MTLCommandBufferStatus::Completed,
+        [cb.GPUStartTime(), cb.GPUEndTime()],
+        || format!("{:?}", cb.error()),
+    )
+}
+
+#[test]
+fn still_auxiliary_commands_require_completion_and_valid_clocks() {
+    let mut pressure = crate::metal_budget::Pressure::default();
+    for stage in ["residual filter", "caustic block 2"] {
+        let failure = auxiliary_ms(&mut pressure, stage, false, [1., 1.5], || "device fault".to_owned()).unwrap_err();
+        assert!(failure.contains(stage) && failure.contains("device fault"));
+        for clock in [[0., 0.], [2., 1.], [1., 1.], [f64::NAN, 2.], [1., f64::INFINITY]] {
+            let error = auxiliary_ms(&mut pressure, stage, true, clock, || unreachable!()).unwrap_err();
+            assert!(error.contains(stage) && error.contains("invalid Metal command timestamps"));
+        }
+        // A valid, slow completion is still work. Account for it exactly once.
+        assert_eq!(
+            auxiliary_ms(&mut pressure, stage, true, [1., 1.5], || unreachable!()).unwrap(),
+            500.
+        );
+        assert_eq!(
+            auxiliary_ms(&mut pressure, stage, true, [2., 2.0625], || unreachable!()).unwrap(),
+            62.5
+        );
+    }
+}
+
 /// Apply the optional residual filter after OIDN. Keep the denoised
 /// buffer intact until the command succeeds, including on device errors.
 pub(crate) fn smooth_plane(
@@ -3383,10 +3438,7 @@ fn filter_plane(
         );
         enc.endEncoding();
         cb.commit();
-        cb.waitUntilCompleted();
-        if cb.status() != MTLCommandBufferStatus::Completed {
-            return Err(format!("residual filter failed: {:?}", cb.error()));
-        }
+        wait_auxiliary(&cb, "residual filter", &mut crate::metal_budget::Pressure::default())?;
         // SAFETY: one write per dispatched pixel, including borders and
         // rejected patches. The command completed and the allocation is shared.
         let result = unsafe { std::slice::from_raw_parts(dst.contents().as_ptr() as *const [f32; 3], len) };

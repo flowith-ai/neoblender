@@ -185,7 +185,8 @@ pub(super) fn capture(
         trace_ms,
         "cpu",
         transmissive,
-    );
+        Err,
+    )?;
     Ok(crate::HdrFrame {
         width,
         height,

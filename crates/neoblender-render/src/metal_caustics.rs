@@ -543,6 +543,7 @@ impl Map {
             eprintln!("caustic-reconstruction: stride={stride} weight={weight}");
         }
         let mut gpu_ms = 0.;
+        let mut pressure = crate::metal_budget::Pressure::default();
         // Bound work per submission. Avoid retaining the main trace queue on prepass failure.
         const CHUNK: u32 = 262144;
         for block in 0..self.photons.div_ceil(CHUNK) + u32::from(!directions) {
@@ -627,11 +628,7 @@ impl Map {
             }
             enc.endEncoding();
             cb.commit();
-            cb.waitUntilCompleted();
-            if cb.status() != MTLCommandBufferStatus::Completed {
-                return Err(format!("Metal failure caustic block {block}: {:?}", cb.error()));
-            }
-            gpu_ms += (cb.GPUEndTime() - cb.GPUStartTime()) * 1000.;
+            gpu_ms += wait_auxiliary(&cb, &format!("caustic block {block}"), &mut pressure)?;
         }
         // CPU reads the two counters only after the final command has completed.
         let header = unsafe { std::slice::from_raw_parts(ctrl.contents().as_ptr().cast::<u32>(), HEADER) };
