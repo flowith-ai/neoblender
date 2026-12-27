@@ -12,8 +12,27 @@ const SCRATCH: usize = 16 << 20;
 const BUILDS: usize = 8;
 pub(super) const UPLOAD: usize = 32 << 20;
 
+// Profiling replays the entire ray history in one dispatch. Reject an
+// oversized frame instead of silently changing what the counters measure.
+pub(super) fn check_serial(width: u32, rows: u32, lanes: u32, dense: bool) -> Result<()> {
+    let paths = u64::from(width) * u64::from(rows);
+    let cap = if dense {
+        DENSE_PATHS as usize
+    } else {
+        crate::metal_budget::SERIAL_PATHS
+    };
+    if paths == 0 || lanes == 0 || paths.saturating_mul(u64::from(lanes)) > cap as u64 {
+        return Err(format!(
+            "serial Metal grid {width} x {rows} x {lanes} exceeds the {cap} path budget"
+        ));
+    }
+    Ok(())
+}
+
+const DENSE_PATHS: u32 = 1 << 14;
+
 pub(super) fn trace_rows(width: u32, lanes: u32) -> Result<u32> {
-    (1_u32 << 14)
+    DENSE_PATHS
         .checked_div(width)
         .and_then(|n| n.checked_div(lanes))
         .filter(|&n| n > 0)
@@ -430,6 +449,17 @@ mod tests {
             }
             assert!(spans.into_iter().eq(0..height));
         }
+    }
+
+    #[test]
+    fn full_frame_profile_cannot_bypass_the_trace_limit() {
+        assert!(check_serial(1920, 1080, 1, false).is_err());
+        assert!(check_serial(256, 256, 1, false).is_ok());
+        assert!(check_serial(256, 256, 1, true).is_err());
+        assert!(check_serial(128, 128, 1, true).is_ok());
+        assert!(check_serial(16384, 1, 4, false).is_ok());
+        assert!(check_serial(16385, 1, 4, false).is_err());
+        assert!(check_serial(u32::MAX, u32::MAX, 4, false).is_err());
     }
 
     #[test]

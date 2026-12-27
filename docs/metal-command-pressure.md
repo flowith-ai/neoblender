@@ -23,21 +23,22 @@ triggered the former abort gate at 101.255, 129.932, 149.137, 165.495 and 193.86
 In matched 8,192-triangle probes, waiting for lower load changed the mask dispatch
 from 109.145 to 1.635 ms and the fully reused pipe dispatch from 103.394 to 1.777 ms.
 Submission-to-start and completion callbacks each took less than 1 ms on those
-two slow commands. The chosen stop accommodates those completed outliers while
-still stopping the old 56,644-triangle grass batch at 278.085 ms and the
-half-second and longer stalls in earlier unbounded preparation. The probes cannot
+two slow commands. The older 56,644-triangle grass submission took
+278.085 ms. The current 8,192-triangle ceiling prevents that submission
+size. Its elapsed time alone would only generate an audit record, as would
+a successful half-second completion. The probes cannot
 identify the cause of every old stall or establish an OS watchdog duration.
 
 ## Bounded feedback
 
 Keep the original 8,192-triangle, 32 MiB upload and path grid ceilings.
-A slow completion can trigger one smaller probe. The row predictor retains
-the nominal grant separately. A recorded slow row cannot keep forcing the
-probe size after the probe ends. An ineffective reduction yields, restores
-the nominal grant and defers the next trial. A sustained stream also yields
-2 ms per consecutive slow completion after the first. These are local pacing
-choices. A single row remains possible for a natural tail or when a wider
-strip already exceeds the queue capacity.
+When history or a queue limits a slow strip, base the next probe on the
+rows actually submitted. Keep at least two rows where possible. At the
+two-row floor a stage split may still reduce work. Restore at most the
+previous grant on the first refill, then ramp back up over a short cooldown.
+Slow runs also yield 2 ms per consecutive slow completion after the first.
+A row that cannot fit the hard path limit is rejected. The full-frame
+`NB_INSTANCED_PROFILE` replay must fit the entire grid in that limit.
 
 ## Interrupted work
 

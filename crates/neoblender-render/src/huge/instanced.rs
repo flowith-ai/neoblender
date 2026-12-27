@@ -1155,8 +1155,11 @@ fn render_inner<'scope>(
     // A cheap background band does not predict the cost of a dense region
     // on the next scanline. Limit expanded lanes before the scheduler has
     // feedback, and keep the final full-frame film work in its own command.
-    let dense_scene = !profile && (c.corners >= 4_000_000 || c.points >= 1_000_000 || instance_count >= 65_536);
+    let dense_scene = c.corners >= 4_000_000 || c.points >= 1_000_000 || instance_count >= 65_536;
     let dispatch_lanes = if optical_tree { 1 } else { group };
+    if profile || !wave {
+        build_budget::check_serial(w, if profile { h } else { 1 }, dispatch_lanes, dense_scene)?;
+    }
     let row_limit = if dense_scene {
         build_budget::trace_rows(w, dispatch_lanes)?
     } else {
@@ -1794,7 +1797,7 @@ fn render_inner<'scope>(
     // Only one camera strip owns these slots. A deferred walk can
     // outlive a submission, even when a full strip is just one row.
     let walks = if deferred {
-        let capacity = crate::metal_budget::SERIAL_PATHS.max((w * group) as usize);
+        let capacity = crate::metal_budget::SERIAL_PATHS;
         let slots = d
             .newBufferWithLength_options(capacity * 384, MTLResourceOptions::StorageModePrivate)
             .ok_or("walk checkpoints")?;
