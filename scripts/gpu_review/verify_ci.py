@@ -18,7 +18,8 @@ BINS = ("neoblender", "gpu_bench", "instanced", "production")
 SIDES = ("main", "candidate")
 
 
-def verify_package(args, *, candidate_only=False):
+def verify_package(args, *, candidate_only=False, observer_only=False):
+    check(not observer_only or candidate_only, "observer is for single-arm diagnostics only")
     pair = args.artifacts
     sums = {}
     for line in (pair / "SHA256SUMS").read_text().splitlines():
@@ -30,6 +31,10 @@ def verify_package(args, *, candidate_only=False):
     toolchain = (pair / "toolchain.txt").read_text()
     check(toolchain.split()[0] == args.run and "aarch64-apple-darwin" in toolchain
           and "--release --locked" in toolchain and "toolchain.txt" in sums, "unexpected toolchain")
+    if observer_only:
+        observer = digest(Path(__file__).resolve().parent / "studio/observe.m")
+        check(any(row.split()[:1] == [observer] for row in toolchain.splitlines()),
+              "unexpected command observer source")
     report = dict(run=args.run, toolchain=toolchain, files=sums, revisions={}, guards={})
     for side in (("candidate",) if candidate_only else SIDES):
         folder = pair / side
@@ -52,7 +57,12 @@ def verify_package(args, *, candidate_only=False):
             check(raw[:8] == bytes.fromhex("cffaedfe0c000001") and all(
                 needle in raw for needle in (b"NB_REVIEW_COMMANDS", b"NB_REVIEW_DEVICE", b"NB_REVIEW_LIMIT")),
                 "missing arm64 executable or command instrumentation: " + str(file))
-            if candidate_only:
+            if observer_only:
+                check(b"NB_REVIEW_BUSY" not in raw and all(tag in raw for tag in
+                      (b"NB_REVIEW_POLICY audit_ms=100 hard_ms=none", b"NB_REVIEW_AUDIT",
+                       b"NB_REVIEW_SLOW", b"NB_REVIEW_STAGE", b"NB_REVIEW_CLOCK")),
+                      "missing observation-only policy " + name)
+            elif candidate_only:
                 check(all(tag in raw for tag in (b"NB_REVIEW_POLICY", b"NB_REVIEW_AUDIT",
                                                    b"NB_REVIEW_BUSY", b"NB_REVIEW_SLOW")),
                       "missing Studio pressure guard " + name)

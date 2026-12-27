@@ -179,10 +179,11 @@ class VisualQueue(p.CheckedQueue):
             proof.update(observations_sha256=digest(self.out / (label + ".jsonl")))
 
 
-def package(root, report, old):
+def package(root, report, old, *, observer_only=False):
     revision = member(root, "candidate/revision").read_text().strip()
     run = member(root, "toolchain.txt").read_text().split()[0]
-    manifest = verify_package(SimpleNamespace(artifacts=root, candidate=revision, run=run), candidate_only=True)
+    manifest = verify_package(SimpleNamespace(artifacts=root, candidate=revision, run=run),
+                              candidate_only=True, observer_only=observer_only)
     binary = Path(report["binary"]["path"])
     fresh(report, old["binary"]["sha256"])
     check((report.get("revision") or report["revisions"]["candidate"]) == revision and
@@ -194,7 +195,7 @@ def package(root, report, old):
     s.check_build(report)
 
 
-def prepare(opt, out, scratch, ctl, report):
+def prepare(opt, out, scratch, ctl, report, *, observer_only=False, score_controls=True):
     old, src, files, home, geometry = ctl
     original, = old["rounds"]
     seed = original["seed"]
@@ -250,11 +251,13 @@ def prepare(opt, out, scratch, ctl, report):
           and cy["transport"]["rt"] == "ON" and cy["transport"]["backend"] == "GPU", "changed Cycles camera")
     if "cycles_worker_sha256" in report:
         check(report["cycles_worker_sha256"] == old["cycles_worker_sha256"], "different Cycles worker")
-    if hasattr(ctx, "ref"):
+    if not score_controls:
+        cycles.pop("linear", None)
+    elif hasattr(ctx, "ref"):
         pixels = p.read(src / "round-1/cycles/frame.rgb", ctx.shape, sha)
         cycles["linear"] = p.score(pixels, ctx.ref)
     if opt.artifacts:
-        package(opt.artifacts, report, old)
+        package(opt.artifacts, report, old, observer_only=observer_only)
         for name, sha256 in geometry.items():
             copy_checked(member(home, name), scratch / name, sha256, geometry=True)
     if not opt.offline:
