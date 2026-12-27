@@ -139,8 +139,11 @@ impl Budget {
         }
     }
 
-    pub(crate) fn fused() -> Self {
-        Self::new(1 << 16, 1 << 19, 20.)
+    pub(crate) fn fused(preview_band: Option<usize>) -> Self {
+        // The ordinary opaque kernel already plans complete 8-row tiles.
+        // Start at that grant, not a second ramp through partial groups.
+        // Keep the normal 20 ms feedback and hard path ceiling.
+        Self::new(preview_band.unwrap_or(1 << 16), 1 << 19, 20.)
     }
 
     pub(crate) fn check_row(&self, stride: usize) -> Result<(), String> {
@@ -423,10 +426,23 @@ mod tests {
 
     #[test]
     fn fused_path_limit_must_fit_a_whole_row() {
-        let b = Budget::fused();
+        let b = Budget::fused(None);
         assert!(b.check_row(16_384 * 32).is_ok());
         assert!(b.check_row(16_384 * 64).is_err());
         assert!(b.check_row(0).is_err());
+    }
+
+    #[test]
+    fn opaque_preview_starts_aligned_and_still_backs_off() {
+        let stride = 800 * 12;
+        let mut b = Budget::fused(Some(40 * stride));
+        assert_eq!(b.paths(stride) / stride, 40);
+        b.observe(40 * stride, 26.);
+        assert_eq!(b.paths(stride) / stride, 20);
+        b.observe(20 * stride, 16.);
+        assert_eq!(b.paths(stride) / stride, 40);
+        assert_eq!(Budget::fused(Some(usize::MAX)).paths(1), 524_288);
+        assert_eq!(Budget::fused(None).paths(1), 65_536);
     }
 
     #[test]

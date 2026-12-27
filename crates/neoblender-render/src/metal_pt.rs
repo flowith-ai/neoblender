@@ -75,6 +75,20 @@ fn surface_classes(ctx: &Ctx, mats: &[MatG]) -> Vec<u8> {
         .collect()
 }
 
+fn opaque_fused_classes(classes: &[u8], wavefront: Option<&str>) -> bool {
+    wavefront != Some("1") && classes.iter().all(|&class| class == 0)
+}
+
+#[test]
+fn mixed_and_forced_wavefront_scenes_keep_overlay_metadata() {
+    assert!(opaque_fused_classes(&[0, 0], None));
+    assert!(!opaque_fused_classes(&[0, 0], Some("1")));
+    for class in [SOLID_GLASS, THIN_SHEET, MASKED] {
+        assert!(!opaque_fused_classes(&[0, class], None));
+        assert!(!opaque_fused_classes(&[class, 0], Some("0")));
+    }
+}
+
 type ContactBuffers = (Vec<(f32, [f32; 3])>, Vec<u32>);
 
 fn paired_flags(tris: &[crate::bvh::PackedTri], classes: &[u8]) -> ContactBuffers {
@@ -1777,6 +1791,7 @@ fn metal_refit_preserves_shared_corners() {
 }
 
 struct SceneGpuCache {
+    overlay_scan: bool,
     large_geometry: bool,
     key: u128,
     // None if the original build was not refittable.
@@ -2811,6 +2826,15 @@ struct GuideTile {
     h: u32,
 }
 
+impl GuideTile {
+    fn next_in(self, cursor: &mut [u32; 2], limit: u32) -> Option<Self> {
+        let mut tile = next_guide_tile(self.w, self.h, cursor, limit)?;
+        tile.x += self.x;
+        tile.y += self.y;
+        Some(tile)
+    }
+}
+
 #[test]
 fn reducing_guide_work_partway_through_a_window_never_revisits_pixels() {
     let (width, height) = (37, 29);
@@ -3305,9 +3329,85 @@ fn guide_mode() -> u32 {
         _ => 0,
     }
 }
+// Same predicate as wants_ideal_guide in metal_pt.metal, including mirrors.
+fn wants_ideal_guide(m: &MatG) -> bool {
+    m.base[3] <= 0.075 && (m.p1[0] > 0.5 || m.p1[2] > 0.5)
+}
+
 fn needs_ideal_guides(mats: &[MatG]) -> bool {
-    mats.iter()
-        .any(|m| m.base[3] <= 0.075 && (m.p1[0] > 0.5 || m.p1[2] > 0.5))
+    mats.iter().any(wants_ideal_guide)
+}
+
+// ideal_guides only writes after a *pinhole center* hit, before sampling
+// the lens or filter. Project an enclosure of every eligible triangle onto
+// the unshifted native film. Any uncertain projection keeps the whole film.
+fn direct_guide_bounds(
+    tris: &[crate::bvh::PackedTri],
+    mats: &[MatG],
+    cam: &Camera,
+    w: u32,
+    h: u32,
+) -> Option<GuideTile> {
+    use neoblender_ir::Vec3;
+
+    let vec = |a: [f32; 3]| Vec3::from_array(a.map(f64::from));
+    let [eye, fwd, right, up] = [cam.eye, cam.fwd, cam.right, cam.up].map(vec);
+    let basis = [fwd, right, up];
+    for (i, axis) in basis.iter().enumerate() {
+        if !(0.999999..=1.000001).contains(&axis.length_sq())
+            || basis[..i].iter().any(|&other| axis.dot(other).abs() > 1e-6)
+        {
+            return None;
+        }
+    }
+    if ![cam.half_w, cam.half_h].iter().all(|&v| v.is_finite() && v > 0.) {
+        return None;
+    }
+    let mut lo = Vec3::splat(f64::INFINITY);
+    let mut hi = Vec3::splat(f64::NEG_INFINITY);
+    for tri in tris {
+        if !wants_ideal_guide(mats.get(tri.mat_idx as usize)?) {
+            continue;
+        }
+        if !tri.v0.into_iter().chain(tri.e1).chain(tri.e2).all(f32::is_finite) {
+            return None;
+        }
+        let (a, b) = tri.aabb();
+        lo = lo.min(vec(a));
+        hi = hi.max(vec(b));
+    }
+    // Expand in world space before perspective division to cover float
+    // roundoff in the camera basis and AS vertices, even on a long lens.
+    let scale = eye.abs().max(lo.abs()).max(hi.abs()).max_elem();
+    if !scale.is_finite() {
+        return None;
+    }
+    let margin = (scale.max(1.) * 128.) * f64::from(f32::EPSILON);
+    let lo = (lo - Vec3::splat(margin)).to_array();
+    let hi = (hi + Vec3::splat(margin)).to_array();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for i in 0..8 {
+        let p = Vec3::from_array([0, 1, 2].map(|k| if i & (1 << k) == 0 { lo[k] } else { hi[k] })) - eye;
+        let z = p.dot(fwd);
+        if !z.is_finite() || z <= margin {
+            return None;
+        }
+        let x = (1. + p.dot(right) / (z * f64::from(cam.half_w))) * 0.5 * f64::from(w);
+        let y = (1. - p.dot(up) / (z * f64::from(cam.half_h))) * 0.5 * f64::from(h);
+        x0 = x0.min((x - 2.).floor() as u32);
+        y0 = y0.min((y - 2.).floor() as u32);
+        x1 = x1.max(((x + 2.).ceil() as u32).min(w));
+        y1 = y1.max(((y + 2.).ceil() as u32).min(h));
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    Some(GuideTile {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
 }
 
 fn gpu() -> Result<&'static Gpu, String> {
@@ -5344,6 +5444,28 @@ fn render_attempt(
     // alpha, shadow visibility, and dielectric transitions.
     let classes = surface_classes(ctx, &mats);
     let core = attempt.core && !nodes;
+    let has_volume = ctx.fog_box.as_ref().is_some_and(|b| b.liquid.is_some())
+        || (ctx.fog_density > 0.0 && ctx.fog_color.iter().any(|&v| v > 0.0));
+
+    // Graph inputs use UV and texture buffers even with an empty image atlas.
+    // The legacy strand closure has no UV program or image buffers of its own.
+    let textured = still.as_ref().is_some_and(|s| !s.nodes.is_empty())
+        || still.as_ref().is_some_and(|s| !s.spec_levels.is_empty())
+        || needs_texture_buffers(ctx);
+    let native_input = still.is_none();
+    // Only wavefront shading consumes the negative overlay marker. For
+    // plain native opaque stills, keep main's vertex/camera precision rule
+    // instead of building another spatial index and testing every face.
+    // Cache the policy too: forced wavefront and prepared imports can
+    // render the same geometry in the same process.
+    let wavefront = neoblender_ir::envvar::var("WAVEFRONT").ok();
+    let plain_fused = native_input
+        && !core
+        && !nodes
+        && !has_volume
+        && !textured
+        && opaque_fused_classes(&classes, wavefront.as_deref());
+    let overlay_scan = !plain_fused;
     let scene_key = match still.as_deref_mut() {
         Some(state) if core || state.curves.is_some() => *state.geometry.get_or_insert_with(|| {
             let key = geometry_key(tris, &classes, core);
@@ -5445,7 +5567,10 @@ fn render_attempt(
     // Publish only a completed scene. All early exits leave the cache empty.
     let mut sc_guard = resident.take();
     let mut cache_hit = false;
-    if let Some(sc) = sc_guard.as_mut().filter(|sc| sc.key == scene_key) {
+    if let Some(sc) = sc_guard
+        .as_mut()
+        .filter(|sc| sc.key == scene_key && sc.overlay_scan == overlay_scan)
+    {
         if sc.shading.key == shading_key {
             cache_hit = true;
         } else {
@@ -5462,7 +5587,8 @@ fn render_attempt(
     let mut as_build_cb = None;
     if !cache_hit {
         let (mut flags, partners) = paired_flags(tris, &classes);
-        let overlays = crate::contact_pair::mark_overlays(tris, &mut flags, |m| classes[m as usize] == 0);
+        let overlays =
+            overlay_scan && crate::contact_pair::mark_overlays(tris, &mut flags, |m| classes[m as usize] == 0);
         let tri_g: Vec<TriG> = tris
             .iter()
             .zip(&flags)
@@ -5650,6 +5776,7 @@ fn render_attempt(
         let has_transparent = !ids[1].is_empty();
         let has_transmission = classes.iter().any(|c| c & (THIN_SHEET | SOLID_GLASS) != 0);
         sc_guard = Some(SceneGpuCache {
+            overlay_scan,
             large_geometry,
             key: scene_key,
             refits,
@@ -5935,18 +6062,9 @@ fn render_attempt(
             config.filter_scale,
         ];
     }
-    let has_volume = ctx.fog_box.as_ref().is_some_and(|b| b.liquid.is_some())
-        || (ctx.fog_density > 0.0 && ctx.fog_color.iter().any(|&v| v > 0.0));
-
     if still.as_ref().is_some_and(|s| s.nodes.iter().any(|(_, p)| p.medium)) {
         params.env_solid |= 4;
     }
-    // Graph inputs use UV and texture buffers even with an empty image atlas.
-    // The legacy strand closure has no UV program or image buffers of its own.
-    let textured = still.as_ref().is_some_and(|s| !s.nodes.is_empty())
-        || still.as_ref().is_some_and(|s| !s.spec_levels.is_empty())
-        || needs_texture_buffers(ctx);
-    let native_input = still.is_none();
     let transient;
     let texture_data = if !textured {
         None
@@ -5982,7 +6100,7 @@ fn render_attempt(
         && limits.is_none()
         && !scattering
         && !textured
-        && match neoblender_ir::envvar::var("WAVEFRONT").ok().as_deref() {
+        && match wavefront.as_deref() {
             Some("0") => false,
             Some("1") => true,
             _ => {
@@ -8290,7 +8408,6 @@ fn render_attempt(
             max_b
         };
         let mut bounds = (0usize, 0usize, 0f64);
-        let mut scheduler = crate::metal_budget::Budget::fused();
         let tew = pso.threadExecutionWidth().max(1);
         if dbg {
             eprintln!(
@@ -8325,6 +8442,18 @@ fn render_attempt(
             }
             _ => 393_216,
         };
+        // Use the existing opaque preview planner's tile-aligned first
+        // grant. Do not prime recovery, specialty kernels or partial films.
+        let preview = plain_fused
+            && !attempt.recovering()
+            && !progress.backed_off
+            && !raster
+            && npx == film_npx
+            && spp <= 16
+            && budget != 0;
+        let mut scheduler = crate::metal_budget::Budget::fused(
+            preview.then(|| attempt.band_rows(w, h, batch, budget) as usize * w as usize * batch as usize),
+        );
         while s0 < stop {
             params.sample_start = s0;
             params.sample_count = batch.min(next_stop(s0) - s0);
@@ -8570,11 +8699,28 @@ fn render_attempt(
                 );
             }
         }
+        // Keep the original film coordinates and sample sequence. Only skip
+        // empty margins of ordinary full-frame direct glass guide passes.
+        let mut region = GuideTile { x: 0, y: 0, w, h };
+        if native_input
+            && nn
+            && plan.is_none()
+            && has_transmission
+            && !has_transparent
+            && !has_volume
+            && !raster
+            && pass.mode == 0
+            && pass.lanes == 0
+            && params.has_cam_motion == 0
+            && win == crate::pathtracer::Window::full(w, h)
+        {
+            region = direct_guide_bounds(tris, &mats, cam, w, h).unwrap_or(region);
+        }
         let mut cursor = [0, 0];
         let stride = pass.samples.max(pass.lanes).max(1) as usize;
         loop {
             let limit = passes.pressure.bound(pass.limit as usize * stride, stride) / stride;
-            let Some(tile) = next_guide_tile(params.width, params.height, &mut cursor, limit as u32) else {
+            let Some(tile) = region.next_in(&mut cursor, limit as u32) else {
                 break;
             };
             guide_commands += 1;
@@ -12939,6 +13085,65 @@ mod moving_glass_tests {
             aperture: 0.,
             focus: 1.,
         }
+    }
+
+    #[test]
+    fn direct_guides_cover_glass_and_mirrors_once_even_when_the_budget_shrinks() {
+        let mut cam = camera();
+        cam.aperture = 0.03;
+        cam.half_h = 0.75;
+        let glass = MatG {
+            base: [0., 0., 0., 0.075],
+            p1: [0., 1.5, 1., 0.],
+            p2: [0.; 4],
+            emis: [0.; 4],
+            color2: [0.; 4],
+            proc_: 0,
+            pscale: 0.,
+            pa: 0.,
+            flags: 0,
+        };
+        let mut mirror = glass;
+        mirror.p1 = [1., 1.5, 0., 0.];
+        let mut mats = [glass, mirror, glass];
+        mats[2].base[3] = 0.076;
+        let face = |v0, mat_idx| crate::bvh::PackedTri {
+            v0,
+            e1: [0.25, 0., 0.],
+            e2: [0., 0.25, 0.],
+            mat_idx,
+            ..Default::default()
+        };
+        let tris = [
+            face([-0.25, 0., 2.], 0),
+            face([0., 0.25, 2.], 1),
+            face([-5., -5., 0.], 2),
+        ];
+        let region = direct_guide_bounds(&tris, &mats, &cam, 800, 600).unwrap();
+        assert!(region.w < 128 && region.h < 128);
+        let mut cursor = [0, 0];
+        let mut limit = guide_limit(true, 8, 0);
+        let mut seen = vec![false; 800 * 600];
+        while let Some(tile) = region.next_in(&mut cursor, limit) {
+            assert!(tile.w * tile.h <= limit && tile.w * tile.h * 8 <= GUIDE_WORK);
+            for y in tile.y..tile.y + tile.h {
+                for x in tile.x..tile.x + tile.w {
+                    assert!(!std::mem::replace(&mut seen[(y * 800 + x) as usize], true));
+                }
+            }
+            limit = 71;
+        }
+        // The two pinhole projections span x=350..450, y=200..300.
+        assert!((200..300).all(|y| (350..450).all(|x| seen[y * 800 + x])));
+        assert_eq!(seen.iter().filter(|&&b| b).count(), (region.w * region.h) as usize);
+
+        // A near-plane crossing, invalid geometry or skewed camera must
+        // disable culling rather than lose even a partial guide.
+        mats[2] = glass;
+        assert!(direct_guide_bounds(&tris, &mats, &cam, 800, 600).is_none());
+        assert!(direct_guide_bounds(&[face([f32::NAN, 0., 2.], 0)], &mats, &cam, 800, 600).is_none());
+        cam.up = cam.right;
+        assert!(direct_guide_bounds(&tris[..2], &mats, &cam, 800, 600).is_none());
     }
 
     fn point(x: f32, y: f32, z: f32) -> TriV {
