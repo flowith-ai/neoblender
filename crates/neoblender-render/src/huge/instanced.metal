@@ -2351,24 +2351,20 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         uint caustics=uint(q.allowCaustics.x>0.f)|(uint(q.allowCaustics.y>0.f)<<1u);
         Closure cl=node_surface(caustics,ctx,q,g,leaf,regs,wi,blur,wantGuides && (camera || NB_PATH_FEATURES),scatter_lobe,guides,base,rough,ior,n,scatter,profile,info);
 #if NB_PATH_FEATURES
-        // Only replace first-hit guides on paths that defer some feature
-        // weight. Keep collecting until the deferred albedo vanishes.
-        bool firstGuide=false;
+        // Weight the current hit independently of whether we follow another
+        // bounce. At f=1 the roughness split can still leave specular energy.
+        // Adding it back at that boundary would make the guide discontinuous.
         if(wantGuides){
             float f;
             float3 deferred=deferred_albedo(guides,tr.xyz,f);
-            bool follow=any(deferred!=0.f);
-            firstGuide=camera && !follow && info.transparent==0u;
-            if(!firstGuide){
-                float opaqueWeight=guides.sum_w+avg3(tr.xyz);
-                float3 nsum=opaqueWeight>0.f?guides.normal*(f*avg3(featureTp)/opaqueWeight):float3(0);
-                float3 local=float3(dot(nsum,cam[2].xyz),dot(nsum,cam[3].xyz),dot(nsum,cam[1].xyz));
-                CameraFeatures current=features[guideIndex];
-                float3 alb=f*guides.diffuse+clipped(tp*cl.emission,hitLimit);
-                current.albedo=packed_float3(float3(current.albedo)+featureTp*alb);
-                current.normal=packed_float3(float3(current.normal)+local);
-                features[guideIndex]=current;
-            }
+            float opaqueWeight=guides.sum_w+avg3(tr.xyz);
+            float3 nsum=opaqueWeight>0.f?guides.normal*(f*avg3(featureTp)/opaqueWeight):float3(0);
+            float3 local=float3(dot(nsum,cam[2].xyz),dot(nsum,cam[3].xyz),dot(nsum,cam[1].xyz));
+            CameraFeatures current=features[guideIndex];
+            float3 alb=f*guides.diffuse+clipped(tp*cl.emission,hitLimit);
+            current.albedo=packed_float3(float3(current.albedo)+featureTp*alb);
+            current.normal=packed_float3(float3(current.normal)+local);
+            features[guideIndex]=current;
             featureTp*=deferred;
             wantGuides=any(featureTp!=0.f);
         }
@@ -2377,9 +2373,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             emission+=tp*cl.emission;
             float3 opacity=saturate(1.f-tr.xyz);
 #if NB_CAMERA_GUIDES
-#if NB_PATH_FEATURES
-            if(firstGuide)
-#endif
+#if !NB_PATH_FEATURES
             {
                 float3 alb=guides.diff_alb+guides.spec_alb;
                 float3 normal=first_guide_normal(guides);
@@ -2390,6 +2384,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 current.normal=packed_float3(float3(current.normal)+local*saturate(avg3(tp*opacity)));
                 features[guideIndex]=current;
             }
+#endif
 #if NB_GUIDE_COVERAGE
             coverage+=saturate(avg3(tp*opacity));
 #endif
