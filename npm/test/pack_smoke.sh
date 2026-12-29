@@ -15,7 +15,7 @@ tgz="$(ls "$tmp"/neoblender-*.tgz)"
 echo "packed $(basename "$tgz"): $(wc -c < "$tgz" | tr -d ' ') bytes, $(tar -tzf "$tgz" | wc -l | tr -d ' ') files"
 
 tar -tzf "$tgz" > "$tmp/files"
-for name in THIRD_PARTY_NOTICES.md docs/licenses/rattle/LICENSE docs/licenses/rattle/NOTICE; do
+for name in LICENSE THIRD_PARTY_NOTICES.md docs/licenses/rattle/LICENSE docs/licenses/rattle/NOTICE; do
   grep -Fx "package/pkg/$name" "$tmp/files" >/dev/null
 done
 mkdir "$tmp/app" && cd "$tmp/app"

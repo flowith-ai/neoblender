@@ -608,4 +608,4 @@ flowchart LR
 
 ## 许可证
 
-许可证尚待维护者决定（定下后见发布说明 / 仓库信息）。`crates/neoblender-render/weights/` 里附带的 OIDN fast-RT 权重采用 Apache-2.0。
+NeoBlender 采用 [Apache License 2.0](LICENSE)。`crates/neoblender-render/weights/` 里附带的 OIDN fast-RT 权重同样采用 Apache-2.0。借用其他项目的代码和设计见[第三方说明](THIRD_PARTY_NOTICES.md)。
