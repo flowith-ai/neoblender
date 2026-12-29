@@ -38,7 +38,7 @@ if [ "${NO_WASM_OPT:-0}" != "1" ] && command -v wasm-opt >/dev/null 2>&1; then
 fi
 
 mkdir -p "$here/pkg/docs/licenses/rattle"
-cp "$root/THIRD_PARTY_NOTICES.md" "$here/pkg/"
+cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$here/pkg/"
 cp "$root/docs/licenses/rattle/"{LICENSE,NOTICE} "$here/pkg/docs/licenses/rattle/"
 cp "$root/SKILL.md" "$here/SKILL.md"
 for name in neoblender_wasm{.js,.d.ts,_bg.wasm,_bg.wasm.d.ts}; do

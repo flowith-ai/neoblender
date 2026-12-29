@@ -2,6 +2,7 @@
 name = "neoblender-wasm"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "WebAssembly bindings for NeoBlender (zero-install npm distribution)"
 publish = false
 

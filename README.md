@@ -610,4 +610,4 @@ flowchart LR
 
 ## License
 
-License selection is pending maintainer decision (see release notes / repository metadata once finalized). Vendored OIDN fast-RT weights in `crates/neoblender-render/weights/` are licensed under Apache-2.0.
+NeoBlender is licensed under the [Apache License 2.0](LICENSE). Vendored OIDN fast-RT weights in `crates/neoblender-render/weights/` are also licensed under Apache-2.0. See [third-party notices](THIRD_PARTY_NOTICES.md) for code and designs from other projects.
