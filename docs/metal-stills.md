@@ -2,7 +2,7 @@
 
 [简体中文](metal-stills.zh-CN.md) · [Project overview](../README.md)
 
-Only complete renders that passed the predefined quality checks appear below. [See #72 for all outcomes and limitations](https://github.com/realDerekNee/neoblender/pull/72). We tested `4bc4a94f` on Apple M6. Each pair used the same seed, camera and sample cap, with adaptive sampling and denoising enabled. Both images were scored against an independent high-sample Cycles reference.
+Only complete renders that passed the predefined quality checks appear below. [See #72 for all outcomes and limitations](https://github.com/flowith-ai/neoblender/pull/72). We tested `4bc4a94f` on Apple M6. Each pair used the same seed, camera and sample cap, with adaptive sampling and denoising enabled. Both images were scored against an independent high-sample Cycles reference.
 
 | Scene | Resolution | Sample cap | Seeds | Noise ratio | NRMSE ratio | Max energy error | Max channel error |
 |---|---:|---:|---:|---:|---:|---:|---:|

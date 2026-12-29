@@ -1,6 +1,6 @@
 # 物理审查移植说明 · 雾中末段命中面灯的重复钳制
 
-来源为 `realDerekNee/neoblender` 的 `explore/volume-light`。修复提交 `3d6d358636cee9e6bb1533413ddb6fd4d9d69e03`，直接父提交 `6ffceca98e0cce675129ca5d2af4cdb20e2be64b`。前者还包含测试脚本。只移植量产代码时，见[七行内核补丁](forward-emitter.patch)。`6ffceca` 是对 `f0ec8a3` 的格式化，`f0ec8a3` 直接移植了审查线 `16d2567`。
+来源为 `flowith-ai/neoblender` 的 `explore/volume-light`。修复提交 `3d6d358636cee9e6bb1533413ddb6fd4d9d69e03`，直接父提交 `6ffceca98e0cce675129ca5d2af4cdb20e2be64b`。前者还包含测试脚本。只移植量产代码时，见[七行内核补丁](forward-emitter.patch)。`6ffceca` 是对 `f0ec8a3` 的格式化，`f0ec8a3` 直接移植了审查线 `16d2567`。
 
 ## 故障条件和修法
 

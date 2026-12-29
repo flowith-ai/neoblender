@@ -174,7 +174,7 @@ header #web{display:inline-block;white-space:nowrap}
   <div class="buttons">
     <a id="web" href="https://klhbmgm4iwa3eixy-pg.agentspace.page/#zh/zephyr/0/guided/3/0" data-zh="Web ↗" data-en="Web ↗">Web ↗</a>
     <a class="motion" href="https://gcwsqb756rqq2x2t-pg.agentspace.page/#en/shutter/1/3/0" id="motion" data-en="Motion ↗" data-zh="动画对比 ↗"></a>
-    <a href="https://github.com/realDerekNee/neoblender" target="_blank" rel="noopener">GitHub ↗</a>
+    <a href="https://github.com/flowith-ai/neoblender" target="_blank" rel="noopener">GitHub ↗</a>
     <button id="language">简体中文</button>
   </div>
 </header>
@@ -278,7 +278,7 @@ header #web{display:inline-block;white-space:nowrap}
     <a href="memory.csv" download data-en="4K memory test ↓" data-zh="4K 内存测试 ↓"></a>
     <a href="startup.csv" download data-en="Startup trials ↓" data-zh="启动复测 ↓"></a>
     <a href="interpreters.csv" download data-en="Python versions ↓" data-zh="Python 版本测试 ↓"></a>
-    <a id="method" href="https://github.com/realDerekNee/neoblender/tree/main/docs/benchmarks/2026-12-28" target="_blank" rel="noopener" data-en="Reproduce ↗" data-zh="复测方法 ↗"></a>
+    <a id="method" href="https://github.com/flowith-ai/neoblender/tree/main/docs/benchmarks/2026-12-28" target="_blank" rel="noopener" data-en="Reproduce ↗" data-zh="复测方法 ↗"></a>
   </div>
   <p>NeoBlender 75f38f83 · Fast 0ab667da · bpy ac1d0132 · <span data-en="Previous" data-zh="旧版"></span> a9b60493</p>
 </footer>
@@ -513,7 +513,7 @@ function language(){
   $("language").textContent=t("简体中文","English");
   $("web").href=$("webFull").href="https://klhbmgm4iwa3eixy-pg.agentspace.page/#"+lang+"/"+scene+"/0/guided/3/0";
   $("motion").href="https://gcwsqb756rqq2x2t-pg.agentspace.page/#"+lang+"/shutter/1/3/0";
-  $("method").href="https://github.com/realDerekNee/neoblender/blob/main/docs/benchmarks/2026-12-28/README"+t("",".zh-CN")+".md";
+  $("method").href="https://github.com/flowith-ai/neoblender/blob/main/docs/benchmarks/2026-12-28/README"+t("",".zh-CN")+".md";
   for (const e of document.querySelectorAll("[data-en]")) e.textContent=e.dataset[lang];
   exportsPanel();render();
 }

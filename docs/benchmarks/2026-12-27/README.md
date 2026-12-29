@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Back to NeoBlender](../../../README.md) · [CSV](metrics.csv) · [JSON](results.json) · [PNG SHA-256](images.csv)
 
-This is the source for the headline results. On December 27, 2026, we tested a release build of [NeoBlender `9474ce93`](https://github.com/realDerekNee/neoblender/commit/9474ce9313f69bfa6ebf21efb637417c77aa8068) and Blender 5.3.0 (`02f0899d78e3`) on one 64 GB Mac mini M4 Pro, macOS 27.0.1. The headline covers CPU stills and script exports.
+This is the source for the headline results. On December 27, 2026, we tested a release build of [NeoBlender `9474ce93`](https://github.com/flowith-ai/neoblender/commit/9474ce9313f69bfa6ebf21efb637417c77aa8068) and Blender 5.3.0 (`02f0899d78e3`) on one 64 GB Mac mini M4 Pro, macOS 27.0.1. The headline covers CPU stills and script exports.
 
 **[Compare all three scenes online](https://ycfadzbaog3jkkzv-pg.agentspace.page/#en)**. Drag the divider, change the sample caps or switch the error reference. Click any setting below for its PNG. For offline use, download this directory including `images/` and open [compare.html](compare.html) in a browser.
 
@@ -14,7 +14,7 @@ Both sides use four render threads, 800 × 600 RGB8 PNG, AgX at 0 EV, zero shutt
 
 ### Amber · F20
 
-[Scene source](https://github.com/realDerekNee/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/amber-motion.nb) · [NeoBlender 512](images/amber-nr.png) · [Cycles 512](images/amber-cr.png)
+[Scene source](https://github.com/flowith-ai/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/amber-motion.nb) · [NeoBlender 512](images/amber-nr.png) · [Cycles 512](images/amber-cr.png)
 
 <p><a href="images/amber-n128.png"><img width="49%" src="images/amber-n128.png" alt="NeoBlender · Silver camera, leather grain and lens reflections"></a> <a href="images/amber-c128.png"><img width="49%" src="images/amber-c128.png" alt="Cycles · Silver camera, leather grain and lens reflections"></a></p>
 
@@ -30,7 +30,7 @@ Both sides use four render threads, 800 × 600 RGB8 PNG, AgX at 0 EV, zero shutt
 
 ### Zephyr · F20
 
-[Scene source](https://github.com/realDerekNee/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/zephyr-motion.nb) · [NeoBlender 512](images/zephyr-nr.png) · [Cycles 512](images/zephyr-cr.png)
+[Scene source](https://github.com/flowith-ai/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/zephyr-motion.nb) · [NeoBlender 512](images/zephyr-nr.png) · [Cycles 512](images/zephyr-cr.png)
 
 <p><a href="images/zephyr-n128.png"><img width="49%" src="images/zephyr-n128.png" alt="NeoBlender · Gold grille and orange fan blades"></a> <a href="images/zephyr-c128.png"><img width="49%" src="images/zephyr-c128.png" alt="Cycles · Gold grille and orange fan blades"></a></p>
 
@@ -46,7 +46,7 @@ Both sides use four render threads, 800 × 600 RGB8 PNG, AgX at 0 EV, zero shutt
 
 ### Relay · F30
 
-[Scene source](https://github.com/realDerekNee/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/relay-motion.nb) · [NeoBlender 512](images/relay-nr.png) · [Cycles 512](images/relay-cr.png)
+[Scene source](https://github.com/flowith-ai/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/relay-motion.nb) · [NeoBlender 512](images/relay-nr.png) · [Cycles 512](images/relay-cr.png)
 
 <p><a href="images/relay-n128.png"><img width="49%" src="images/relay-n128.png" alt="NeoBlender · Silver dial in focus between two soft colored dials"></a> <a href="images/relay-c128.png"><img width="49%" src="images/relay-c128.png" alt="Cycles · Silver dial in focus between two soft colored dials"></a></p>
 
@@ -113,7 +113,7 @@ python3 docs/benchmarks/2026-12-27/verify.py --pixels
 
 ## Repeat a render pair
 
-Use the [main build instructions](../../../README.md#quickstart). The measured engine source is [`9474ce93`](https://github.com/realDerekNee/neoblender/commit/9474ce9313f69bfa6ebf21efb637417c77aa8068). For a historical rerun, build that revision separately and keep these documentation scripts. Put `neoblender` and Blender 5.3 on `PATH`. Use Bash with a fresh output directory for each scene. The example uses Amber at frame 20.
+Use the [main build instructions](../../../README.md#quickstart). The measured engine source is [`9474ce93`](https://github.com/flowith-ai/neoblender/commit/9474ce9313f69bfa6ebf21efb637417c77aa8068). For a historical rerun, build that revision separately and keep these documentation scripts. Put `neoblender` and Blender 5.3 on `PATH`. Use Bash with a fresh output directory for each scene. The example uses Amber at frame 20.
 
 **Prepare once, outside the timed section.** The bridge exports the animated scene. [cycles_control.py](cycles_control.py) then imports the objects and world into a factory scene so that the bridge does not choose Cycles sampling or the view transform. Run these commands only with trusted input files.
 

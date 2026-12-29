@@ -29,10 +29,10 @@ Write a compact `.nb` scene or run a [supported Python script](docs/BPY_COMPAT.m
 
 ## Quickstart
 
-Build [main](https://github.com/realDerekNee/neoblender/tree/main) with stable Rust and Python 3. On macOS, install Xcode or its Command Line Tools. These examples use Bash. MP4 output also needs FFmpeg.
+Build [main](https://github.com/flowith-ai/neoblender/tree/main) with stable Rust and Python 3. On macOS, install Xcode or its Command Line Tools. These examples use Bash. MP4 output also needs FFmpeg.
 
 ```bash
-git clone --depth 1 --branch main https://github.com/realDerekNee/neoblender.git
+git clone --depth 1 --branch main https://github.com/flowith-ai/neoblender.git
 cd neoblender
 # On macOS select the SDK matched to the active developer toolchain.
 if [ "$(uname -s)" = Darwin ]; then export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"; fi
@@ -97,7 +97,7 @@ neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb
 
 **[Compare the three renders at 1×, 3× or 6×](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en)** · [Method and 30 PNGs](docs/benchmarks/2026-12-28/README.md) · [Raw timings](docs/benchmarks/2026-12-28/metrics.csv) · [Recalculate the scores](docs/benchmarks/2026-12-28/verify.py)
 
-Blender 5.3.0 and NeoBlender [75f38f83](https://github.com/realDerekNee/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) ran on one Mac mini M4 Pro with 64 GiB. The CPU still timings include process launch, input and output. [NVIDIA results](#nvidia-rendering) use a separate machine and warm processes. Ratios use median elapsed times.
+Blender 5.3.0 and NeoBlender [75f38f83](https://github.com/flowith-ai/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) ran on one Mac mini M4 Pro with 64 GiB. The CPU still timings include process launch, input and output. [NVIDIA results](#nvidia-rendering) use a separate machine and warm processes. Ratios use median elapsed times.
 
 ### CPU rendering
 
@@ -193,7 +193,7 @@ The DSL took **177–244 code tokens** per answer vs 532–785 with `bpy`. Its g
 
 **[Inspect the fan, camera and dials frame by frame](https://gcwsqb756rqq2x2t-pg.agentspace.page/#en/shutter/1/3/0)**. Across four 12 spp CPU excerpts, the error in frame-to-frame changes fell **4.8–8.5%** against an independent high-sample reference. All 20 pairs improved at full-frame scale. The silver rim regressed slightly with temporal filtering in that study. [See the later fix and tracked measurements](https://yotizjlzgz2ifnlq-pg.agentspace.page/#en/relay-46/prev/silver/4/1/0). [Frame data](docs/benchmarks/2026-12-28/animation-frames.csv)
 
-Export an MP4, GLB and USDA in [one invocation](interop/three/README.md#multiple-outputs). On a scene with 1,036,800 triangles, peak memory fell **41.7%** at 720p. These are [two NeoBlender revisions](https://github.com/realDerekNee/neoblender/compare/13bbe027...45e6d39d), measured on the same M4 Pro.
+Export an MP4, GLB and USDA in [one invocation](interop/three/README.md#multiple-outputs). On a scene with 1,036,800 triangles, peak memory fell **41.7%** at 720p. These are [two NeoBlender revisions](https://github.com/flowith-ai/neoblender/compare/13bbe027...45e6d39d), measured on the same M4 Pro.
 
 | Export | Time before → after | Peak MiB before → after |
 |:--|--:|--:|
@@ -211,7 +211,7 @@ Each row is the median of three pairs. The first two sum sampled CLI and encoder
 |:--:|:--:|
 | First view · **170 ms** | After orbit · **9.01 s** at 64 spp |
 
-Classroom by Christophe Seux ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)). One local Chrome run per package at [`2b8c5b9b`](https://github.com/realDerekNee/neoblender/commit/2b8c5b9b), M4 Pro, WebGPU for the final render. From viewer mount, first frames took **110–170 ms** across Classroom, Monster and OGIVE. Conversion, browser startup, transfer and unpacking are separate. [All three viewer runs and export timings](docs/benchmarks/2026-12-27/delivery.json)
+Classroom by Christophe Seux ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)). One local Chrome run per package at [`2b8c5b9b`](https://github.com/flowith-ai/neoblender/commit/2b8c5b9b), M4 Pro, WebGPU for the final render. From viewer mount, first frames took **110–170 ms** across Classroom, Monster and OGIVE. Conversion, browser startup, transfer and unpacking are separate. [All three viewer runs and export timings](docs/benchmarks/2026-12-27/delivery.json)
 
 ### Metal still image quality
 
@@ -230,7 +230,7 @@ On a **Linux RTX PRO 6000 Blackwell Server Edition**, Cycles 5.3.0 took **3.97�
 
 **How close were the images?** Against the same 2,048 spp Cycles reference, glass and caustics met both Cycles 64 spp scores at the common cap. Flange and pavilion needed 256 spp, retaining **1.44× and 1.48×** speedups. The arm and turntable missed at every tested cap through 512 spp. [All scores](docs/benchmarks/2026-12-28-nvidia/optix-caps.csv) · [Why a 10 µm gap matters](https://nrf66y55xqjadgzv-pg.agentspace.page/#en/turntable/gap/4/505/600/50)
 
-Compared with [the previous main](https://github.com/realDerekNee/neoblender/commit/31e736ab), warm rendering without PNG output improved by **1.126× at 1080p** and **1.107× at 4K** across [37 measurements](docs/benchmarks/2026-12-28-nvidia/stills.csv), using geometric means. Sampled 4K VRAM fell by **2,634 MiB** in [three 16 spp tests](docs/benchmarks/2026-12-28-nvidia/memory.csv). The [900-instance scene](docs/benchmarks/2026-12-28-nvidia/geometry.csv) went from 217 to **69 ms** on repeat renders with identical lighting.
+Compared with [the previous main](https://github.com/flowith-ai/neoblender/commit/31e736ab), warm rendering without PNG output improved by **1.126× at 1080p** and **1.107× at 4K** across [37 measurements](docs/benchmarks/2026-12-28-nvidia/stills.csv), using geometric means. Sampled 4K VRAM fell by **2,634 MiB** in [three 16 spp tests](docs/benchmarks/2026-12-28-nvidia/memory.csv). The [900-instance scene](docs/benchmarks/2026-12-28-nvidia/geometry.csv) went from 217 to **69 ms** on repeat renders with identical lighting.
 
 ### Earlier GPU tests
 

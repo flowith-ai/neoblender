@@ -1,6 +1,6 @@
 # 第九轮复验
 
-> 下面命令读取的 `reports/renderer-volume/` 证据不在 `v0.2-dev` 上，留在 `explore/renderer-integrated`。先恢复：`git checkout 9ef956ac -- reports/renderer-volume`（[在线查看](https://github.com/realDerekNee/neoblender/tree/9ef956ac45db03830974ec944cadf104a9fc4a34/reports/renderer-volume)）。
+> 下面命令读取的 `reports/renderer-volume/` 证据不在 `v0.2-dev` 上，留在 `explore/renderer-integrated`。先恢复：`git checkout 9ef956ac -- reports/renderer-volume`（[在线查看](https://github.com/flowith-ai/neoblender/tree/9ef956ac45db03830974ec944cadf104a9fc4a34/reports/renderer-volume)）。
 
 这组实验沿用第八轮的本机数据目录。先按 [第八轮说明](../v8/REPLAY.md) 准备场景、原始光路设置、八个独立种子生成的两半参考、原始 2048 参考、旧版构建和时间记录。独立种子对照要保留第八轮的 pilot 测试二进制。脚本按原文件的 SHA-256 校验四个工程，使用 1920 × 1080、AgX 和工程里的光路参数。曝光和光源与生成参考的脚本一致。
 

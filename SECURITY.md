@@ -2,11 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are applied to the active development branch (`v0.2-dev`) and future release branches.
+Security fixes are applied to `main`, the active development branch, and to future release branches.
 
 | Version | Supported |
 | :--- | :---: |
-| `v0.2-dev` (active) | Yes |
+| `main` (active) | Yes |
+| `v0.2-dev` (earlier development branch, merged into `main`) | No |
 | `v0.1.x` | No |
 
 ## Threat Model Considerations

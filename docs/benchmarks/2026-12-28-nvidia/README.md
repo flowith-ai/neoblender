@@ -20,11 +20,11 @@ December 28, 2026. The update shortened all 37 warm still-render medians. The la
 
 | Label | Renderer commit | Purpose |
 |:--|:--|:--|
-| `base` | [`31e736ab`](https://github.com/realDerekNee/neoblender/commit/31e736ab) | Previous main, original sampling |
-| `correct` | [`35a067ca`](https://github.com/realDerekNee/neoblender/commit/35a067ca) | Lighting correction without the CUDA speedups |
-| `final` | [`8e0c8f6c`](https://github.com/realDerekNee/neoblender/commit/8e0c8f6c) | Measured optimized renderer |
+| `base` | [`31e736ab`](https://github.com/flowith-ai/neoblender/commit/31e736ab) | Previous main, original sampling |
+| `correct` | [`35a067ca`](https://github.com/flowith-ai/neoblender/commit/35a067ca) | Lighting correction without the CUDA speedups |
+| `final` | [`8e0c8f6c`](https://github.com/flowith-ai/neoblender/commit/8e0c8f6c) | Measured optimized renderer |
 
-All timed builds used `NB_CUDA_SASS=120` and retained compute_75 PTX. The subsequent test and build changes leave this kernel code intact. With [automatic targets](https://github.com/realDerekNee/neoblender/commit/b00fdfa8), `cuobjdump` found SM 75, 86, 89 and 120 plus PTX. All 27 1080p PNGs matched the targeted build **on this same Blackwell**. See [compiler and replay output](portability.txt).
+All timed builds used `NB_CUDA_SASS=120` and retained compute_75 PTX. The subsequent test and build changes leave this kernel code intact. With [automatic targets](https://github.com/flowith-ai/neoblender/commit/b00fdfa8), `cuobjdump` found SM 75, 86, 89 and 120 plus PTX. All 27 1080p PNGs matched the targeted build **on this same Blackwell**. See [compiler and replay output](portability.txt).
 
 **Sampling and speed are isolated.** The lighting fix aligns HDR environment draws and reflected finite point and sun sources with the CPU. It changes 26/37 PNGs relative to old main. All 37 optimized PNGs exactly match the lighting-only control, including repeat runs. In the source-light test the OptiX/CPU PSNR rose from 28.05 to 56.69 dB. The two reflection tests have zero mean absolute error over 407 disk and 837 sun highlights. At 64 spp, PSNR against Cycles declined in five scenes by 0.003–0.087 dB and was unchanged to three decimals on the turntable. Better CPU agreement does not imply better agreement with Cycles.
 

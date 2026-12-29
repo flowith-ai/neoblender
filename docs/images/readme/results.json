@@ -26,7 +26,7 @@
       "en": "same high-sample Cycles reference, noise no higher than Cycles and bias ≤2% (≤3% per channel)",
       "zh": "对照同一张高样本 Cycles 参考图，噪声不高于 Cycles，整图偏差 ≤2%（每通道 ≤3%）"
     },
-    "source": "https://github.com/realDerekNee/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/README-DATA.md",
+    "source": "https://github.com/flowith-ai/neoblender/blob/4626229d5bd0a48913369483e6342d6ee4f376af/reports/renderer-integrated/r14/final2/README-DATA.md",
     "timing_note": {
       "en": "Spring used 32 Cycles samples per pixel with adaptive sampling and denoising off. We denoised both sides after timing.",
       "zh": "Spring 的 Cycles 计时采用固定 32 样本，关闭自适应采样和降噪。计时后对横幅两侧作相同降噪。"
