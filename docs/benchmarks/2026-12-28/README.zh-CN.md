@@ -10,11 +10,11 @@
 
 | 版本 | 测试内容 |
 | :-- | :-- |
-| [`a9b60493`](https://github.com/realDerekNee/neoblender/commit/a9b60493e397225aa682b0b86246660373831f54) | 本轮优化前的 main |
-| [`75f38f83`](https://github.com/realDerekNee/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) | CPython 适配器字节码、矩形灯采样、CPU 静帧降噪 |
-| [`ac1d0132`](https://github.com/realDerekNee/neoblender/commit/ac1d0132c0c857592231acd3921adb87376baa73) | 批量导出原生 GLB，另测 17 个画面 |
-| [`0ab667da`](https://github.com/realDerekNee/neoblender/commit/0ab667daf44e66ec441daf485217f9d0565fb045) | 大图 CPU 降噪内存控制 |
-| [`94600a76`](https://github.com/realDerekNee/neoblender/commit/94600a76f900a17b3625ea1de02ebd63072444c1) | WebAssembly 预览渲染器编译优化 |
+| [`a9b60493`](https://github.com/flowith-ai/neoblender/commit/a9b60493e397225aa682b0b86246660373831f54) | 本轮优化前的 main |
+| [`75f38f83`](https://github.com/flowith-ai/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) | CPython 适配器字节码、矩形灯采样、CPU 静帧降噪 |
+| [`ac1d0132`](https://github.com/flowith-ai/neoblender/commit/ac1d0132c0c857592231acd3921adb87376baa73) | 批量导出原生 GLB，另测 17 个画面 |
+| [`0ab667da`](https://github.com/flowith-ai/neoblender/commit/0ab667daf44e66ec441daf485217f9d0565fb045) | 大图 CPU 降噪内存控制 |
+| [`94600a76`](https://github.com/flowith-ai/neoblender/commit/94600a76f900a17b3625ea1de02ebd63072444c1) | WebAssembly 预览渲染器编译优化 |
 
 测试于 2026 年 12 月 28 日 UTC 开始，在一台 Mac mini M4 Pro 上进行，64 GiB 内存、macOS 27.0.1、arm64、CPython 3.12.11、Blender 5.3.0（`02f0899d78e3`）。采用 release 构建，四个 CPU 渲染线程，关闭 NeoBlender 常驻进程。前三组测量针对本地静帧和导出。后文单独比较动画片段和单线程 WebAssembly。所有数据均不覆盖 GPU 渲染。
 
@@ -210,7 +210,7 @@ render_settings(clamp_indirect=10, filter_glossy=1)
 
 #### 12 采样预览耗时
 
-[第一轮计时](wasm-time.csv)发现，只有采样改进时，`7df3726b` 比 `a9b60493` 多花 0.9%–3.2% 时间。随后在完整的 `wasm-release` 中单独把渲染器的编译优化从 `s` 提到 `3`。下表比较 `a9b60493` 与 [`94600a76`](https://github.com/realDerekNee/neoblender/commit/94600a76f900a17b3625ea1de02ebd63072444c1)。预热后每版每景测四次，取中位数。每次计时包含路径追踪、最后一次 guided 降噪及 RGBA 输出，排除加载、场景解析、预览初始化、哈希和绘制。
+[第一轮计时](wasm-time.csv)发现，只有采样改进时，`7df3726b` 比 `a9b60493` 多花 0.9%–3.2% 时间。随后在完整的 `wasm-release` 中单独把渲染器的编译优化从 `s` 提到 `3`。下表比较 `a9b60493` 与 [`94600a76`](https://github.com/flowith-ai/neoblender/commit/94600a76f900a17b3625ea1de02ebd63072444c1)。预热后每版每景测四次，取中位数。每次计时包含路径追踪、最后一次 guided 降噪及 RGBA 输出，排除加载、场景解析、预览初始化、哈希和绘制。
 
 | 场景 | [Node 逐采样](wasm-paired.csv) · 秒 | [Chrome 逐采样](wasm-chrome-paired.csv) · 秒 | [Chrome 逐帧](wasm-chrome.csv) · 秒 |
 | :-- | --: | --: | --: |
@@ -222,7 +222,7 @@ render_settings(clamp_indirect=10, filter_glossy=1)
 
 **逐帧。** 先做的 Chrome 复测轮换完整预览，每帧分 4 + 8 采样，有其他任务同时运行。新版 Amber 在 13.95–25.43 秒之间，有一对变慢，Zephyr 有两对变慢。两种调度和机器负载不同，读数分开列出。这些测试无法预测其他设备或网页的耗时。三组试验每组 48 个原始和 guided 像素摘要都与各自版本的画质测试吻合。单独切换编译设置，六景共 184,320 像素也完全一致。
 
-使用 Rust 1.96.0、wasm-bindgen 0.2.130 和 Binaryen 134 的 `wasm-opt -Oz`。完整的 .wasm 从 3,389,336 增至 3,614,131 字节，`gzip -n -9` 压缩后从 1,308,005 增至 1,378,206 字节，多 68.6 KiB（5.37%）。只计模块本身。需要小体积时可设 `PROFILE=wasm-min`。 将精简版编译设置[独立出来](https://github.com/realDerekNee/neoblender/commit/33d81274f4a6645ef178e171e1c026818704453b)后，同一工具链下的 `wasm-min` 与 `7df3726b` 逐字节相同，压缩后 1,165,724 字节。
+使用 Rust 1.96.0、wasm-bindgen 0.2.130 和 Binaryen 134 的 `wasm-opt -Oz`。完整的 .wasm 从 3,389,336 增至 3,614,131 字节，`gzip -n -9` 压缩后从 1,308,005 增至 1,378,206 字节，多 68.6 KiB（5.37%）。只计模块本身。需要小体积时可设 `PROFILE=wasm-min`。 将精简版编译设置[独立出来](https://github.com/flowith-ai/neoblender/commit/33d81274f4a6645ef178e171e1c026818704453b)后，同一工具链下的 `wasm-min` 与 `7df3726b` 逐字节相同，压缩后 1,165,724 字节。
 
 ## 复测
 

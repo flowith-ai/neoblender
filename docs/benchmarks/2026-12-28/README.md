@@ -10,11 +10,11 @@ A revised CPU light sampler and a clean-guide denoiser brought the three 12-samp
 
 | Build | Measured work |
 | :-- | :-- |
-| [`a9b60493`](https://github.com/realDerekNee/neoblender/commit/a9b60493e397225aa682b0b86246660373831f54) | Main before these changes |
-| [`75f38f83`](https://github.com/realDerekNee/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) | Matching CPython bytecode, rectangular light selection and CPU still filtering |
-| [`ac1d0132`](https://github.com/realDerekNee/neoblender/commit/ac1d0132c0c857592231acd3921adb87376baa73) | Batched native GLBs and the 17-frame follow-up |
-| [`0ab667da`](https://github.com/realDerekNee/neoblender/commit/0ab667daf44e66ec441daf485217f9d0565fb045) | CPU denoiser scratch for large frames |
-| [`94600a76`](https://github.com/realDerekNee/neoblender/commit/94600a76f900a17b3625ea1de02ebd63072444c1) | WebAssembly compiler settings for the preview renderer |
+| [`a9b60493`](https://github.com/flowith-ai/neoblender/commit/a9b60493e397225aa682b0b86246660373831f54) | Main before these changes |
+| [`75f38f83`](https://github.com/flowith-ai/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) | Matching CPython bytecode, rectangular light selection and CPU still filtering |
+| [`ac1d0132`](https://github.com/flowith-ai/neoblender/commit/ac1d0132c0c857592231acd3921adb87376baa73) | Batched native GLBs and the 17-frame follow-up |
+| [`0ab667da`](https://github.com/flowith-ai/neoblender/commit/0ab667daf44e66ec441daf485217f9d0565fb045) | CPU denoiser scratch for large frames |
+| [`94600a76`](https://github.com/flowith-ai/neoblender/commit/94600a76f900a17b3625ea1de02ebd63072444c1) | WebAssembly compiler settings for the preview renderer |
 
 All timings are local. The machine was a Mac mini M4 Pro, 64 GiB RAM, macOS 27.0.1, arm64, CPython 3.12.11 and Blender 5.3.0 build `02f0899d78e3`. We ran release binaries with four CPU render threads and no resident NeoBlender. The measurements started on December 28, 2026 UTC. The still and export tests are separate from the motion excerpts and single-worker WebAssembly checks below. These results do not cover GPU rendering.
 
@@ -210,7 +210,7 @@ One worker on the same M4 Pro rendered 800 × 600, AgX table `cube-57-ff0deee5`,
 
 #### Time to a 12-sample preview
 
-The [first timing pass](wasm-time.csv) showed a 0.9–3.2% slowdown from `a9b60493` to `7df3726b` with the new sampler. We then changed the renderer alone from optimization level `s` to `3` in the full `wasm-release` build. The table compares `a9b60493` with [`94600a76`](https://github.com/realDerekNee/neoblender/commit/94600a76f900a17b3625ea1de02ebd63072444c1). Each value is the median of four warm runs. Times include tracing, one final guided pass and RGBA output. They exclude loading, scene evaluation, preview setup, hashing and painting.
+The [first timing pass](wasm-time.csv) showed a 0.9–3.2% slowdown from `a9b60493` to `7df3726b` with the new sampler. We then changed the renderer alone from optimization level `s` to `3` in the full `wasm-release` build. The table compares `a9b60493` with [`94600a76`](https://github.com/flowith-ai/neoblender/commit/94600a76f900a17b3625ea1de02ebd63072444c1). Each value is the median of four warm runs. Times include tracing, one final guided pass and RGBA output. They exclude loading, scene evaluation, preview setup, hashing and painting.
 
 | Scene | [Node per sample](wasm-paired.csv) · s | [Chrome per sample](wasm-chrome-paired.csv) · s | [Chrome per frame](wasm-chrome.csv) · s |
 | :-- | --: | --: | --: |
@@ -222,7 +222,7 @@ The [first timing pass](wasm-time.csv) showed a 0.9–3.2% slowdown from `a9b604
 
 **Per frame.** The first Chrome run alternated complete previews using four samples then eight more. Other jobs were active. The new Amber took 13.95–25.43 seconds and lost one pair. Zephyr lost two. Scheduling and system load differed, so the results stay separate. These timings cannot predict performance on other devices or pages. All 48 raw and guided hashes in each of the three run sets matched their build’s quality checks. Changing only the compiler setting also preserved all 184,320 pixels across six scenes.
 
-Built with Rust 1.96.0, wasm-bindgen 0.2.130 and Binaryen 134 (`wasm-opt -Oz`). The full .wasm grew from 3,389,336 to 3,614,131 bytes. Compressed with `gzip -n -9`, it grew from 1,308,005 to 1,378,206 bytes, an extra 68.6 KiB (5.37%) for the module alone. Use `PROFILE=wasm-min` when size matters most. After [isolating the compact profile](https://github.com/realDerekNee/neoblender/commit/33d81274f4a6645ef178e171e1c026818704453b), `wasm-min` matched `7df3726b` byte for byte with this toolchain and compressed to 1,165,724 bytes.
+Built with Rust 1.96.0, wasm-bindgen 0.2.130 and Binaryen 134 (`wasm-opt -Oz`). The full .wasm grew from 3,389,336 to 3,614,131 bytes. Compressed with `gzip -n -9`, it grew from 1,308,005 to 1,378,206 bytes, an extra 68.6 KiB (5.37%) for the module alone. Use `PROFILE=wasm-min` when size matters most. After [isolating the compact profile](https://github.com/flowith-ai/neoblender/commit/33d81274f4a6645ef178e171e1c026818704453b), `wasm-min` matched `7df3726b` byte for byte with this toolchain and compressed to 1,165,724 bytes.
 
 ## Reproduce
 

@@ -728,7 +728,7 @@ materials. Check high-sample crops of backlit hair after changing MIS.
 ## R8 • Staged first open and per-path reconstruction
 
 The evaluated array reader, native packer, material-library loader and
-instance batching follow [first-frame at 5258a25b](https://github.com/realDerekNee/neoblender/tree/5258a25b/bench/first_frame).
+instance batching follow [first-frame at 5258a25b](https://github.com/flowith-ai/neoblender/tree/5258a25b/bench/first_frame).
 Keep positions and normals in the local BLAS coordinate system. The
 placement buffer carries each instance transform. The batch reads
 evaluated RNA arrays inside the render callback and falls back to

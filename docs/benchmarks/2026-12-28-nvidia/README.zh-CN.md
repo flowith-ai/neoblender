@@ -20,11 +20,11 @@
 
 | 数据标签 | 渲染代码 | 用途 |
 |:--|:--|:--|
-| `base` | [`31e736ab`](https://github.com/realDerekNee/neoblender/commit/31e736ab) | 原主线，保留旧光照采样 |
-| `correct` | [`35a067ca`](https://github.com/realDerekNee/neoblender/commit/35a067ca) | 修正光照，未加本轮 CUDA 提速 |
-| `final` | [`8e0c8f6c`](https://github.com/realDerekNee/neoblender/commit/8e0c8f6c) | 优化后的渲染器 |
+| `base` | [`31e736ab`](https://github.com/flowith-ai/neoblender/commit/31e736ab) | 原主线，保留旧光照采样 |
+| `correct` | [`35a067ca`](https://github.com/flowith-ai/neoblender/commit/35a067ca) | 修正光照，未加本轮 CUDA 提速 |
+| `final` | [`8e0c8f6c`](https://github.com/flowith-ai/neoblender/commit/8e0c8f6c) | 优化后的渲染器 |
 
-计时构建指定 `NB_CUDA_SASS=120`，同时保留 compute_75 PTX。后续测试和构建调整没有改动着色内核。[自动选择目标架构](https://github.com/realDerekNee/neoblender/commit/b00fdfa8)后，`cuobjdump` 确认包含 SM 75、86、89、120 及 PTX。两个构建在同一张 Blackwell 上的 27 张 1080p PNG 逐字节一致。见[编译和复核记录](portability.txt)。
+计时构建指定 `NB_CUDA_SASS=120`，同时保留 compute_75 PTX。后续测试和构建调整没有改动着色内核。[自动选择目标架构](https://github.com/flowith-ai/neoblender/commit/b00fdfa8)后，`cuobjdump` 确认包含 SM 75、86、89、120 及 PTX。两个构建在同一张 Blackwell 上的 27 张 1080p PNG 逐字节一致。见[编译和复核记录](portability.txt)。
 
 **分开验证光照与性能**　HDR 环境采样及有限大小的点光源、太阳光源反射改为与 CPU 一致。相对原版，37 张有 26 张 PNG 变化。以仅修正光照的版本做对照，后续提速改动的 37 张 PNG 全部逐字节一致。光源测试中，OptiX 相对 CPU 的 PSNR 从 28.05 提升到 56.69 dB，两组反射测试中 407 和 837 个高光像素的平均绝对误差均为零。但与 Cycles 参考图比，64 采样时五景 PSNR 下降了 0.003–0.087 dB，转台保留三位小数时不变。
 

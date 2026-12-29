@@ -29,10 +29,10 @@
 
 ## 快速上手
 
-从 [main](https://github.com/realDerekNee/neoblender/tree/main) 编译。需要稳定版 Rust 和 Python 3，macOS 还需要 Xcode 或命令行工具。以下命令用 Bash，MP4 编码另需 FFmpeg。
+从 [main](https://github.com/flowith-ai/neoblender/tree/main) 编译。需要稳定版 Rust 和 Python 3，macOS 还需要 Xcode 或命令行工具。以下命令用 Bash，MP4 编码另需 FFmpeg。
 
 ```bash
-git clone --depth 1 --branch main https://github.com/realDerekNee/neoblender.git
+git clone --depth 1 --branch main https://github.com/flowith-ai/neoblender.git
 cd neoblender
 # On macOS select the SDK matched to the active developer toolchain.
 if [ "$(uname -s)" = Darwin ]; then export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"; fi
@@ -97,7 +97,7 @@ neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb
 
 **[在线对比三景，支持 1×、3× 和 6× 放大](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#zh)** · [测法和 30 张原图](docs/benchmarks/2026-12-28/README.zh-CN.md) · [逐次计时](docs/benchmarks/2026-12-28/metrics.csv) · [复算脚本](docs/benchmarks/2026-12-28/verify.py)
 
-NeoBlender [75f38f83](https://github.com/realDerekNee/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) 与 Blender 5.3.0 在同一台 Mac mini M4 Pro（64 GiB）上运行。CPU 静帧计时包含启动、读入和输出。[NVIDIA 测试](#nvidia-渲染)另用一台机器，计时从进程预热后开始。速度比按耗时中位数计算。
+NeoBlender [75f38f83](https://github.com/flowith-ai/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) 与 Blender 5.3.0 在同一台 Mac mini M4 Pro（64 GiB）上运行。CPU 静帧计时包含启动、读入和输出。[NVIDIA 测试](#nvidia-渲染)另用一台机器，计时从进程预热后开始。速度比按耗时中位数计算。
 
 ### CPU 渲染
 
@@ -193,7 +193,7 @@ neoblender bpy --batch models docs/benchmarks/2026-12-27/inputs/*.py --json
 
 **[逐帧对比风扇、相机和旋钮](https://gcwsqb756rqq2x2t-pg.agentspace.page/#zh/shutter/1/3/0)**。在这四段 12 采样 CPU 短片里，相对独立高采样参考的帧间误差降低了 **4.8%–8.5%**。20 对相邻帧的整图指标全部改善。这组旧测试中，开启时域滤波的银边局部略差。[后续修正与跟踪测量](https://yotizjlzgz2ifnlq-pg.agentspace.page/#zh/relay-46/prev/silver/4/1/0)。[逐帧读数](docs/benchmarks/2026-12-28/animation-frames.csv)
 
-用[一次调用](interop/three/README.md#multiple-outputs)交付 MP4、GLB 和 USDA。一个包含 1,036,800 个三角形的场景输出 720p 视频时，峰值内存降低 **41.7%**。这里对照的是同一台 M4 Pro 上的[两个 NeoBlender 版本](https://github.com/realDerekNee/neoblender/compare/13bbe027...45e6d39d)。
+用[一次调用](interop/three/README.md#multiple-outputs)交付 MP4、GLB 和 USDA。一个包含 1,036,800 个三角形的场景输出 720p 视频时，峰值内存降低 **41.7%**。这里对照的是同一台 M4 Pro 上的[两个 NeoBlender 版本](https://github.com/flowith-ai/neoblender/compare/13bbe027...45e6d39d)。
 
 | 导出任务 | 耗时，旧版 → 新版 | 峰值内存，MiB |
 |:--|--:|--:|
@@ -211,7 +211,7 @@ neoblender bpy --batch models docs/benchmarks/2026-12-27/inputs/*.py --json
 |:--:|:--:|
 | 首帧 · **170 毫秒** | 拖转后渲染 · 64 spp · **9.01 秒** |
 
-教室场景由 Christophe Seux 创作（[CC0](https://creativecommons.org/publicdomain/zero/1.0/)）。在 M4 Pro 上用 Chrome 本地实测 [`2b8c5b9b`](https://github.com/realDerekNee/neoblender/commit/2b8c5b9b)，每个包测一次，最终渲染走 WebGPU。Classroom、Monster 和 OGIVE 从挂载查看器到显示首帧用时 **110–170 毫秒**，不计转换、浏览器启动、传输和解包。[三景读数和导出计时](docs/benchmarks/2026-12-27/delivery.json)
+教室场景由 Christophe Seux 创作（[CC0](https://creativecommons.org/publicdomain/zero/1.0/)）。在 M4 Pro 上用 Chrome 本地实测 [`2b8c5b9b`](https://github.com/flowith-ai/neoblender/commit/2b8c5b9b)，每个包测一次，最终渲染走 WebGPU。Classroom、Monster 和 OGIVE 从挂载查看器到显示首帧用时 **110–170 毫秒**，不计转换、浏览器启动、传输和解包。[三景读数和导出计时](docs/benchmarks/2026-12-27/delivery.json)
 
 ### Metal 静帧画质
 
@@ -230,7 +230,7 @@ Phone、Classroom 和 Junk Shop 在 Apple M6 上完整出图并通过画质检�
 
 **画质差多少？** 用同一张 Cycles 2,048 采样图作参考。64 采样时玻璃和焦散两景同时达到 Cycles 的 PSNR 和 SSIM。法兰和建筑要到 256 采样才达标，这时仍有 **1.44 倍和 1.48 倍**的速度优势。机械臂与转台测到 512 采样，仍未同时达标。[看逐档结果](docs/benchmarks/2026-12-28-nvidia/optix-caps.csv) · [放大看 10 微米间隙对瓶底反光的影响](https://nrf66y55xqjadgzv-pg.agentspace.page/#zh/turntable/gap/4/505/600/50)
 
-与[优化前的主线](https://github.com/realDerekNee/neoblender/commit/31e736ab)相比，[37 组热渲染](docs/benchmarks/2026-12-28-nvidia/stills.csv)都更快。排除 PNG 写出，几何平均加速为 **1080p 1.126 倍、4K 1.107 倍**。[三景 4K、16 采样](docs/benchmarks/2026-12-28-nvidia/memory.csv)的显存峰值各少了 **2,634 MiB**。在光照一致的 [900 实例场景](docs/benchmarks/2026-12-28-nvidia/geometry.csv)里，重复出图从 217 缩短至 **69 毫秒**。
+与[优化前的主线](https://github.com/flowith-ai/neoblender/commit/31e736ab)相比，[37 组热渲染](docs/benchmarks/2026-12-28-nvidia/stills.csv)都更快。排除 PNG 写出，几何平均加速为 **1080p 1.126 倍、4K 1.107 倍**。[三景 4K、16 采样](docs/benchmarks/2026-12-28-nvidia/memory.csv)的显存峰值各少了 **2,634 MiB**。在光照一致的 [900 实例场景](docs/benchmarks/2026-12-28-nvidia/geometry.csv)里，重复出图从 217 缩短至 **69 毫秒**。
 
 ### GPU 历史测试
 

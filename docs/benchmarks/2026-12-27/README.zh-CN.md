@@ -2,7 +2,7 @@
 
 [English](README.md) · [回到项目首页](../../../README.zh-CN.md) · [CSV](metrics.csv) · [JSON](results.json) · [PNG SHA-256](images.csv)
 
-这是首页数据的来源。2026 年 12 月 27 日，在一台 64 GB Mac mini M4 Pro（macOS 27.0.1）上，测试 [NeoBlender `9474ce93`](https://github.com/realDerekNee/neoblender/commit/9474ce9313f69bfa6ebf21efb637417c77aa8068) 的 release 构建和 Blender 5.3.0（`02f0899d78e3`）。下文只比较 CPU 静帧和脚本导出。
+这是首页数据的来源。2026 年 12 月 27 日，在一台 64 GB Mac mini M4 Pro（macOS 27.0.1）上，测试 [NeoBlender `9474ce93`](https://github.com/flowith-ai/neoblender/commit/9474ce9313f69bfa6ebf21efb637417c77aa8068) 的 release 构建和 Blender 5.3.0（`02f0899d78e3`）。下文只比较 CPU 静帧和脚本导出。
 
 **[在线对比三景原图](https://ycfadzbaog3jkkzv-pg.agentspace.page/#zh)**，拖动分界线看局部细节，或切换采样上限和误差参考图。点击下表的档位可查看单张 PNG。离线查看时，下载本目录（含 `images/`）并在浏览器里打开 [compare.html](compare.html)。
 
@@ -14,7 +14,7 @@
 
 ### Amber · 第 20 帧
 
-[场景脚本](https://github.com/realDerekNee/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/amber-motion.nb) · [NeoBlender 512](images/amber-nr.png) · [Cycles 512](images/amber-cr.png)
+[场景脚本](https://github.com/flowith-ai/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/amber-motion.nb) · [NeoBlender 512](images/amber-nr.png) · [Cycles 512](images/amber-cr.png)
 
 <p><a href="images/amber-n128.png"><img width="49%" src="images/amber-n128.png" alt="NeoBlender · 相机的银色机身、皮纹与镜片反光"></a> <a href="images/amber-c128.png"><img width="49%" src="images/amber-c128.png" alt="Cycles · 相机的银色机身、皮纹与镜片反光"></a></p>
 
@@ -30,7 +30,7 @@
 
 ### Zephyr · 第 20 帧
 
-[场景脚本](https://github.com/realDerekNee/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/zephyr-motion.nb) · [NeoBlender 512](images/zephyr-nr.png) · [Cycles 512](images/zephyr-cr.png)
+[场景脚本](https://github.com/flowith-ai/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/zephyr-motion.nb) · [NeoBlender 512](images/zephyr-nr.png) · [Cycles 512](images/zephyr-cr.png)
 
 <p><a href="images/zephyr-n128.png"><img width="49%" src="images/zephyr-n128.png" alt="NeoBlender · 风扇的黄铜网罩与橙色叶片"></a> <a href="images/zephyr-c128.png"><img width="49%" src="images/zephyr-c128.png" alt="Cycles · 风扇的黄铜网罩与橙色叶片"></a></p>
 
@@ -46,7 +46,7 @@
 
 ### Relay · 第 30 帧
 
-[场景脚本](https://github.com/realDerekNee/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/relay-motion.nb) · [NeoBlender 512](images/relay-nr.png) · [Cycles 512](images/relay-cr.png)
+[场景脚本](https://github.com/flowith-ai/neoblender/blob/9474ce9313f69bfa6ebf21efb637417c77aa8068/examples/optics/relay-motion.nb) · [NeoBlender 512](images/relay-nr.png) · [Cycles 512](images/relay-cr.png)
 
 <p><a href="images/relay-n128.png"><img width="49%" src="images/relay-n128.png" alt="NeoBlender · 银色旋钮对焦，橙色和青色旋钮虚焦"></a> <a href="images/relay-c128.png"><img width="49%" src="images/relay-c128.png" alt="Cycles · 银色旋钮对焦，橙色和青色旋钮虚焦"></a></p>
 
@@ -113,7 +113,7 @@ python3 docs/benchmarks/2026-12-27/verify.py --pixels
 
 ## 重新渲染一组对照
 
-先按 [main 编译说明](../../../README.zh-CN.md#快速上手)准备程序。实测使用的源码为 [`9474ce93`](https://github.com/realDerekNee/neoblender/commit/9474ce9313f69bfa6ebf21efb637417c77aa8068)，严格复现时另行构建该版本并保留本目录的文档脚本。把 `neoblender` 和 Blender 5.3 的 `blender` 放到 `PATH` 中。在 Bash 中运行，每个场景使用新的输出目录。以下以 Amber 第 20 帧为例。
+先按 [main 编译说明](../../../README.zh-CN.md#快速上手)准备程序。实测使用的源码为 [`9474ce93`](https://github.com/flowith-ai/neoblender/commit/9474ce9313f69bfa6ebf21efb637417c77aa8068)，严格复现时另行构建该版本并保留本目录的文档脚本。把 `neoblender` 和 Blender 5.3 的 `blender` 放到 `PATH` 中。在 Bash 中运行，每个场景使用新的输出目录。以下以 Amber 第 20 帧为例。
 
 **先准备工程，这一步不计时。** 桥接器先导出动画，再由 [cycles_control.py](cycles_control.py) 只把物体和世界导入出厂场景，保留 Blender 的积分器与显示设置。只使用可信的输入文件。
 

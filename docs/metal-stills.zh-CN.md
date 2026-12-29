@@ -2,7 +2,7 @@
 
 [English](metal-stills.md) · [项目首页](../README.zh-CN.md)
 
-下表只列渲染完整且通过预设画质门槛的场景。[完整结果和未通过项见 #72](https://github.com/realDerekNee/neoblender/pull/72)。测试版本为 `4bc4a94f`，平台为 Apple M6。每组用相同的种子、相机和采样上限，开启自适应采样与降噪，用独立的高采样 Cycles 参考图计算误差。
+下表只列渲染完整且通过预设画质门槛的场景。[完整结果和未通过项见 #72](https://github.com/flowith-ai/neoblender/pull/72)。测试版本为 `4bc4a94f`，平台为 Apple M6。每组用相同的种子、相机和采样上限，开启自适应采样与降噪，用独立的高采样 Cycles 参考图计算误差。
 
 | 场景 | 分辨率 | 采样上限 | 种子数 | 噪声比 | NRMSE 比 | 最大能量偏差 | 最大单通道偏差 |
 |---|---:|---:|---:|---:|---:|---:|---:|

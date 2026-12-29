@@ -95,9 +95,9 @@
 
 2026 年 12 月 28 日 UTC，Mac mini M4 Pro，64 GiB，macOS 27.0.1，arm64，Blender 5.3.0。原生 release 构建，关闭常驻服务，限制四个 CPU 渲染线程，显卡未参与。Web 数据取自本机 Node 和 Chrome，计时任务串行排队。机器仍在日常使用，期间有其他应用编译和渲染。所有轮次均保留，Node、单次调用和原生耗时会受后台负载影响。
 
-- 原生基线 [`0ab667da`](https://github.com/realDerekNee/neoblender/commit/0ab667da) 与 [`83c5fa95`](https://github.com/realDerekNee/neoblender/commit/83c5fa95) 的相关渲染代码相同。材质改动为 [`b6b729dd`](https://github.com/realDerekNee/neoblender/commit/b6b729dd) 和 [`4d5e23ef`](https://github.com/realDerekNee/neoblender/commit/4d5e23ef)。
-- 内存测试比较 [`4d5e23ef`](https://github.com/realDerekNee/neoblender/commit/4d5e23ef) 和 [`af4a01f8`](https://github.com/realDerekNee/neoblender/commit/af4a01f8)，其间静帧路径变化为 [`7ffb868f`](https://github.com/realDerekNee/neoblender/commit/7ffb868f)。时域测试比较同一对版本，动画路径变化为 [`af4a01f8`](https://github.com/realDerekNee/neoblender/commit/af4a01f8)。
-- Web 并行为 [`d7d36119`](https://github.com/realDerekNee/neoblender/commit/d7d36119)。线程数对照使用同一份 WASM，SHA-256 为 `d49c5484df28eec67aef924bc2967c7d8e6ba9f12574b83ff023d0ea3165bf03`。
+- 原生基线 [`0ab667da`](https://github.com/flowith-ai/neoblender/commit/0ab667da) 与 [`83c5fa95`](https://github.com/flowith-ai/neoblender/commit/83c5fa95) 的相关渲染代码相同。材质改动为 [`b6b729dd`](https://github.com/flowith-ai/neoblender/commit/b6b729dd) 和 [`4d5e23ef`](https://github.com/flowith-ai/neoblender/commit/4d5e23ef)。
+- 内存测试比较 [`4d5e23ef`](https://github.com/flowith-ai/neoblender/commit/4d5e23ef) 和 [`af4a01f8`](https://github.com/flowith-ai/neoblender/commit/af4a01f8)，其间静帧路径变化为 [`7ffb868f`](https://github.com/flowith-ai/neoblender/commit/7ffb868f)。时域测试比较同一对版本，动画路径变化为 [`af4a01f8`](https://github.com/flowith-ai/neoblender/commit/af4a01f8)。
+- Web 并行为 [`d7d36119`](https://github.com/flowith-ai/neoblender/commit/d7d36119)。线程数对照使用同一份 WASM，SHA-256 为 `d49c5484df28eec67aef924bc2967c7d8e6ba9f12574b83ff023d0ea3165bf03`。
 
 按下面的命令重新生成 `.blend` 并渲染第 35 帧，Cycles 12 采样的 480,000 个像素与发布的原图完全一致。
 
