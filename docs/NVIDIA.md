@@ -214,6 +214,12 @@ To check the bundled OIDN libraries with the child process's `PATH` cleared, run
 
 ## Benchmark against Cycles
 
+See the [Relay fix and paired retest](benchmarks/2026-12-31-windows-nvidia/RELAY.md)
+([中文](benchmarks/2026-12-31-windows-nvidia/RELAY.zh-CN.md)) and the
+[original Windows RTX 5090 Laptop results at d7b5a302](benchmarks/2026-12-31-windows-nvidia/README.md)
+([中文](benchmarks/2026-12-31-windows-nvidia/README.zh-CN.md)) for paired timings through PNG,
+quality checks across seeds, 4K memory use, startup, resident MCP requests and animation.
+
 The [Blackwell test protocol](benchmarks/2026-12-28-nvidia/README.md#reproduce) runs
 [`bench/nvidia_vs_cycles.py`](../bench/nvidia_vs_cycles.py) on exported Blender scenes and native scripts.
 The `png` stage compares direct wall times through file output with a common, unfiltered Cycles
