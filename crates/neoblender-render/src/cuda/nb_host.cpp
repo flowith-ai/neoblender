@@ -25,6 +25,7 @@
 #include <future>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -285,7 +286,7 @@ struct Globals {
     CUstream stream = nullptr;
     OptixDeviceContext optix = nullptr;
     std::string name;
-    std::string ptx_pt, ptx_g, ptx_mk;  // OptiX modules: wavefront trace programs, guides, megakernel (diagnostic)
+    std::string_view ptx_pt, ptx_g, ptx_mk;  // OptiX modules: wavefront trace programs, guides, megakernel (diagnostic)
     struct KMod {
         CUmodule mod = nullptr;
         CUfunction resolve = nullptr, pack3 = nullptr, wf_shade = nullptr, wf_resolve = nullptr,
@@ -293,7 +294,7 @@ struct Globals {
                    adapt_dilate = nullptr;
         CUdeviceptr params = 0;  // the module's `params` constant
     } kmods[9];
-    std::string kptx[9];
+    std::string_view kptx[9];
     int sm_count = 0;
     DBuf tab, sobol, ftab, guide_random;
     Pipeline pipes[48];  // feature variant (16) x module kind (PipeKind)
@@ -351,7 +352,7 @@ OptixPipelineCompileOptions pipeline_options() {
 }
 
 OptixModule compile_module(unsigned variant, PipeKind kind) {
-    const std::string &src = kind == PK_MEGAKERNEL ? g.ptx_mk : kind == PK_GUIDES ? g.ptx_g : g.ptx_pt;
+    const auto src = kind == PK_MEGAKERNEL ? g.ptx_mk : kind == PK_GUIDES ? g.ptx_g : g.ptx_pt;
     if (src.size() < 2) fail("OptiX module %d unavailable", (int)kind);
     uint32_t bv[4];
     bv[0] = variant & 1;
@@ -499,7 +500,9 @@ Globals::KMod &kmod(unsigned v) {
     const unsigned ki = (v & 8u) ? 8u : (v & 7u);
     Globals::KMod &k = g.kmods[ki];
     if (k.mod) return k;
-    const std::string &pk = g.kptx[ki];
+    // Only materialize the selected image. The driver can also accept PTX here,
+    // which needs a trailing NUL, unlike OptiX's size-delimited module input.
+    const std::string pk(g.kptx[ki]);
     if (pk.empty()) fail("no wavefront kernels for variant %u", v);
     Lap lap;
     // HB_WF_MAXREG caps the registers of the wavefront kernels at JIT time (occupancy vs. spills experiments).
@@ -561,9 +564,8 @@ void init_locked(const char *ptx_pt, size_t ptx_pt_len, const char *const *ptx_k
     OX(optixDeviceContextCreate(g.ctx, &o, &g.optix));
     lap("optix");
 
-    g.ptx_pt.assign(ptx_pt, ptx_pt_len);
-    for (int v = 0; v < 9; v++) g.kptx[v].assign(ptx_k[v], ptx_k_len[v]);
-    kmod(0);
+    g.ptx_pt = {ptx_pt, ptx_pt_len};
+    for (int v = 0; v < 9; v++) g.kptx[v] = {ptx_k[v], ptx_k_len[v]};
     CK(cu.cuDeviceGetAttribute(&g.sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, g.dev));
 
     upload(g.tab, tab, n_tab * sizeof(float), g.stream);
@@ -858,8 +860,8 @@ int nbc_init(const char *ptx_pt, size_t ptx_pt_len, const char *const *ptx_kerne
 
 int nbc_set_extra_ptx(uint32_t kind, const char *ptx, size_t len) {
     std::lock_guard<std::mutex> lk(g.mu);
-    std::string &dst = kind == 2 ? g.ptx_mk : g.ptx_g;
-    dst.assign(ptx ? ptx : "", ptx ? len : 0);
+    auto &dst = kind == 2 ? g.ptx_mk : g.ptx_g;
+    dst = ptx ? std::string_view(ptx, len) : std::string_view{};
     return 0;
 }
 
