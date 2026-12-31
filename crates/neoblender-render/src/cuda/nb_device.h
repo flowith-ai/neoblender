@@ -480,7 +480,14 @@ NB_INLINE float4 perlin_3d_grad(float x, float y, float z) {
                         dw * (k3 + k6 * u + k5 * v + k7 * u * v));
     return make_float4(val, gr.x, gr.y, gr.z);
 }
-NB_INLINE float4 snoise_3d_grad(float3 p) {
+// The guide program uses the same noise routine in several procedural materials.
+// Share it there to keep the OptiX module small without changing the shading kernels.
+#if defined(NB_GUIDES) && !defined(NB_MEGAKERNEL)
+#define NB_GUIDE_NOISE static __noinline__ __device__
+#else
+#define NB_GUIDE_NOISE NB_INLINE
+#endif
+NB_GUIDE_NOISE float4 snoise_3d_grad(float3 p) {
     float4 r = perlin_3d_grad(p.x, p.y, p.z);
     return isfinite(r.x) ? (r * 0.9820f) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
@@ -556,7 +563,7 @@ NB_INLINE float perlin_3d(float x, float y, float z) {
                      grad3(hash_uint3(x1, y1, z1), fx - 1.0f, fy - 1.0f, fz - 1.0f), u, v);
     return (1.0f - w) * a + w * b;
 }
-NB_INLINE float snoise_3d(float3 p) {
+NB_GUIDE_NOISE float snoise_3d(float3 p) {
     float r = perlin_3d(p.x, p.y, p.z);
     return 0.9820f * (isfinite(r) ? r : 0.0f);
 }
@@ -592,6 +599,7 @@ NB_INLINE float wave_sin(uint32_t kind, float3 p_in, float distortion, float det
     }
     return 0.5f + 0.5f * sinf(n - PI_F * 0.5f);
 }
+#undef NB_GUIDE_NOISE
 NB_INLINE float svm_checker(float3 p) {
     float x = (p.x + 0.000001f) * 0.999999f, y = (p.y + 0.000001f) * 0.999999f, z = (p.z + 0.000001f) * 0.999999f;
     uint32_t xi = (uint32_t)abs((int)floorf(x)), yi = (uint32_t)abs((int)floorf(y)), zi = (uint32_t)abs((int)floorf(z));
