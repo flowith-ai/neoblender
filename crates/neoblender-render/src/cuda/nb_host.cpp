@@ -351,6 +351,26 @@ OptixPipelineCompileOptions pipeline_options() {
     return pco;
 }
 
+// Use the parallel work exposed by the OptiX compiler. A task may return a long
+// chain of continuations, so only recurse at a split and divide the worker budget.
+// With the main and guide modules compiling together this uses at most eight workers.
+OptixResult compile_tasks(OptixTask task, unsigned workers) {
+    while (task) {
+        OptixTask next[2] = {};
+        unsigned count = 0;
+        OptixResult r = optixTaskExecute(task, next, workers > 1 ? 2u : 1u, &count);
+        if (r != OPTIX_SUCCESS || count == 0) return r;
+        if (count == 2) {
+            auto sibling = std::async(compile_tasks, next[1], workers / 2);
+            const OptixResult left = compile_tasks(next[0], workers / 2);
+            const OptixResult right = sibling.get();
+            return left != OPTIX_SUCCESS ? left : right;
+        }
+        task = next[0];
+    }
+    return OPTIX_SUCCESS;
+}
+
 OptixModule compile_module(unsigned variant, PipeKind kind) {
     const auto src = kind == PK_MEGAKERNEL ? g.ptx_mk : kind == PK_GUIDES ? g.ptx_g : g.ptx_pt;
     if (src.size() < 2) fail("OptiX module %d unavailable", (int)kind);
@@ -379,10 +399,25 @@ OptixModule compile_module(unsigned variant, PipeKind kind) {
 
     const auto pco = pipeline_options();
     OptixModule module = nullptr;
-    char log[4096];
+    char log[4096] = {};
     size_t log_size = sizeof log;
-    OptixResult r = optixModuleCreate(g.optix, &mco, &pco, src.data(), src.size(), log, &log_size, &module);
-    if (r != OPTIX_SUCCESS) fail("optixModuleCreate: %s: %s", optixGetErrorName(r), log);
+    OptixTask first = nullptr;
+    OptixResult r = optixModuleCreateWithTasks(g.optix, &mco, &pco, src.data(), src.size(), log, &log_size, &module, &first);
+    if (r != OPTIX_SUCCESS) fail("optixModuleCreateWithTasks: %s: %s", optixGetErrorName(r), log);
+    // Keep the bound values and log alive until all tasks have returned. A module
+    // cache hit can complete immediately without any tasks.
+    try {
+        r = compile_tasks(first, 4);
+    } catch (const std::exception &e) {
+        optixModuleDestroy(module);
+        fail("OptiX compilation worker: %s", e.what());
+    }
+    OptixModuleCompileState state = OPTIX_MODULE_COMPILE_STATE_NOT_STARTED;
+    if (r == OPTIX_SUCCESS) r = optixModuleGetCompilationState(module, &state);
+    if (r != OPTIX_SUCCESS || state != OPTIX_MODULE_COMPILE_STATE_COMPLETED) {
+        optixModuleDestroy(module);
+        fail("OptiX module compilation (state %u): %s: %s", (unsigned)state, optixGetErrorName(r), log);
+    }
     if (getenv("HB_CUDA_DEBUG") && log_size > 1) fprintf(stderr, "hb: optix module log (variant %u):\n%s\n", variant, log);
     return module;
 }
