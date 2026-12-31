@@ -155,6 +155,41 @@ impl HdrFrame {
         }
         channels.insert("Depth.Z".into(), Channel::Scalar(&self.depth));
 
+        let mut metadata = Vec::new();
+        attr(
+            &mut metadata,
+            "neoblenderLightGroups",
+            "string",
+            &serde_json::to_vec(&groups)?,
+        )?;
+        attr(
+            &mut metadata,
+            "neoblenderCapture",
+            "string",
+            &serde_json::to_vec(&Settings::from(self))?,
+        )?;
+        Layout::new(w, h, channels, zip, &metadata)
+    }
+}
+
+/// Plain scene-linear RGB for Blender's Environment Texture. No capture layers or exposure.
+pub(crate) fn world_exr(w: usize, h: usize, pixels: &[[f32; 3]]) -> io::Result<Vec<u8>> {
+    if w == 0 || h == 0 || w > i32::MAX as usize || h > i32::MAX as usize || w.checked_mul(h) != Some(pixels.len()) {
+        return Err(invalid("invalid world map size"));
+    }
+    let channels = ["R", "G", "B"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name.to_owned(), Channel::Rgb(pixels, i)))
+        .collect();
+    let layout = Layout::new(w as u32, h as u32, channels, true, &[])?;
+    let mut bytes = io::Cursor::new(Vec::new());
+    zip::write(&layout, &mut bytes)?;
+    Ok(bytes.into_inner())
+}
+
+impl<'a> Layout<'a> {
+    fn new(w: u32, h: u32, channels: BTreeMap<String, Channel<'a>>, zip: bool, metadata: &[u8]) -> io::Result<Self> {
         let row_size =
             i32::try_from(u64::from(w) * 4 * channels.len() as u64).map_err(|_| invalid("EXR row too large"))?;
         let mut header = Vec::new();
@@ -185,18 +220,7 @@ impl HdrFrame {
             .flat_map(f32::to_le_bytes)
             .collect();
         attr(&mut header, "chromaticities", "chromaticities", &chroma)?;
-        attr(
-            &mut header,
-            "neoblenderLightGroups",
-            "string",
-            &serde_json::to_vec(&groups)?,
-        )?;
-        attr(
-            &mut header,
-            "neoblenderCapture",
-            "string",
-            &serde_json::to_vec(&Settings::from(self))?,
-        )?;
+        header.extend_from_slice(metadata);
         header.push(0);
         if header.len() > MAX_HEADER {
             return Err(invalid("EXR header exceeds 1 MiB"));
