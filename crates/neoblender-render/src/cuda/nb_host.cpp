@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -333,14 +334,26 @@ void optix_log(unsigned level, const char *tag, const char *msg, void *) {
 // Module kinds: the wavefront trace programs (default; small, compiles fast), the ideal-specular guide pass (only for
 // scenes with near-delta glass or mirrors) and the diagnostic megakernel (HB_CUDA_WAVEFRONT=0, with the guides).
 enum PipeKind { PK_WAVEFRONT = 0, PK_GUIDES = 1, PK_MEGAKERNEL = 2 };
-Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
-    Pipeline &p = g.pipes[(variant & 15) + 16u * (unsigned)kind];
-    if (p.ok) return p;
-    Lap lap;
+Pipeline &pipeline_slot(unsigned variant, PipeKind kind) {
+    return g.pipes[(variant & 15) + 16u * (unsigned)kind];
+}
+
+OptixPipelineCompileOptions pipeline_options() {
+    OptixPipelineCompileOptions pco = {};
+    pco.usesMotionBlur = 0;
+    pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
+    pco.numPayloadValues = 5;
+    pco.numAttributeValues = 2;
+    pco.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
+    pco.pipelineLaunchParamsVariableName = "params";
+    pco.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    return pco;
+}
+
+OptixModule compile_module(unsigned variant, PipeKind kind) {
     const std::string &src = kind == PK_MEGAKERNEL ? g.ptx_mk : kind == PK_GUIDES ? g.ptx_g : g.ptx_pt;
     if (src.size() < 2) fail("OptiX module %d unavailable", (int)kind);
-    static uint32_t bound_vals[16][4];
-    uint32_t *bv = bound_vals[variant & 15];
+    uint32_t bv[4];
     bv[0] = variant & 1;
     bv[1] = (variant >> 1) & 1;
     bv[2] = (variant >> 2) & 1;
@@ -363,21 +376,22 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     mco.boundValues = bound;
     mco.numBoundValues = 4;
 
-    OptixPipelineCompileOptions pco = {};
-    pco.usesMotionBlur = 0;
-    pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
-    pco.numPayloadValues = 5;
-    pco.numAttributeValues = 2;
-    pco.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
-    pco.pipelineLaunchParamsVariableName = "params";
-    pco.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
-
+    const auto pco = pipeline_options();
+    OptixModule module = nullptr;
     char log[4096];
     size_t log_size = sizeof log;
-    OptixResult r = optixModuleCreate(g.optix, &mco, &pco, src.data(), src.size(), log, &log_size, &p.module);
+    OptixResult r = optixModuleCreate(g.optix, &mco, &pco, src.data(), src.size(), log, &log_size, &module);
     if (r != OPTIX_SUCCESS) fail("optixModuleCreate: %s: %s", optixGetErrorName(r), log);
     if (getenv("HB_CUDA_DEBUG") && log_size > 1) fprintf(stderr, "hb: optix module log (variant %u):\n%s\n", variant, log);
+    return module;
+}
 
+Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
+    Pipeline &p = pipeline_slot(variant, kind);
+    if (p.ok) return p;
+    Lap lap;
+    if (!p.module) p.module = compile_module(variant, kind);
+    const auto pco = pipeline_options();
     auto make_pg = [&](const OptixProgramGroupDesc &d) {
         OptixProgramGroupOptions o = {};
         OptixProgramGroup pg = nullptr;
@@ -426,8 +440,9 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     for (OptixProgramGroup pg : {p.ms_rad, p.ms_shadow, p.hg_rad, p.hg_shadow}) groups.push_back(pg);
     OptixPipelineLinkOptions plo = {};
     plo.maxTraceDepth = 1;
-    log_size = sizeof log;
-    r = optixPipelineCreate(g.optix, &pco, &plo, groups.data(), (unsigned)groups.size(), log, &log_size, &p.pipe);
+    char log[4096];
+    size_t log_size = sizeof log;
+    OptixResult r = optixPipelineCreate(g.optix, &pco, &plo, groups.data(), (unsigned)groups.size(), log, &log_size, &p.pipe);
     if (r != OPTIX_SUCCESS) fail("optixPipelineCreate: %s: %s", optixGetErrorName(r), log);
     if (getenv("HB_CUDA_DEBUG") && log_size > 1) fprintf(stderr, "hb: optix pipeline log:\n%s\n", log);
     if (getenv("HB_CUDA_DEBUG") && p.rg[RG_RENDER]) {
@@ -1033,6 +1048,21 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
                            (rd->fc_ext ? 8u : 0u);
         bool wavefront = true;
         if (const char *e = getenv("HB_CUDA_WAVEFRONT")) wavefront = atoi(e) != 0;
+        // Compile just the independent OptiX module in parallel. Keep linking, SBT uploads
+        // and all CUDA stream work on this thread. Even on an early exit the future joins
+        // before g.mu is released, so another render cannot see a half-built module.
+        std::future<void> guide_task;
+        if (wavefront && rd->finalize && rd->guides && !pipeline_slot(variant, PK_GUIDES).module) {
+            try {
+                guide_task = std::async(std::launch::async, [variant] {
+                    Lap lap;
+                    pipeline_slot(variant, PK_GUIDES).module = compile_module(variant, PK_GUIDES);
+                    lap("guide module", variant);
+                });
+            } catch (const std::system_error &) {
+                // If no thread is available, pipeline() will compile it inline as usual.
+            }
+        }
         Pipeline &p = pipeline(variant, wavefront ? PK_WAVEFRONT : PK_MEGAKERNEL);
         Globals::KMod &km = kmod(variant);
 
@@ -1262,6 +1292,7 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
             CUdeviceptr slot = g.launch.ptr + slots.size() * sizeof(NbLaunch);
             // A pageable source is staged by the driver before the call returns.
             CK(cu.cuMemcpyHtoDAsync(slot, &G, sizeof(NbLaunch), st));
+            if (guide_task.valid()) guide_task.get();
             Pipeline &pg = wavefront ? pipeline(variant, PK_GUIDES) : p;
             OptixShaderBindingTable gsbt = sbt_for(pg, RG_GUIDES);
             OX(optixLaunch(pg.pipe, st, slot, sizeof(NbLaunch), &gsbt, w, h, 1));
