@@ -459,7 +459,7 @@ extern "C" __global__ void __raygen__render() {
 extern "C" __global__ void __raygen__wf_intersect() {
     const uint32_t step = params.wf_step;
     const uint32_t *ctrl = (const uint32_t *)params.wf_ctrl;
-    // Step 0 traces every path of the batch from its camera ray (no queue, no stored ray).
+    // Step 0 traces every camera ray in the batch without a queue.
     const uint32_t count = step == 0u ? params.wf_paths : ctrl[step];
     const uint32_t *q_in = (const uint32_t *)((step & 1u) ? params.wf_q1 : params.wf_q0);
     WfRay *rays = (WfRay *)params.wf_rays;
@@ -471,17 +471,12 @@ extern "C" __global__ void __raygen__wf_intersect() {
         uint32_t skip;
         if (step == 0u) {
             pid = i;
-            PathState st;
             Sampler s;
-            uint32_t pixel_idx;
-            wf_camera_path(pid, st, s, pixel_idx);
-            o = st.o;
-            d = st.d;
+            wf_camera_ray(pid, s, o, d);
             skip = NO_TRI;
-            // The shade kernel is compiled separately and could round the recomputed ray differently: it shades
-            // with exactly the ray traced here.
-            rays[pid].o_skip = f4(o, __uint_as_float(NO_TRI));
-            rays[pid].d_len = f4(d, 0.0f);
+            // Pass the traced ray and its sampler to wf_shade without growing the record.
+            rays[pid].o_skip = f4(o, __uint_as_float(s.pixel_seed));
+            rays[pid].d_len = f4(d, __uint_as_float(s.sample_index));
         } else {
             pid = q_in[i];
             WfRay r = rays[pid];

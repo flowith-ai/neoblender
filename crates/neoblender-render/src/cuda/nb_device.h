@@ -2127,7 +2127,9 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
 // Wavefront path records (one slot per path of a batch; see nb_wf.cu)
 // ------------------------------------------------------------------------------------------------
 
-struct WfRay { float4 o_skip; float4 d_len; };              // origin + skip tri (bits), direction + path length
+// A primary ray needs neither a skip triangle nor a distance. Its two spare lanes
+// carry the sampler seed and sample index as raw bits until the first shade pass.
+struct WfRay { float4 o_skip; float4 d_len; };
 struct WfState { float4 tp_mis; float4 aov_minpdf; uint4 meta; };
 // Independent float4 planes keep neighboring lanes' stores contiguous.
 // Use this batch's stride, including short tails and adaptive compaction.
@@ -2152,7 +2154,7 @@ NB_INLINE WfShadow wf_read_shadow(uint32_t i) {
 }
 #define WF_SHADOW_CTRL 64u
 
-NB_INLINE void wf_pack_state(const PathState &st, const Sampler &s, uint32_t pixel_idx, WfRay &r, WfState &w) {
+NB_INLINE void wf_pack_state(const PathState &st, const Sampler &s, WfRay &r, WfState &w) {
     r.o_skip = f4(st.o, __uint_as_float(st.skip_tri));
     // w: distance to the last real scatter. Equal to the path length while the camera ray only crossed alpha
     // layers, the one case that uses path_len (source fog depth).
@@ -2163,16 +2165,12 @@ NB_INLINE void wf_pack_state(const PathState &st, const Sampler &s, uint32_t pix
     uint32_t fl = (st.n_diff & 0x3fu) | ((st.n_gloss & 0x3fu) << 6) | ((st.n_trans & 0x3fu) << 12) |
                   ((st.n_transp & 0x3fu) << 18) | (st.camera_ray ? (1u << 24) : 0u) |
                   (st.terminate_next ? (1u << 25) : 0u) | (st.aov_open ? (1u << 26) : 0u);
-    w.meta = make_uint4(pixel_idx, s.sample_index, z, fl);
+    w.meta = make_uint4(s.pixel_seed, s.sample_index, z, fl);
 }
 
-NB_INLINE void wf_unpack_state(const WfRay &r, const WfState &w, PathState &st, Sampler &s, uint32_t &pixel_idx) {
-    const NbParams &P = PP();
-    pixel_idx = w.meta.x;
-    uint32_t px = film_x(P, pixel_idx % P.width), py = film_y(P, pixel_idx / P.width);
-    s = sampler_new(px, py, P.seed, w.meta.y);
-    uint32_t z = w.meta.z, fl = w.meta.w;
-    s.group = z & 0x3ffu;
+NB_INLINE void wf_unpack_state(const WfRay &r, const WfState &w, PathState &st, Sampler &s) {
+    const uint32_t z = w.meta.z, fl = w.meta.w;
+    s = Sampler{w.meta.x, w.meta.y, z & 0x3ffu};
     st.o = xyz(r.o_skip);
     st.skip_tri = __float_as_uint(r.o_skip.w);
     st.d = xyz(r.d_len);
@@ -2198,20 +2196,16 @@ NB_INLINE void wf_unpack_state(const WfRay &r, const WfState &w, PathState &st, 
     st.raster_depth = -1.0f;
 }
 
-// Camera ray of wavefront path `pid` (sample index = batch sample start + pid / wf_nact, pixel = act_list[pid %
-// wf_nact] or the slot itself). Bounce 0 builds the path here instead of in a generation pass that wrote 128 bytes
-// of ray, state and output records per camera ray: the intersect kernel stores only the ray it traced (the shade
-// kernel, compiled separately, takes that exact ray and rebuilds the sampler and state).
-NB_INLINE void wf_camera_path(uint32_t pid, PathState &st, Sampler &s, uint32_t &pixel_idx) {
+// Map the path to a film pixel only once, including after adaptive compaction.
+// Subsequent kernels need the resulting sampler, never the pixel coordinates.
+NB_INLINE void wf_camera_ray(uint32_t pid, Sampler &s, float3 &o, float3 &d) {
     const NbParams &P = PP();
     const uint32_t nact = params.wf_nact;
     const uint32_t slot = pid % nact;
     const uint32_t *act = (const uint32_t *)params.act_list;
-    pixel_idx = act ? act[slot] : slot;
+    const uint32_t pixel_idx = act ? act[slot] : slot;
     const uint32_t px = film_x(P, pixel_idx % P.width), py = film_y(P, pixel_idx / P.width);
     const uint32_t si = P.sample_start + pid / nact;
     s = sampler_new(px, py, P.seed, si);
-    float3 o, d;
     gen_camera_ray(px, py, si, s, o, d);
-    path_init(st, o, d);
 }
