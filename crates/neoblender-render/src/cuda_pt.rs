@@ -845,7 +845,7 @@ mod sys {
         pub fn nbc_device_name(out: *mut c_char, len: i32) -> i32;
         pub fn nbc_set_extra_ptx(kind: u32, ptx: *const c_char, len: usize) -> i32;
         pub fn nbc_prewarm(variant: u32, err: *mut c_char, errlen: i32) -> i32;
-        pub fn nbc_oidn_load(lib_path: *const c_char, err: *mut c_char, errlen: i32) -> i32;
+        pub fn nbc_oidn_load(lib: *mut std::ffi::c_void, err: *mut c_char, errlen: i32) -> i32;
         pub fn nbc_set_agx_lut(
             n: u32,
             data: *const f32,
@@ -920,10 +920,6 @@ mod sys {
         1
     }
     pub unsafe fn nbc_prewarm(_: u32, err: *mut c_char, errlen: i32) -> i32 {
-        msg(err, errlen);
-        1
-    }
-    pub unsafe fn nbc_oidn_load(_: *const c_char, err: *mut c_char, errlen: i32) -> i32 {
         msg(err, errlen);
         1
     }
@@ -1111,6 +1107,7 @@ impl GpuDenoiser {
     }
 }
 
+#[cfg(nb_cuda_built)]
 fn oidn_candidates() -> Vec<std::path::PathBuf> {
     let mut v = Vec::new();
     if let Ok(p) = neoblender_ir::envvar::var("OIDN_LIB") {
@@ -1130,6 +1127,12 @@ fn oidn_candidates() -> Vec<std::path::PathBuf> {
     v
 }
 
+#[cfg(not(nb_cuda_built))]
+fn oidn_ready() -> bool {
+    false
+}
+
+#[cfg(nb_cuda_built)]
 fn oidn_ready() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
@@ -1141,14 +1144,17 @@ fn oidn_ready() -> bool {
             if !p.is_file() {
                 continue;
             }
-            let c = std::ffi::CString::new(p.to_string_lossy().as_bytes()).unwrap_or_default();
+            let Some(lib) = crate::oidn::open_library(&p) else {
+                last = format!("cannot load OIDN from {}", p.display());
+                continue;
+            };
             let mut err = [0u8; 1024];
-            let r = unsafe { sys::nbc_oidn_load(c.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len() as i32) };
+            let r = unsafe { sys::nbc_oidn_load(lib, err.as_mut_ptr() as *mut c_char, err.len() as i32) };
             if r == 0 {
                 return true;
             }
             last = err_string(&err);
-            // The shim loads OIDN once; a failure is final for this process.
+            // The shim attempts device creation once per process.
             break;
         }
         if neoblender_ir::envvar::var_os("DEBUG").is_some() && !last.is_empty() {

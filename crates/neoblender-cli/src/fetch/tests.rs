@@ -2,10 +2,13 @@
 //! resolver; plus one `#[ignore]` live test.
 
 use super::*;
+#[cfg(unix)]
 use std::net::IpAddr;
 
+#[cfg(unix)]
 const PUBLIC: &str = "93.184.215.14";
 
+#[cfg(unix)]
 fn fake_resolve(host: &str) -> Vec<IpAddr> {
     match host {
         "internal.example" => vec!["10.0.0.7".parse().unwrap()],
@@ -14,6 +17,7 @@ fn fake_resolve(host: &str) -> Vec<IpAddr> {
     }
 }
 
+#[cfg(unix)]
 fn list(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
@@ -25,14 +29,17 @@ fn list(dir: &Path) -> Vec<String> {
     v
 }
 
+#[cfg(unix)]
 const HDR: &[u8] = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x02\x02\x00\x01\xff";
 
+#[cfg(unix)]
 fn ok(body: &[u8]) -> (Vec<u8>, String) {
     let mut v = format!("HTTP/2 200 \r\ncontent-length: {}\r\n\r\n", body.len()).into_bytes();
     v.extend_from_slice(body);
     (v, format!("nbfetch-done 200 {} {PUBLIC}\n", body.len()))
 }
 
+#[cfg(unix)]
 fn redirect(to: &str) -> (Vec<u8>, String) {
     (
         format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\n\r\n").into_bytes(),

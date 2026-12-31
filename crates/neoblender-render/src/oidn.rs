@@ -67,29 +67,45 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
-// Windows: the same two calls through kernel32 (the flags are ignored).
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
-    fn LoadLibraryA(filename: *const c_char) -> *mut c_void;
+    fn LoadLibraryExW(filename: *const u16, file: Handle, flags: u32) -> Handle;
     fn GetProcAddress(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}
-#[cfg(windows)]
-unsafe fn dlopen(filename: *const c_char, _flag: i32) -> *mut c_void {
-    LoadLibraryA(filename)
 }
 #[cfg(windows)]
 unsafe fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
     GetProcAddress(handle, symbol)
 }
 
-const RTLD_NOW: i32 = 0x2;
-// RTLD_LOCAL differs per platform: 0x4 on macOS, 0 on Linux (where 0x4 is RTLD_NOLOAD, which made every dlopen of a
-// not-yet-loaded OIDN fail and the CPU path fall back to A-Trous). Unused on Windows.
-#[cfg(target_vendor = "apple")]
-const RTLD_LOCAL: i32 = 0x4;
-#[cfg(not(target_vendor = "apple"))]
-const RTLD_LOCAL: i32 = 0;
+// Both the CPU API and the CUDA shim retain function pointers for the lifetime of the process.
+#[cfg(not(windows))]
+pub(crate) fn open_library(path: &std::path::Path) -> Option<Handle> {
+    const RTLD_NOW: i32 = 0x2;
+    // 0x4 means RTLD_LOCAL on macOS but RTLD_NOLOAD on Linux.
+    #[cfg(target_vendor = "apple")]
+    const RTLD_LOCAL: i32 = 0x4;
+    #[cfg(not(target_vendor = "apple"))]
+    const RTLD_LOCAL: i32 = 0;
+    let name = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let h = unsafe { dlopen(name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+    (!h.is_null()).then_some(h)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_library(path: &std::path::Path) -> Option<Handle> {
+    use std::os::windows::ffi::OsStrExt;
+    // Blender keeps OIDN, its core and TBB together in blender.shared. Resolve imports relative to
+    // the selected DLL, including for non-ASCII install paths, without changing the process search path.
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+    let path = std::path::absolute(path).ok()?;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+    let h = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), flags) };
+    (!h.is_null()).then_some(h)
+}
+
 const OIDN_FORMAT_FLOAT3: i32 = 3;
 const OIDN_DEVICE_TYPE_DEFAULT: i32 = 0;
 const OIDN_DEVICE_TYPE_CPU: i32 = 1;
@@ -180,11 +196,11 @@ fn load_api() -> Option<Api> {
         if !path.is_file() {
             continue;
         }
-        let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        if h.is_null() {
-            continue;
-        }
+        let Some(h) = open_library(&path) else { continue };
+        // OIDN loads the CPU plugin later, after the initial DLL search scope has ended. Preload
+        // it with the same scope so its sibling tbb12.dll can be resolved. Some builds bundle it.
+        #[cfg(windows)]
+        let _ = open_library(&path.with_file_name("OpenImageDenoise_device_cpu.dll"));
         macro_rules! sym {
             ($name:ident) => {{
                 let n = CString::new(stringify!($name)).unwrap();

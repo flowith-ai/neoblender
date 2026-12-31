@@ -81,9 +81,9 @@ typedef struct NbcSceneDesc {
 int nbc_set_agx_lut(uint32_t n, const float *data, const float *rec709_to_egamut, float log2_min, float log2_max,
                     char *err, int errlen);
 
-// Load Intel OIDN (`libOpenImageDenoise.so.2` / `OpenImageDenoise.dll`, e.g. the copy Blender ships, which includes
-// the CUDA device module) for denoiser 2. Returns 0 when OIDN and its CUDA device are usable.
-int nbc_oidn_load(const char *lib_path, char *err, int errlen);
+// Bind OIDN from a library handle kept alive by the caller for the lifetime of the process.
+// Returns 0 when the OIDN CUDA device is usable.
+int nbc_oidn_load(void *lib, char *err, int errlen);
 
 typedef struct NbcScene NbcScene;
 NbcScene *nbc_scene_create(const NbcSceneDesc *desc, double *build_ms, char *err, int errlen);

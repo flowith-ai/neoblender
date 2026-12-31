@@ -133,11 +133,84 @@ and bounce counts and introduces synchronization, so turn it off for timing.
 
 ## Windows
 
-`build.rs` finds the CUDA toolkit (`CUDA_PATH`, else the newest `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*`)
-and the OptiX SDK (`OPTIX_ROOT`, `%USERPROFILE%\optix-dev`, else the newest `C:\ProgramData\NVIDIA Corporation\OptiX
-SDK *`), runs `nvcc` with the MSVC compiler and environment the `cc` crate finds (no Developer Prompt needed) and links
-`cfgmgr32` / `advapi32` for the OptiX loader. `NB_CUDA_STUB=1` forces a stub build. Checked: `cargo check --target
-x86_64-pc-windows-msvc` of the CLI and renderer with the feature, and the host shim against MinGW's Windows headers.
+Tested on Windows 11 x64 with a GeForce RTX 5090 Laptop GPU, driver 592.02, CUDA Toolkit 13.1.1,
+OptiX 9.0.0, MSVC 19.44, Windows SDK 10.0.26100, Rust 1.101.0 and Python 3.12. The GPU backend
+loads the NVIDIA driver at run time. The CUDA version printed by `nvidia-smi` describes driver support.
+Check the compiler separately with `nvcc --version`.
+
+1. Install Git, the Visual Studio 2022 Build Tools **Desktop development with C++** workload
+   (MSVC v143 x64/x86 and Windows SDK), [Rust](https://rustup.rs/) for `x86_64-pc-windows-msvc`
+   and Python 3.10 or newer. Use an x64 Developer PowerShell for the commands below.
+   A normal system-wide build tools installation can also be located by the Rust `cc` crate.
+2. Use a CUDA toolkit compatible with your existing driver. To install just the build components in
+   your user directory, run the optional PowerShell block below. Skip it if you already have a toolkit
+   and set `$env:CUDA_PATH` to its root.
+3. Install FFmpeg with the `libx264` encoder and put `ffmpeg.exe` on `PATH` for the two video tests.
+   The still-render smoke test works without FFmpeg.
+4. For the same AgX display transform as the benchmark, extract the [Blender 5.3.0 Windows x64 ZIP](https://download.blender.org/release/Blender5.3/)
+   and adjust the executable path in the build commands. Keep the entire extracted folder together,
+   including `blender.shared`. Blender is optional for compilation.
+
+### Install the toolkit without changing the driver
+
+This uses NVIDIA's Windows x64 redistributables, including the CUDA 13 compiler's separate CRT and
+NVVM components. Choose a new directory. The commands only change the current shell and files
+under the chosen directory.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$env:CUDA_PATH = Join-Path $HOME 'cuda-13.1.1'
+New-Item -ItemType Directory $env:CUDA_PATH | Out-Null
+$base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+$manifest = Invoke-RestMethod "$base/redistrib_13.1.1.json"
+foreach ($name in 'cuda_nvcc', 'cuda_cudart', 'cuda_crt', 'cuda_cccl', 'libnvvm') {
+    $item = $manifest.$name.'windows-x86_64'
+    $zip = Join-Path $env:CUDA_PATH "$name.zip"
+    curl.exe -fL --retry 3 "$base/$($item.relative_path)" -o $zip
+    if ($LASTEXITCODE -or (Get-FileHash $zip -Algorithm SHA256).Hash -ne $item.sha256) {
+        throw "Failed to download or verify $name"
+    }
+    tar.exe -xf $zip -C $env:CUDA_PATH --strip-components 1
+    if ($LASTEXITCODE) { throw "Failed to extract $name" }
+}
+```
+
+### Build and verify
+
+Run in the same PowerShell from the repository root. Clone the headers once. If you already have
+the OptiX SDK, point `OPTIX_ROOT` at the directory containing `include\optix.h` instead.
+
+```powershell
+$env:OPTIX_ROOT = Join-Path $HOME 'optix-dev'
+git clone --depth 1 --branch v9.0.0 https://github.com/NVIDIA/optix-dev.git $env:OPTIX_ROOT
+$env:NEOBLENDER_BLENDER = Join-Path $HOME 'blender-5.3.0-windows-x64\blender.exe'
+$env:SEED = '42'
+$env:PYTHONUTF8 = '1'
+& "$env:CUDA_PATH\bin\nvcc.exe" --version
+rustc -vV
+ffmpeg.exe -version
+cargo build --release --locked -p neoblender-cli --features cuda --bin neoblender
+cargo build --release --locked -p neoblender-render --features cuda --example gpu_bench
+.\target\release\neoblender.exe doctor --json
+python bench\nvidia_stills.py
+cargo test --release --locked -p neoblender-render --features cuda --lib -- --test-threads=1 --show-output
+```
+
+In the doctor JSON, check `environment.gpu.backend` and `environment.denoisers.gpu` for `optix`,
+then verify the card name. With the Blender ZIP above, `environment.agx_lut` should be true. Under
+`environment.denoisers`, expect `oidn_cpu` to be `"cpu"` and `oidn_gpu` to be true. The default GPU filter remains OptiX.
+The smoke test must print three rows with `optix` in **both** the device and denoiser columns.
+Missing toolkit files or headers, or `NB_CUDA_STUB=1`, can produce a successful stub build.
+Check `include\cuda.h`, `bin\nvcc.exe` and the OptiX headers, clear the stub setting and rebuild.
+The build also searches installed toolkits under `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA`
+and SDKs under `C:\ProgramData\NVIDIA Corporation`.
+If a portable MSVC installation gives `Host compiler targets unsupported OS` in nvcc, check for
+`VC\Auxiliary\Build\vcvarsall.bat` as well as the x64 compiler, headers and libraries.
+
+On this Windows configuration the renderer library ran 573 tests successfully with 24 ignored.
+The Unix-only movie symlink and permissions test accounts for the extra test in the Linux run.
+To check the bundled OIDN libraries with the child process's `PATH` cleared, run
+`cargo test --locked -p neoblender-cli --features cuda --test agent_cli -- doctor_loads_blender_oidn_without_path_changes --exact --ignored`.
 
 ## Benchmark against Cycles
 

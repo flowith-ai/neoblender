@@ -405,7 +405,7 @@ NB_DISABLE_METAL=1 NB_OIDN_DEVICE=cpu neoblender eval examples/08_amber.nb --dev
 
 - **手工创作保留 Blender。** NeoBlender 没有桌面编辑器。雕刻、物理模拟、毛发、几何节点、形态键、UV 编辑和复杂材质节点仍适合用 Blender。
 - **只运行可信的 Python。** 原生适配器可以执行[兼容性测试集](docs/BPY_COMPAT.md)里 363 份脚本中的 346 份。开发时用过这批脚本，覆盖范围限于这些任务。布尔运算、倒角和法线可能有差异。遇到不支持的用法，可以交给已安装的 Blender，指定 `--native-only` 会禁用回退。
-- **按目标设备验收。** 部分着色特性和动画滤波依赖 CPU。GPU 的实际支持取决于驱动、场景和编译选项。NVIDIA 数据测于 Linux 上的 RTX PRO 6000，Windows 只做过编译检查，GeForce 暂无本轮实测。常驻服务支持 macOS 和 Linux。
+- **按目标设备验收。** 部分着色特性和动画滤波依赖 CPU。GPU 的实际支持取决于驱动、场景和编译选项。NVIDIA 性能表使用 Linux 上的 RTX PRO 6000 数据。GeForce RTX 5090 Laptop GPU 也已通过 [Windows 真机冒烟测试](docs/NVIDIA.md#windows)。常驻服务支持 macOS 和 Linux。
 - **关键镜头要复核。** 运动中的玻璃仍可能出现零星亮点。原生 IK 实现了 Blender 传统解算器的部分控制项。复杂绑定和必须严格匹配的材质应在 Blender 里确认。
 
 ## 给 Agent 和脚本的参考
