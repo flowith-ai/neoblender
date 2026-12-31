@@ -148,6 +148,9 @@ NB_COLD bool partner_at(uint32_t source, float3 p, uint32_t &tri, float &u, floa
     }
     return false;
 }
+// Reconstruct on the intersected triangle. With a distant origin, o + d*t
+// can lose more than offset_ray moves a near-zero coordinate, starting
+// shadow and continuation rays inside the surface (e.g. Relay's ticks).
 NB_INLINE float3 tri_point(uint32_t tri, float u, float v) {
     const NbTriV &tv = TRIV(tri);
     return v3(tv.v0) + v3(tv.e1) * u + v3(tv.e2) * v;
@@ -339,7 +342,7 @@ NB_INLINE float3 ensure_valid_specular_reflection(float3 ng, float3 i, float3 n)
     return safe_normalize(x * nx + ng * nz);
 }
 // Ray Tracing Gems ch. 6: robust origin offset along the (ray-side) geometric normal.
-NB_INLINE float3 offset_ray(float3 p, float3 n) {
+NB_INLINE float3 offset_ray(float3 p, float3 n, float min_offset) {
     const float origin = 1.0f / 32.0f;
     const float float_scale = 1.0f / 65536.0f;
     const float int_scale = 256.0f;
@@ -347,9 +350,12 @@ NB_INLINE float3 offset_ray(float3 p, float3 n) {
     float pix = __int_as_float(__float_as_int(p.x) + ((p.x < 0.0f) ? -ox : ox));
     float piy = __int_as_float(__float_as_int(p.y) + ((p.y < 0.0f) ? -oy : oy));
     float piz = __int_as_float(__float_as_int(p.z) + ((p.z < 0.0f) ? -oz : oz));
-    return f3(fabsf(p.x) < origin ? p.x + float_scale * n.x : pix,
-              fabsf(p.y) < origin ? p.y + float_scale * n.y : piy,
-              fabsf(p.z) < origin ? p.z + float_scale * n.z : piz);
+    const float3 q = f3(fabsf(p.x) < origin ? p.x + float_scale * n.x : pix,
+                        fabsf(p.y) < origin ? p.y + float_scale * n.y : piy,
+                        fabsf(p.z) < origin ? p.z + float_scale * n.z : piz);
+    // The coordinate-based push alone can be too small for a large face
+    // near a coordinate plane. Exact contact continuations bypass this.
+    return dot(q - p, n) < min_offset ? p + n * min_offset : q;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1888,9 +1894,8 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
 
     const NbTriG &tri = TRI(h.tri);
     const NbMatG &m = MAT(tri.mat);
-    // A face of a coincident pair takes its exact surface point, so both faces see the same event.
     const uint32_t cflag = CONTACT_FLAG(h.tri);
-    float3 p = cflag == 2u ? tri_point(h.tri, h.u, h.v) : o + d * h.t;
+    const float3 p = tri_point(h.tri, h.u, h.v);
     st.path_len += h.t;
     float3 wi = -d;
     float3 gn = v3(tri.gn);
@@ -1913,7 +1918,7 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
                         st.skip_tri = h.tri | CONTACT_SOURCE_BIT | EXACT_SURFACE_BIT |
                                       (source_in_alpha_as(h.tri) ? SOURCE_ALPHA_BIT : 0u);
                     } else {
-                        st.o = offset_ray(p, dot(ng, d) >= 0.0f ? ng : -ng);
+                        st.o = offset_ray(p, dot(ng, d) >= 0.0f ? ng : -ng, tri.gn[3]);
                         if (st.camera_ray) {
                             float advance = dot(st.o - p, d);
                             st.path_len += advance;
@@ -1975,10 +1980,10 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
                 st.mis_pdf = 0.0f;
                 st.mis_distance = 0.0f;
                 st.bounce += 1;
-                st.o = offset_ray(p, dot(ng, wo) >= 0.0f ? ng : -ng);
+                st.o = offset_ray(p, dot(ng, wo) >= 0.0f ? ng : -ng, tri.gn[3]);
             } else {
                 st.tp *= base;
-                st.o = offset_ray(p, dot(ng, d) >= 0.0f ? ng : -ng);
+                st.o = offset_ray(p, dot(ng, d) >= 0.0f ? ng : -ng, tri.gn[3]);
                 st.mis_distance += h.t;
                 if (st.camera_ray) {
                     float advance = dot(st.o - p, d);
@@ -2061,7 +2066,7 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
                     float3 tr_med = has_vol ? (isfinite(ls.dist) ? exp3(-sigma_t * ls.dist) : f3(0.0f)) : f3(1.0f);
                     if (maxc(tr_med) > 1e-6f) {
                         float w = ls.mis && !direct_only ? power_heuristic(ls.pdf, fe.w) : 1.0f;
-                        ss.o = offset_ray(p, dot(ng, ls.dir) >= 0.0f ? ng : -ng);
+                        ss.o = offset_ray(p, dot(ng, ls.dir) >= 0.0f ? ng : -ng, tri.gn[3]);
                         ss.p = p;
                         ss.d = ls.dir;
                         ss.tmax = isfinite(ls.dist) ? ls.dist * (1.0f - 1e-4f) : NB_INF;
@@ -2100,10 +2105,10 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
         st.skip_tri = h.tri | CONTACT_SOURCE_BIT | EXACT_SURFACE_BIT | (source_in_alpha_as(h.tri) ? SOURCE_ALPHA_BIT : 0u);
     } else if (cflag == 1u && m.p1[2] > WEIGHT_CUTOFF && h.tri <= SURFACE_TRI_MASK &&
                fminf(1.0f - h.u - h.v, fminf(h.u, h.v)) > 2e-7f) {
-        st.o = tri_point(h.tri, h.u, h.v);
+        st.o = p;
         st.skip_tri = h.tri | EXACT_SURFACE_BIT | (source_in_alpha_as(h.tri) ? SOURCE_ALPHA_BIT : 0u);
     } else {
-        st.o = offset_ray(p, dot(ng, wo) >= 0.0f ? ng : -ng);
+        st.o = offset_ray(p, dot(ng, wo) >= 0.0f ? ng : -ng, tri.gn[3]);
     }
     st.d = wo;
     st.mis_distance = 0.0f;

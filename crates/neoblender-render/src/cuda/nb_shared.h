@@ -69,7 +69,7 @@ typedef struct NbTexMat { uint32_t ids0[4], ids1[4]; float factors[4]; } NbTexMa
 typedef struct NbTexTri { float a[4], b[4], c[4]; } NbTexTri;
 
 typedef struct NbAlias { float prob; uint32_t alias; } NbAlias;
-// gn = geometric normal; n0..n2 = shading normals as IEEE half (x, y, z, 0).
+// gn = geometric normal (xyz), minimum normal offset (w); n0..n2 = shading normals as IEEE half (x, y, z, 0).
 typedef struct NbTriG { float gn[4]; uint16_t n0[4], n1[4], n2[4]; uint32_t mat, obj; } NbTriG;
 typedef struct NbTriV { float v0[4], e1[4], e2[4]; } NbTriV;
 // base = (rgb, roughness); p1 = (metallic, ior, transmission, coat); p2 = (coat_rough, transparency, bump_strength,

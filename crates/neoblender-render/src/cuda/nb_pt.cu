@@ -264,7 +264,7 @@ NB_INLINE void specular_guide(float3 o, float3 d, float3 &alb, float3 &normal) {
             const NbTriG &tri = TRI(h.tri);
             const NbMatG &m = MAT(tri.mat);
             const uint32_t cflag = CONTACT_FLAG(h.tri);
-            const float3 p = cflag == 2u ? tri_point(h.tri, h.u, h.v) : o + d * h.t;
+            const float3 p = tri_point(h.tri, h.u, h.v);
             const uint32_t src_bit = source_in_alpha_as(h.tri) ? SOURCE_ALPHA_BIT : 0u;
             float a_pass = 0.0f;
             if (FC_HAS_TRANSPARENT) a_pass = clampf(FC_HAS_TEXTURE ? texture_alpha(h.tri, h.u, h.v) : m.p2[1], 0.0f, 1.0f);
@@ -331,7 +331,8 @@ NB_INLINE void specular_guide(float3 o, float3 d, float3 &alb, float3 &normal) {
                             if (dot(ng, rr) < 0.0f) {
                                 const float3 r_tp = next_tp * pr;
                                 if (maxc(r_tp) >= 0.01f && sp < 6u) {
-                                    const float3 ro = use_exact ? p : offset_ray(p, dot(ng, refl) >= 0.0f ? ng : -ng);
+                                    const float3 ro =
+                                        use_exact ? p : offset_ray(p, dot(ng, refl) >= 0.0f ? ng : -ng, tri.gn[3]);
                                     stack[sp++] = {ro, refl, r_tp, nskip, step + 1u};
                                 }
                                 next_d = rr;
@@ -341,7 +342,7 @@ NB_INLINE void specular_guide(float3 o, float3 d, float3 &alb, float3 &normal) {
                         }
                     }
                     if (follow) {
-                        o = use_exact ? p : offset_ray(p, dot(ng, next_d) >= 0.0f ? ng : -ng);
+                        o = use_exact ? p : offset_ray(p, dot(ng, next_d) >= 0.0f ? ng : -ng, tri.gn[3]);
                         d = next_d;
                         tp = cont_tp;
                         skip = nskip;

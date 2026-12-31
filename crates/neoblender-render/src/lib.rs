@@ -1409,6 +1409,56 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// A thin, uniformly illuminated panel viewed from hundreds of scene units
+    /// away. Reconstructing z as origin.z + t * direction.z can put the shadow
+    /// ray inside the panel, even after the normal offset (Relay's meter ticks).
+    /// At grazing incidence a large face also needs an extent-aware offset.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_distant_camera_does_not_self_shadow_thin_panel() {
+        if !crate::cuda_pt::available() {
+            return;
+        }
+        let mut scene = build_rich_test_scene();
+        scene.objects.retain(|_, obj| obj.id == "ground");
+        scene.meshes.insert("floor".into(), make_box_mesh(1200., 1200., 0.12));
+        scene.objects.get_mut("ground").unwrap().transform.translation = [0., 0., 0.05];
+        scene
+            .materials
+            .insert("floor_mat".into(), Material::preset("matte_white"));
+        scene.environment.strength = 0.;
+        scene.lights.retain(|l| l.id == "sun");
+        scene.cameras[0].position = [12., -445., 265.];
+        scene.cameras[0].target = [0., 0., 0.11];
+        scene.cameras[0].lens_mm = 80.;
+        for direction in [[-0.4, 0.5, -1.], [1.75, 0.7, -1.]] {
+            scene.lights[0].kind = LightKind::Sun {
+                direction,
+                angle_deg: 2.,
+            };
+            let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+            let mut opts = PathTraceOptions {
+                width: 96,
+                height: 48,
+                samples: 16,
+                denoise: false,
+                seed: 42,
+                device: RenderDevice::Cpu,
+                ..Default::default()
+            };
+            let cpu = render_pathtrace(&scene, &frame, &opts);
+            opts.device = RenderDevice::Gpu;
+            let (gpu, stats) = render_pathtrace_gpu_only(&scene, &frame, &opts).expect("OptiX render");
+            assert_eq!(stats.device, "optix");
+            let mean = |image: &ImageBuffer| {
+                image.rgba.chunks_exact(4).map(|p| p[1] as f64).sum::<f64>() / (opts.width * opts.height) as f64
+            };
+            let (a, b) = (mean(&cpu), mean(&gpu));
+            eprintln!("lit panel {direction:?}: CPU {a:.2}, OptiX {b:.2}");
+            assert!(a > 50. && (a - b).abs() < 2., "lit panel: CPU {a:.2}, OptiX {b:.2}");
+        }
+    }
+
     /// In a dark world these two highlights can only come from the finite
     /// emitter. At low spp the direct proposal alone misses the mirror peak.
     #[cfg(feature = "cuda")]

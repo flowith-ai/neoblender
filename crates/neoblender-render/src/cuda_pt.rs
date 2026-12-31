@@ -572,8 +572,13 @@ fn light_g(l: &crate::pathtracer::AnalyticLight) -> LightG {
 }
 
 fn tri_g(t: &crate::bvh::PackedTri) -> TriG {
+    // A shadow ray can hit its own large triangle even when the hit
+    // coordinate is exactly zero. Budget three float epsilons at the
+    // triangle's scale for reconstruction and traversal. Refit packs the
+    // same record, so the bound tracks moving and rescaled geometry.
+    let extent = t.e1.iter().chain(&t.e2).fold(0.0_f32, |m, v| m.max(v.abs()));
     TriG {
-        gn: v4(t.geo_n, 0.0),
+        gn: v4(t.geo_n, 3.0 * f32::EPSILON * extent),
         n0: h4(t.n0),
         n1: h4(t.n1),
         n2: h4(t.n2),
