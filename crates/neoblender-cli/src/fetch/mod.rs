@@ -119,7 +119,7 @@ pub fn download(url: &str, kind: Kind, dir: &Path, opts: &Options) -> Result<Dow
 /// resolver, so the whole flow runs without the network.
 pub(crate) enum Network {
     System,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Fake {
         curl: PathBuf,
         resolve: fn(&str) -> Vec<std::net::IpAddr>,
@@ -147,7 +147,7 @@ pub(crate) fn download_with(
     let plan = save::check_folder(dir)?;
     let curl = match net {
         Network::System => transfer::find_curl()?,
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         Network::Fake { curl, .. } => curl.clone(),
     };
 
@@ -158,7 +158,7 @@ pub(crate) fn download_with(
         let remaining = limits.deadline.saturating_duration_since(Instant::now());
         let addrs = match net {
             Network::System => addr::resolve_checked(&current.host, current.port, remaining.min(limits.stall))?,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Network::Fake { resolve, .. } => match current.host.ip() {
                 Some(ip) => vec![ip],
                 None => addr::check_answers(&current.host.to_string(), &resolve(&current.host.to_string()))?,
