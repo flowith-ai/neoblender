@@ -110,7 +110,13 @@ const r=new THREE.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});r.s
 const s=new THREE.Scene();s.background=new THREE.Color(0x242932);
 const ktx=new KTX2Loader().setTranscoderPath('./three/addons/libs/basis/').detectSupport(r);
 const loader=new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).setKTX2Loader(ktx);const g=await loader.loadAsync('./scene.glb');s.add(g.scene);
-if(${hasEnv}){const tex=await new HDRLoader().loadAsync('./environment.hdr');tex.mapping=THREE.EquirectangularReflectionMapping;s.environment=tex;}
+if(${hasEnv}){
+ const tex=await new HDRLoader().loadAsync('./environment.hdr');
+ tex.mapping=THREE.EquirectangularReflectionMapping;
+ s.environment=tex;
+ // three r185 HDRLoader divides the RGBE mantissas by 255. Radiance uses 256.
+ s.environmentIntensity=255/256;
+}
 else{s.add(new THREE.HemisphereLight(0xffffff,0x555b66,1.5));}
 const box=new THREE.Box3().setFromObject(g.scene), center=box.getCenter(new THREE.Vector3()), d=Math.max(.01,box.getSize(new THREE.Vector3()).length());
 let importedCamera=null;g.scene.traverse(o=>{if(o.isCamera&&!importedCamera)importedCamera=o;});
