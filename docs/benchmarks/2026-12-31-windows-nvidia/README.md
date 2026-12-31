@@ -2,6 +2,8 @@
 
 [中文](README.zh-CN.md) · [Build on Windows](../../NVIDIA.md#windows) · [Blackwell protocol](../2026-12-28-nvidia/README.md)
 
+> **Historical baseline d7b5a302.** All numbers on this page predate the fix for false self-shadowing on the Relay deck and meter. See the [root cause, new paired measurements and remaining differences](RELAY.md).
+
 At a cap of 64 samples, the warm time through PNG output favored NeoBlender by **4.11× across nine 1080p scenes** and **5.56× across five 4K scenes**. The original six 1080p scenes averaged 4.00×. Equal caps allow different adaptive workloads and different image quality.
 
 Requiring both the PSNR and SSIM of Cycles at 64 samples left **five wins, one slower match and three misses at 1080p**. At 4K there were **two wins, one slower match and two misses**. The last column checks how often the selected cap still passed both metrics with five new pairs of seeds.
