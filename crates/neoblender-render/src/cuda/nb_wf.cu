@@ -30,8 +30,7 @@ NB_INLINE uint32_t warp_append(uint32_t *counter, uint32_t n0, uint32_t n1) {
 
 // Shading of the paths queued for `step` (their closest hits are in wf_hits): radiance into the outputs, NEE
 // shadow rays into the shadow queue of this step, live paths into the next step's queue.
-// Step 0 shades every path of the batch: its camera ray is recomputed (wf_camera_path) and its output record
-// initialised here, so there is no separate camera-ray pass.
+// Step 0 receives the exact camera ray and sampler from the intersection kernel.
 // launch_kernel uses 64 threads. On glass paths keep six blocks resident
 // where possible. Tighter bounds cause spills, especially with volumes.
 extern "C" __global__ void
@@ -59,17 +58,16 @@ wf_shade(uint32_t step) {
         if (i < count) {
             PathState st;
             Sampler s;
-            uint32_t pixel_idx;
             if (step == 0u) {
                 pid = i;
-                wf_camera_path(pid, st, s, pixel_idx);
-                const WfRay r = rays[pid];  // the exact ray __raygen__wf_intersect traced
-                st.o = xyz(r.o_skip);
-                st.d = xyz(r.d_len);
+                const WfRay r = rays[pid];
+                path_init(st, xyz(r.o_skip), xyz(r.d_len));
+                // gen_camera_ray always consumes one next4, including lens and shutter sampling.
+                s = Sampler{__float_as_uint(r.o_skip.w), __float_as_uint(r.d_len.w), 1u};
                 st.aov_open = !params.wf_color_only;
             } else {
                 pid = q_in[i];
-                wf_unpack_state(rays[pid], states[pid], st, s, pixel_idx);
+                wf_unpack_state(rays[pid], states[pid], st, s);
             }
             if (st.guard < 64u) {
                 st.guard += 1u;
@@ -101,7 +99,7 @@ wf_shade(uint32_t step) {
                 if (alive) {
                     WfRay r;
                     WfState w;
-                    wf_pack_state(st, s, pixel_idx, r, w);
+                    wf_pack_state(st, s, r, w);
                     rays[pid] = r;
                     states[pid] = w;
                 }
