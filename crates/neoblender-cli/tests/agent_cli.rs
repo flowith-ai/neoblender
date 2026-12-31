@@ -22,6 +22,25 @@ fn run_cli(cli: &mut Command, args: &[&str], should_succeed: bool) -> Value {
     assert_eq!(v["ok"], should_succeed);
     v
 }
+#[cfg(all(windows, feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA build, an OptiX device and NEOBLENDER_BLENDER set to Blender 5.3 for Windows"]
+fn doctor_loads_blender_oidn_without_path_changes() {
+    let blender = std::env::var_os("NEOBLENDER_BLENDER").expect("set NEOBLENDER_BLENDER to blender.exe");
+    assert!(Path::new(&blender).is_file());
+    let mut cmd = Command::new(CLI);
+    // No lookup through the user's PATH or an OIDN override. Blender's DLLs live in blender.shared.
+    for key in ["PATH", "NB_OIDN_LIB", "HB_OIDN_LIB", "NB_OIDN", "HB_OIDN"] {
+        cmd.env_remove(key);
+    }
+    let result = run_cli(&mut cmd, &["doctor", "--json"], true);
+    let env = &result["environment"];
+    assert_eq!(env["gpu"]["backend"], "optix", "{env}");
+    assert_eq!(env["denoisers"]["gpu"], "optix");
+    assert_eq!(env["denoisers"]["oidn_cpu"], "cpu", "{env}");
+    assert_eq!(env["denoisers"]["oidn_gpu"], true, "{env}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn doctor_respects_process_metal_opt_out_even_during_warmup() {

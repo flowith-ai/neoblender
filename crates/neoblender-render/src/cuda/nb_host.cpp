@@ -703,17 +703,16 @@ void oidn_check(const char *what) {
     if (e != 0) fail("OIDN %s: %s (%d)", what, m ? m : "?", e);
 }
 
-bool oidn_load_locked(const char *path, std::string &err) {
+bool oidn_load_locked(void *lib, std::string &err) {
     Oidn &o = g.oidn;
     if (o.tried) {
         err = o.err;
         return o.dev != nullptr;
     }
     o.tried = true;
-    const char *names[] = {path, nullptr};
-    o.lib = path && *path ? load_lib(names) : nullptr;
+    o.lib = lib;
     if (!o.lib) {
-        o.err = std::string("cannot load OIDN from ") + (path ? path : "(no path)");
+        o.err = "missing OIDN library handle";
         err = o.err;
         return false;
     }
@@ -868,7 +867,7 @@ int nbc_prewarm(uint32_t variant, char *err, int errlen) {
     return 0;
 }
 
-int nbc_oidn_load(const char *lib_path, char *err, int errlen) {
+int nbc_oidn_load(void *lib, char *err, int errlen) {
     std::lock_guard<std::mutex> lk(g.mu);
     if (!g.inited || !g.init_err.empty()) {
         set_err(err, errlen, "CUDA backend not initialised");
@@ -877,7 +876,7 @@ int nbc_oidn_load(const char *lib_path, char *err, int errlen) {
     try {
         make_current();
         std::string e;
-        if (!oidn_load_locked(lib_path, e)) {
+        if (!oidn_load_locked(lib, e)) {
             set_err(err, errlen, e);
             return 1;
         }
