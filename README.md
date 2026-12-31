@@ -406,7 +406,7 @@ This earlier gallery used Metal on an M4 Pro. Each caption gives the median of t
 
 - **Use Blender for hands-on work.** NeoBlender has no desktop editor. For sculpting, physics, hair, Geometry Nodes, shape keys, UV editing and complex shader graphs, keep Blender in the workflow.
 - **Run only trusted Python.** The native adapter can run 346 of 363 scripts in the [compatibility corpus](docs/BPY_COMPAT.md). That corpus helped guide development. It covers a slice of the API. Booleans, bevels and smooth normals can differ. Unsupported scripts can fall back to installed Blender unless you pass `--native-only`.
-- **Check the target device.** Some shading features and movie filters require the CPU. GPU support depends on the driver, scene and build. The NVIDIA benchmarks used Linux on an RTX PRO 6000. Windows was compile-checked. GeForce performance remains unmeasured here. The resident daemon runs on macOS and Linux.
+- **Check the target device.** Some shading features and movie filters require the CPU. GPU support depends on the driver, scene and build. The NVIDIA benchmark tables use Linux on an RTX PRO 6000. The [Windows smoke test](docs/NVIDIA.md#windows) also passed on a GeForce RTX 5090 Laptop GPU. The resident daemon runs on macOS and Linux.
 - **Review critical shots.** Glass can still sparkle in motion. The native IK solver covers Blender’s legacy solver with a subset of its controls. Verify complex rigs and exact material matches in Blender.
 
 ## Reference for agents and scripts

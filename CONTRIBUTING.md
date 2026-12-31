@@ -5,9 +5,10 @@ Thank you for your interest in contributing to NeoBlender!
 ## Development Prerequisites
 
 - **Rust** 1.85+ (edition 2021) with `rustfmt` and `clippy` components
-- **macOS (Apple Silicon)** for Metal GPU ray-tracing and Metal NN denoiser development (Linux/Windows run the multi-threaded CPU path tracer and modeling kernel)
+- **macOS (Apple Silicon)** for Metal GPU ray-tracing and Metal NN denoiser development
+- **NVIDIA** on Linux or Windows for OptiX tracing and CUDA shading. See the [build and smoke test guide](docs/NVIDIA.md). The CPU tracer works without a GPU.
 - **Blender 5.2+** *(optional)* for testing `neoblender-bridge` and Cycles parity benchmarks
-- **FFmpeg** *(optional)* for MP4/GIF video export tests
+- **FFmpeg** with libx264 on the executable search path for the renderer library's video export tests
 
 ## Getting Started
 
