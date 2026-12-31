@@ -184,6 +184,8 @@ extern "C" __global__ void __anyhit__radiance() {
 
 extern "C" __global__ void __miss__radiance() { optixSetPayload_0(NO_TRI); }
 
+// The standalone guide program only needs the radiance hit and miss programs.
+#if !defined(NB_GUIDES) || defined(NB_MEGAKERNEL)
 extern "C" __global__ void __anyhit__shadow() {
     uint32_t tri = PRIM_TO_TRI(PP().n_opaque + optixGetPrimitiveIndex());
     if (tri == optixGetPayload_3()) optixIgnoreIntersection();
@@ -206,6 +208,7 @@ extern "C" __global__ void __anyhit__shadow() {
 }
 
 extern "C" __global__ void __miss__shadow() { optixSetPayload_0(1u); }
+#endif
 
 // The ideal-specular guide programs live in their own OptiX module (NB_GUIDES, compiled only for scenes with
 // near-delta glass or mirrors), so the wavefront module holds just the trace programs and compiles fast.

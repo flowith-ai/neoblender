@@ -420,8 +420,10 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     d.miss.module = p.module;
     d.miss.entryFunctionName = "__miss__radiance";
     p.ms_rad = make_pg(d);
-    d.miss.entryFunctionName = "__miss__shadow";
-    p.ms_shadow = make_pg(d);
+    if (kind != PK_GUIDES) {
+        d.miss.entryFunctionName = "__miss__shadow";
+        p.ms_shadow = make_pg(d);
+    }
     d = {};
     d.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
     d.hitgroup.moduleCH = p.module;
@@ -429,16 +431,19 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     d.hitgroup.moduleAH = p.module;
     d.hitgroup.entryFunctionNameAH = "__anyhit__radiance";
     p.hg_rad = make_pg(d);
-    d = {};
-    d.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    d.hitgroup.moduleAH = p.module;
-    d.hitgroup.entryFunctionNameAH = "__anyhit__shadow";
-    p.hg_shadow = make_pg(d);
+    if (kind != PK_GUIDES) {
+        d = {};
+        d.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+        d.hitgroup.moduleAH = p.module;
+        d.hitgroup.entryFunctionNameAH = "__anyhit__shadow";
+        p.hg_shadow = make_pg(d);
+    }
 
     std::vector<OptixProgramGroup> groups;
     for (int i = 0; i < RG_COUNT; i++)
         if (p.rg[i]) groups.push_back(p.rg[i]);
-    for (OptixProgramGroup pg : {p.ms_rad, p.ms_shadow, p.hg_rad, p.hg_shadow}) groups.push_back(pg);
+    for (OptixProgramGroup pg : {p.ms_rad, p.ms_shadow, p.hg_rad, p.hg_shadow})
+        if (pg) groups.push_back(pg);
     OptixPipelineLinkOptions plo = {};
     plo.maxTraceDepth = 1;
     char log[4096];
@@ -460,11 +465,14 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     }
     SbtRecord ms[2], hg[2];
     OX(optixSbtRecordPackHeader(p.ms_rad, &ms[0]));
-    OX(optixSbtRecordPackHeader(p.ms_shadow, &ms[1]));
     OX(optixSbtRecordPackHeader(p.hg_rad, &hg[0]));
-    OX(optixSbtRecordPackHeader(p.hg_shadow, &hg[1]));
-    upload(p.sbt_miss, ms, sizeof ms, g.stream);
-    upload(p.sbt_hit, hg, sizeof hg, g.stream);
+    if (p.ms_shadow) {
+        OX(optixSbtRecordPackHeader(p.ms_shadow, &ms[1]));
+        OX(optixSbtRecordPackHeader(p.hg_shadow, &hg[1]));
+    }
+    const size_t bytes = (p.ms_shadow ? 2 : 1) * sizeof(SbtRecord);
+    upload(p.sbt_miss, ms, bytes, g.stream);
+    upload(p.sbt_hit, hg, bytes, g.stream);
     CK(cu.cuStreamSynchronize(g.stream));
     p.ok = true;
     lap(kind == PK_MEGAKERNEL ? "pipeline mk" : kind == PK_GUIDES ? "pipeline guides" : "pipeline", variant & 15);
@@ -476,10 +484,10 @@ OptixShaderBindingTable sbt_for(Pipeline &p, Raygen rg) {
     sbt.raygenRecord = p.sbt_rg[rg].ptr;
     sbt.missRecordBase = p.sbt_miss.ptr;
     sbt.missRecordStrideInBytes = sizeof(SbtRecord);
-    sbt.missRecordCount = 2;
+    sbt.missRecordCount = p.ms_shadow ? 2 : 1;
     sbt.hitgroupRecordBase = p.sbt_hit.ptr;
     sbt.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
-    sbt.hitgroupRecordCount = 2;
+    sbt.hitgroupRecordCount = sbt.missRecordCount;
     return sbt;
 }
 
