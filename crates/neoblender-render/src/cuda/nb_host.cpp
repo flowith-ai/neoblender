@@ -707,15 +707,19 @@ struct OptixWorkspace {
     }
 };
 
-void run_optix_denoiser(unsigned w, unsigned h, OptixWorkspace &work) {
+void ensure_optix_denoiser() {
     Denoiser &d = g.dn;
-    Lap lap;
     if (!d.den) {
         OptixDenoiserOptions o = {};
         o.guideAlbedo = 1;
         o.guideNormal = 1;
         OX(optixDenoiserCreate(g.optix, OPTIX_DENOISER_MODEL_KIND_AOV, &o, &d.den));
     }
+}
+
+void run_optix_denoiser(unsigned w, unsigned h, OptixWorkspace &work) {
+    Denoiser &d = g.dn;
+    Lap lap;
     if (d.w != w || d.h != h) {
         OptixDenoiserSizes sz = {};
         OX(optixDenoiserComputeMemoryResources(d.den, w, h, &sz));
@@ -1328,6 +1332,10 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
         }
         CK(cu.cuEventRecord(g.ev[1], st));
         CK(cu.cuEventRecord(g.ev[2], st));
+        // Create the model while the trace runs and the guide module finishes compiling.
+        // Keep setup and scratch reuse after the guide pass, in stream order.
+        const bool want_dn = rd->finalize && rd->denoiser == 1 && w >= 4 && h >= 4;
+        if (want_dn) ensure_optix_denoiser();
         if (rd->finalize && rd->guides) {
             NbLaunch G = L;
             G.P.sample_start = 0;
@@ -1348,7 +1356,6 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
         out->rgba_ok = 0;
         if (rd->finalize) {
             bool want_oidn = rd->denoiser == 2 && w >= 4 && h >= 4 && g.oidn.dev != nullptr;
-            bool want_dn = rd->denoiser == 1 && w >= 4 && h >= 4;
             unsigned disp = rd->display;
             if (disp == 2 && g.agx_n < 2) disp = 0;
             bool temporal = rd->temporal && disp && out->rgba;
