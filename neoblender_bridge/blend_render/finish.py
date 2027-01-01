@@ -1,6 +1,7 @@
 """Write the independent native Combined film through the project's OCIO settings."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -93,6 +94,10 @@ settings.file_format = "PNG"
 settings.color_mode = "RGBA"
 settings.color_depth = "8"
 scene.render.dither_intensity = 0
+# EOF is cancellation, including when the CLI exits unexpectedly. The
+# parent only signals after all strata and denoising completed.
+if job.get("wait_for_film") and os.read(0, 1) != b"1":
+    raise SystemExit(0)
 images = {}
 primary = info["view_layer"]
 load_layer(folder, primary)
