@@ -12172,8 +12172,10 @@ impl GpuAnimSession {
                         // The regular queue submission is behind the trace.
                         eprintln!("nb: animation NN overlap unavailable ({e}), using the shared Metal queue");
                         pending.wait_trace()?;
-                        let nn =
-                            animation_filter("submission", crate::metal_nn::submit(w as usize, h as usize, &inputs))?;
+                        let nn = animation_filter(
+                            "submission",
+                            crate::metal_nn::submit_video(w as usize, h as usize, &inputs),
+                        )?;
                         let trace_end = pending.cbs.last().map_or(0.0, |cb| cb.GPUEndTime());
                         let (v, gpu_ms, read_ms, _) = animation_filter("completion", nn.wait_profiled(trace_end))?;
                         let mut deferred = pending.finish()?;
@@ -12235,7 +12237,7 @@ impl GpuAnimSession {
             // OIDN pass here, so never report that result as a denoised film.
             Some(animation_filter(
                 "submission",
-                crate::metal_nn::submit(w as usize, h as usize, &inputs),
+                crate::metal_nn::submit_video(w as usize, h as usize, &inputs),
             )?)
         } else {
             None
