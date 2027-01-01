@@ -18,7 +18,7 @@ Models, images and animations for AI agents and pipelines. One Rust CLI with MCP
 </p>
 
 <p align="center"><sub><a href="docs/images/readme/scenes/solstice.nb">Solstice</a> · rendered in NeoBlender at 1600 × 640, 96 spp · no external assets<br>
-<a href="docs/benchmarks/2026-12-31-windows-nvidia/EXR.md">All NVIDIA results</a> · Geometric means include wins only. The turntable missed the quality target at both resolutions.<br>
+<a href="https://github.com/flowith-ai/neoblender/blob/a7017dc5d9f85e69e754e998482b624ecf7c1077/docs/benchmarks/2027-01-01-optix-default/DEFAULT.md">All NVIDIA results</a> · Geometric means cover all matches. Only the original turntable missed at both resolutions.<br>
 <a href="docs/benchmarks/2026-12-28/README.md">M4 Pro tests</a> · GLB export, CPU rendering and peak memory vs Blender 5.3.0. <a href="https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en">Drag to compare three CPU renders</a>.</sub></p>
 
 ## Why NeoBlender
@@ -26,7 +26,7 @@ Models, images and animations for AI agents and pipelines. One Rust CLI with MCP
 - **Building with an agent?** Ask for a five-hole plate. In one call, get a GLB, a dimensioned SVG, four views and a JSON report that confirms the mesh is watertight. [Inspect the actual files](#one-command-four-deliverables).
 - **Exporting a set of models?** Six supported Python scripts produced six GLBs in **58 ms** with one command. Blender took **385 ms** for the same scripts in an open session. [See individual and batch timings](#script-to-glb).
 - **Rendering on a CPU?** The camera below took **18.25 s and 526 MiB** on four threads. Cycles took **28.88 s and 1,082 MiB**. [Zoom into the lens reflections](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en/amber/128/cycles/6/1).
-- **Rendering on NVIDIA?** At matched quality on an RTX 5090 Laptop GPU, the [4K glass scene](docs/benchmarks/2026-12-31-windows-nvidia/EXR.md) took **0.61 seconds** in NeoBlender and **5.93 seconds** in Cycles.
+- **Rendering on NVIDIA?** At matched quality on an RTX 5090 Laptop GPU, the [4K glass scene](https://github.com/flowith-ai/neoblender/blob/a7017dc5d9f85e69e754e998482b624ecf7c1077/docs/benchmarks/2027-01-01-optix-default/DEFAULT.md) took **0.41 seconds** in NeoBlender and **5.90 seconds** in Cycles.
 - **Rendering in a browser?** Four workers brought Relay from 20.44 s to **5.61 s** in Chrome. Creating the pool took another 1.49 s. [Measure your device](https://mpwvuvxihur3fdwn-pg.agentspace.page/#en/relay/800/12/4).
 - **Handing work to an artist?** Export an editable `.blend` through Blender. Keep using Blender for interactive modeling, simulation and complex node graphs.
 

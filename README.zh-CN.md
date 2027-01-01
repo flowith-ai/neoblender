@@ -18,7 +18,7 @@
 </p>
 
 <p align="center"><sub><a href="docs/images/readme/scenes/solstice.nb">《至日》场景源码</a> · NeoBlender 直接渲染 · 1600 × 640 · 96 spp · 无需外部素材<br>
-<a href="docs/benchmarks/2026-12-31-windows-nvidia/EXR.zh-CN.md">NVIDIA 完整结果</a> · 倍速取胜出场景的几何平均。两个分辨率下都只有转台未达标。<br>
+<a href="https://github.com/flowith-ai/neoblender/blob/a7017dc5d9f85e69e754e998482b624ecf7c1077/docs/benchmarks/2027-01-01-optix-default/DEFAULT.zh-CN.md">NVIDIA 完整结果</a> · 倍速取达标场景的几何平均。两个分辨率下都只有原转台未达标。<br>
 <a href="docs/benchmarks/2026-12-28/README.zh-CN.md">M4 Pro 测试</a> · 与 Blender 5.3.0 对比 GLB 导出、CPU 渲染和峰值内存。<a href="https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#zh">拖动分隔线对比 CPU 三景原图</a>。</sub></p>
 
 ## 为什么用 NeoBlender
@@ -26,7 +26,7 @@
 - **想让 Agent 直接交付模型？** 拿五孔板举例，一次调用就能拿到 GLB 模型、标注尺寸的 SVG、四视图和 JSON 报告，还能检查网格是否水密。[看实际文件](#一条命令交付四份结果)
 - **要批量生成模型？** 一条命令运行六个支持的 Python 脚本，导出六份 GLB 的中位耗时为 **58 毫秒**。常驻 Blender 跑完同组脚本需要 **385 毫秒**。[看逐项与批量耗时](#脚本导出-glb)。
 - **用 CPU 出图？** 四线程渲染下方的相机，NeoBlender 用了 **18.25 秒、526 MiB**，Cycles 用了 **28.88 秒、1,082 MiB**。[放大看镜片反光](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#zh/amber/128/cycles/6/1)。
-- **用 NVIDIA 出图？** 在 RTX 5090 Laptop GPU 上，以同等画质渲染 [4K 玻璃](docs/benchmarks/2026-12-31-windows-nvidia/EXR.zh-CN.md)，NeoBlender 用 **0.61 秒**，Cycles 用 **5.93 秒**。
+- **用 NVIDIA 出图？** 在 RTX 5090 Laptop GPU 上，以同等画质渲染 [4K 玻璃](https://github.com/flowith-ai/neoblender/blob/a7017dc5d9f85e69e754e998482b624ecf7c1077/docs/benchmarks/2027-01-01-optix-default/DEFAULT.zh-CN.md)，NeoBlender 用 **0.41 秒**，Cycles 用 **5.90 秒**。
 - **在网页里出图？** 在 Chrome 里用四个工作线程，Relay 从 20.44 秒缩短到 **5.61 秒**，新建线程池另需 1.49 秒。[用自己的电脑实测](https://mpwvuvxihur3fdwn-pg.agentspace.page/#zh/relay/800/12/4)。
 - **成品还要给美术精修？** 借助 Blender 导出可编辑的 `.blend`，然后在 Blender 里继续手工建模、做模拟或搭复杂节点。
 
