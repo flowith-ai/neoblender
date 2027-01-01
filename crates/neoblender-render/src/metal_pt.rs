@@ -9498,12 +9498,10 @@ fn validate_film(acc: &AccPool, npx: usize, fixed: Option<u32>) -> Result<(), St
 }
 
 fn validate_counts(counts: &[[f32; 4]], fixed: Option<u32>) -> Result<(), String> {
-    // Reduce the common case without a branch on every pixel. Locate
-    // the offending pixel only when a film has failed validation.
-    let valid = |p: &[f32; 4]| match fixed {
-        Some(n) => p[3] == n as f32,
-        None => p[3].is_finite() & (p[3] > 0.),
-    };
+    if let Some(samples) = fixed {
+        return check_shutter_counts(counts, samples);
+    }
+    let valid = |p: &[f32; 4]| p[3].is_finite() & (p[3] > 0.);
     if counts.iter().fold(true, |ok, p| ok & valid(p)) {
         return Ok(());
     }
@@ -9525,6 +9523,11 @@ fn incomplete_film_cannot_reach_readback() {
 // Fixed-rate shutter passes store the exact integer sample count in albedo.w.
 // A skipped first dispatch can leave the previous frame there (counts > spp).
 fn check_shutter_counts(albedo: &[[f32; 4]], spp: u32) -> Result<(), String> {
+    // Vectorize the all-good case on every band. Scan for the index only
+    // on failure, preserving the exact per-pixel test and diagnostic.
+    if albedo.iter().fold(true, |ok, a| ok & (a[3] == spp as f32)) {
+        return Ok(());
+    }
     if let Some((i, a)) = albedo.iter().enumerate().find(|(_, a)| a[3] != spp as f32) {
         return Err(format!(
             "shutter pixel {i} accumulated {} samples, expected {spp}",
@@ -11279,15 +11282,15 @@ impl GpuAnimSession {
                     },
                 );
                 enc.endEncoding();
-                before_trace()?;
                 if recover {
                     if !self
                         .movie_film
-                        .submit(&mut cbs, cb, acc_ref, &params, rows, true, None)?
+                        .submit(&mut cbs, cb, acc_ref, &params, rows, true, None, &mut before_trace)?
                     {
                         continue;
                     }
                 } else {
+                    before_trace()?;
                     crate::metal_work::commit(&cb)?;
                     cbs.push(cb);
                 }
@@ -11448,19 +11451,27 @@ impl GpuAnimSession {
                     );
                 }
                 enc.endEncoding();
-                before_trace()?;
                 if recover {
-                    if !self
-                        .movie_film
-                        .submit(&mut cbs, cb, acc_ref, &params, rows, false, replay.as_ref())?
-                    {
+                    if !self.movie_film.submit(
+                        &mut cbs,
+                        cb,
+                        acc_ref,
+                        &params,
+                        rows,
+                        false,
+                        replay.as_ref(),
+                        &mut before_trace,
+                    )? {
                         continue;
                     }
-                } else if history_on && done + params.sample_count >= pass1_spp {
-                    pending_mega_cb = Some(cb);
                 } else {
-                    crate::metal_work::commit(&cb)?;
-                    cbs.push(cb);
+                    before_trace()?;
+                    if history_on && done + params.sample_count >= pass1_spp {
+                        pending_mega_cb = Some(cb);
+                    } else {
+                        crate::metal_work::commit(&cb)?;
+                        cbs.push(cb);
+                    }
                 }
                 done += params.sample_count;
             }

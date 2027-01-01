@@ -68,6 +68,7 @@ impl Film {
         rows: usize,
         wave: bool,
         replay: Option<&Params>,
+        before_trace: impl FnOnce() -> Result<(), String>,
     ) -> Result<bool, TraceFailure> {
         let width = params.width as usize;
         let height = params.height as usize;
@@ -93,6 +94,9 @@ impl Film {
                 }
             }
         }
+        // Only idle film planes were copied above. Let that backup overlap
+        // the independent geometry refit, then fence it before tracing.
+        before_trace()?;
         crate::metal_work::commit(&cb)?;
         cb.waitUntilCompleted();
         let status = completed(&cb);
