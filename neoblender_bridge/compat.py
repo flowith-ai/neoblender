@@ -1198,7 +1198,7 @@ def _optic_value(path,value):
 class CameraData(Animated):
     def __init__(self,name,scene):
         super().__init__(name=name,users=0,kind='CAMERA',lens=50.,lens_unit='MILLIMETERS',sensor_fit='AUTO',
-            sensor_width=36.,type='PERSP',clip_start=.1,clip_end=1000.,dof=CameraDOFSettings(self),tracks={},_scene=scene)
+            sensor_width=36.,sensor_height=24.,type='PERSP',clip_start=.1,clip_end=1000.,dof=CameraDOFSettings(self),tracks={},_scene=scene)
 
     def __setattr__(self,key,value):
         if key=='dof':raise Unsupported('camera dof replacement')
@@ -1223,7 +1223,7 @@ class CameraData(Animated):
             setattr(owner,key,_sample_keys(points,frame,self._curve_views[path].extrapolation=='CONSTANT')[0])
 
     def dump(self):
-        if self.lens_unit!='MILLIMETERS' or self.sensor_fit!='AUTO':raise Unsupported('camera lens unit')
+        if self.lens_unit!='MILLIMETERS' or self.sensor_fit not in ('AUTO','HORIZONTAL','VERTICAL'):raise Unsupported('camera lens unit or fit')
         if self.tracks and self._action._fcurves!=list(self._curve_views.values()):
             raise Unsupported('camera action curve removal or replacement')
         tracks={}

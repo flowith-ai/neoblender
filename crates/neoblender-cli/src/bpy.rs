@@ -683,7 +683,7 @@ fn native(description: Description) -> Result<Native, String> {
                 if include_cameras {
                     let near = num(&obj.data, "clip_start")?;
                     let far = num(&obj.data, "clip_end")?;
-                    if aspect < 1.0 || near <= 0.0 || far <= near {
+                    if aspect <= 0.0 || near <= 0.0 || far <= near {
                         return Err("unsupported source camera projection".into());
                     }
                     camera_specs.insert(obj.name.clone(), [aspect, near, far]);
@@ -700,6 +700,16 @@ fn native(description: Description) -> Result<Native, String> {
                 let d = direction(obj.rotation, [0., 0., -1.]);
                 let up = direction(obj.rotation, [0., 1., 0.]);
                 let sampled = obj.camera_samples.first();
+                let rolled = obj.camera_samples.iter().any(|s| s.rolled);
+                // The IR gate is horizontal. In portrait AUTO, Blender
+                // applies sensor_width to the longer (vertical) side.
+                // Keep the legacy gate for existing unrolled captures.
+                let width = num(&obj.data, "sensor_width")?;
+                let sensor_width_mm = match obj.data["sensor_fit"].as_str() {
+                    Some("VERTICAL") => num(&obj.data, "sensor_height")? * aspect,
+                    Some("AUTO") if include_cameras || rolled => width * aspect.min(1.),
+                    _ => width,
+                };
                 let camera = Camera {
                     id: obj.name,
                     position: sampled.map(|s| s.position).unwrap_or(obj.location),
@@ -708,11 +718,11 @@ fn native(description: Description) -> Result<Native, String> {
                         .unwrap_or_else(|| std::array::from_fn(|i| obj.location[i] + d[i])),
                     up: if sampled.is_some() { [0.0, 0.0, 1.0] } else { up },
                     lens_mm: num(&obj.data, "lens")?,
-                    sensor_width_mm: num(&obj.data, "sensor_width")?,
+                    sensor_width_mm,
                     dof_fstop,
                     dof_focus_dist,
                     auto_frame: None,
-                    up_keys: if obj.camera_samples.iter().any(|s| s.rolled) {
+                    up_keys: if rolled {
                         obj.camera_samples
                             .iter()
                             .map(|s| {
@@ -1621,6 +1631,16 @@ bpy.ops.export_scene.gltf(filepath='o.glb', export_format='GLB'EXTRA)
         assert_eq!(exported.active_camera().up_keys, cam.up_keys);
         assert!(args.iter().any(|a| a == "--include-cameras-glb"));
         assert!(args.iter().any(|a| a == "--blend"));
+        for (fit, expected) in [("AUTO", 28.8), ("HORIZONTAL", 36.), ("VERTICAL", 19.2)] {
+            let portrait = both.replace(
+                "scene.camera=cam",
+                &format!("scene.camera=cam\nscene.render.resolution_x=480\nscene.render.resolution_y=600\ncam.data.sensor_fit='{fit}'"),
+            );
+            let (shot, _) = capture(&portrait).unwrap();
+            let gate = shot.active_camera();
+            assert!((gate.sensor_width_mm - expected).abs() < 1e-6, "{fit}");
+            assert_eq!(gate.up_keys, cam.up_keys);
+        }
     }
 
     #[test]
