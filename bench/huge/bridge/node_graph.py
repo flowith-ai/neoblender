@@ -292,7 +292,11 @@ class Compiler:
             "missing image or animated/UDIM texture",
         )
         space = im.colorspace_settings.name
-        require(space in ("sRGB", "Non-Color", "Linear Rec.709", "Raw"), "image space " + space)
+        if self.project and not space:
+            # Older packed byte images may not have a color space until
+            # Blender reads the first image buffer.
+            _ = im.size[:]
+            space = im.colorspace_settings.name
         w, h, floating = self.image_layout(im)
         if im.source == "FILE" and w == h == 0 and not im.has_data:
             # An unresolved image is a constant in Cycles. Do not discard the
@@ -301,6 +305,7 @@ class Compiler:
             if issue not in self.issues:
                 self.issues.append(issue)
             return self.one if alpha else self.literal((1.0, 0.0, 1.0, 1.0))
+        require(space in ("sRGB", "Non-Color", "Linear Rec.709", "Raw"), f"image space {space!r} on {im.name}")
         # The streaming atlas tracks the total in 16-byte rows. Allow
         # larger packed byte textures within the same per-image allocation.
         packed_bytes = self.project and not floating and os.environ.get("NB_PACK_IMAGES") == "1"
@@ -312,12 +317,19 @@ class Compiler:
         padded = ((count + 255) // 256) * 256
         index, _ = self.image_slot(im, space, w, h, packed, count, padded)
         flags = enum(n.extension, "REPEAT EXTEND MIRROR CLIP")
-        flags += (
-            256
-            if self.instanced and n.interpolation == "Cubic"
-            else 4 * enum(n.interpolation, "Linear Closest")
-        )
-        flags += 8 * enum(n.projection, "FLAT BOX")
+        if self.project and n.interpolation == "Smart":
+            self.issues.append("Smart interpolation uses cubic filtering without OSL derivatives")
+            flags += 256
+        else:
+            flags += (
+                256
+                if self.instanced and n.interpolation == "Cubic"
+                else 4 * enum(n.interpolation, "Linear Closest")
+            )
+        if self.project and n.projection == "SPHERE":
+            uv = self.emit("sphere_uv", [uv])
+        else:
+            flags += 8 * enum(n.projection, "FLAT BOX")
         flags += 16 * alpha
         flags += 32 * int(
             n.outputs["Alpha"].is_linked
@@ -627,6 +639,9 @@ class Compiler:
             if t == "TEX_CHECKER":
                 return self.emit("checker", [uv, scale, get(1), get(2)], color)
             if t == "TEX_NOISE":
+                if self.project and n.noise_dimensions == "3D" and n.noise_type == "RIDGED_MULTIFRACTAL":
+                    return self.emit("ridged", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
+                                                get("Distortion"), get("Offset"), get("Gain")], color)
                 require(n.noise_dimensions == "3D" and n.noise_type == "FBM", "non-3D fBM")
                 return self.emit(
                     "noise",
@@ -634,15 +649,21 @@ class Compiler:
                     color + 2 * int(not n.normalize),
                 )
             if t == "TEX_VORONOI":
+                smooth = self.project and n.feature == "SMOOTH_F1"
                 require(
                     n.voronoi_dimensions == "3D"
-                    and n.feature in ("F1", "F2")
+                    and (n.feature in ("F1", "F2") or smooth)
                     and n.distance == "EUCLIDEAN"
                     and not n.inputs["Detail"].is_linked
                     and not n.inputs["Detail"].default_value
                     and not n.normalize,
                     "unsupported Voronoi feature",
                 )
+                if smooth:
+                    return self.emit(
+                        "smooth_voronoi", [uv, scale, get("Randomness"), get("Smoothness")],
+                        enum(out.name, "Distance Color Position"),
+                    )
                 return self.emit(
                     "voronoi",
                     [uv, scale, get("Randomness")],
@@ -888,7 +909,12 @@ class Compiler:
             args[3:5] = [val("Size"), val("Smooth")]
             multi = int(n.component == "GLOSSY")
         if kind == 8:
-            require(getattr(n, "distribution", "MICROFIBER") == "MICROFIBER", "non-microfiber sheen")
+            distribution = getattr(n, "distribution", "MICROFIBER")
+            require(
+                distribution == "MICROFIBER" or self.project and distribution == "ASHIKHMIN",
+                "unsupported sheen distribution " + distribution,
+            )
+            multi = int(distribution == "ASHIKHMIN")
         if kind >= 11:
             require(
                 not depth and not used("Blackbody Intensity"),

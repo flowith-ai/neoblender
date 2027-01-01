@@ -32,7 +32,7 @@ if workers or req.get("staged"):
 if (
     bpy.ops.wm.open_mainfile(filepath=req["blend"], load_ui=False, use_scripts=False)
     != {"FINISHED"}
-    or bpy.app.autoexec_fail
+    or (bpy.app.autoexec_fail and not req.get("project"))
 ):
     reason = bpy.app.autoexec_fail_message if bpy.app.autoexec_fail else req["blend"]
     raise RuntimeError(f"project load failed (embedded scripts are disabled): {reason}")
@@ -774,7 +774,8 @@ def camera(o):
         0.0005 * c.lens / max(0.00001, dof.aperture_fstop) if dof.use_dof else 0.0
     )
     if project:
-        sky = project.background(sc.world, out)
+        bounds = np.array([min(x), min(y), max(x), max(y)], np.float32)
+        sky = project.background(sc.world, out, (np.array(m.to_3x3(), np.float32), bounds))
     else:
         bg = active(sc.world.node_tree, "OUTPUT_WORLD")
         if bg.type != "BACKGROUND" or bg.inputs[1].is_linked:

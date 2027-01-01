@@ -6,7 +6,12 @@ from contextlib import contextmanager
 
 import bpy
 import numpy as np
-from generated_coords import bind_generated, from_rest, request_rest_positions, volume_coordinates
+from generated_coords import (
+    bind_generated,
+    from_rest,
+    request_rest_positions,
+    volume_coordinates,
+)
 from light_range import emission_profile, lamp_flags, light_strength
 from node_graph import require
 from world import constant, radiance
@@ -34,6 +39,23 @@ def dimensions(render, height):
 def configure(req):
     global layer, default, current_object
     require(bpy.app.version[:2] == (5, 3), f"expected Blender 5.3, found {bpy.app.version_string}")
+    # The CLI always uses --disable-autoexec and use_scripts=False. A
+    # registered Text block may be unrelated to the frame. A blocked
+    # driver, on the other hand, can change the evaluated scene.
+    if bpy.app.autoexec_fail:
+        reason = bpy.app.autoexec_fail_message
+        texts = [t.name for t in bpy.data.texts if t.use_module]
+        owners = [*bpy.data.objects, *bpy.data.node_groups, *bpy.data.materials, *bpy.data.worlds, *bpy.data.scenes]
+        for data in owners:
+            animation = data.animation_data
+            if animation:
+                for curve in animation.drivers:
+                    d = curve.driver
+                    if d.type == "SCRIPTED" and not d.is_simple_expression:
+                        raise ValueError(f"{data.name_full} / {curve.data_path}: disabled script driver {d.expression}")
+        require(reason in {f"Text '{name}'" for name in texts}, f"embedded scripts are disabled: {reason}")
+        for name in texts:
+            notes.add(f"{bpy.context.scene.name} / {name}: registered text script disabled, using saved data")
     for library in bpy.data.libraries:
         require(not library.is_missing, f"missing linked library {library.name_full}: {library.filepath}")
     scene = bpy.context.scene
@@ -129,6 +151,7 @@ def generated(o, mesh, program, points, lo, hi):
 
 def displace(o, mat, points, loops, corners, normals, vertices, mesh, data, stats):
     from displacement import apply
+    from displacement_values import texture
 
     mat = material_slot(mat)
     if mat.displacement_method == "BUMP":
@@ -140,7 +163,7 @@ def displace(o, mat, points, loops, corners, normals, vertices, mesh, data, stat
     node = socket.links[0].from_node
     require(getattr(node, "space", "") == "OBJECT", f"{node.name}: require object-space displacement")
     with context(mat.name_full, node.name):
-        moved = apply(mat, points, loops, corners, normals, np.eye(4), vertices.reshape(-1, 3, 8), mesh, data)
+        moved = apply(mat, points, loops, corners, normals, np.eye(4), vertices.reshape(-1, 3, 8), mesh, data, texture)
     stats["displaced_vertices"] = stats.get("displaced_vertices", 0) + moved["vertices"]
 
 
@@ -173,10 +196,10 @@ def spot_cone(light):
     return cutoff, (1 - cutoff) * light.spot_blend, 0.0
 
 
-def background(world, out):
+def background(world, out, camera):
     global environment
     with context("World", world.name_full if world else "None"):
-        sky, environment = radiance(world, out)
+        sky, environment = radiance(world, out, camera, notes)
         return sky
 
 

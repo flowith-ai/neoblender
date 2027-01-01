@@ -56,11 +56,21 @@ class ProjectSurface(Surface):
         # would change intersections on thin, nested or open surfaces.
         if not surface.is_linked or not volume.is_linked:
             source = surface if surface.is_linked else volume
-            result = self.compile(source.links[0].from_node, mat)
+            # CYCLES may select a different output than the active engine
+            # in the UI. Always compile the node returned for that target.
+            part = 0 if surface.is_linked else 1
+            result = self.compile(source.links[0].from_node, output_view(mat, output, part))
             if volume.is_linked:
                 self._check_medium(output)
             return result
         result = self.compile(surface.links[0].from_node, output_view(mat, output, 0))
+        volume_root = volume.links[0].from_node
+        if volume_root.type.startswith("BSDF_") and not volume_root.mute:
+            # A surface BSDF connected directly to Volume adds no medium.
+            result["node_graph"]["limits"].append(
+                f"{output.name}.Volume / {volume_root.name} ({volume_root.type}): surface BSDF has no volume"
+            )
+            return result
         inside = ProjectSurface(self.out, self.images, self.atlas, self.bindings)
         inside.sources = {}
         medium = inside.compile(volume.links[0].from_node, output_view(mat, output, 1))
@@ -100,11 +110,52 @@ class ProjectSurface(Surface):
                 name = node.layer_name or "__ACTIVE_COLOR__"
             if name:
                 self.sources[name] = f"{node.name} ({node.type})"
+        if not node.mute and node.type == "TEX_COORD" and node.object and out.name == "Object":
+            return self._visit(node, self._object_coordinates, node, shift)
+        if not node.mute and node.type == "VECTOR_ROTATE":
+            return self._visit(node, self._rotation, node, shift)
         if node.type == "TEX_WHITE_NOISE" and node.noise_dimensions == "2D" and not node.mute:
             vector = node.inputs["Vector"]
             uv = self.input(vector, shift) if vector.is_linked else self.coord("Generated", shift)
             return self.emit("white", [uv], 4 + int(out.name == "Color"))
         return self._visit(node, super().output, out, shift)
+
+    def _object_coordinates(self, node, shift):
+        require(not node.from_instancer, "external instancer texture space")
+        # Apply the other object's full inverse (including shear) to the
+        # actual shading position, including the two sampled bump offsets.
+        inv = node.object.matrix_world.inverted()
+        pos = self.coord("Position", shift)
+        axes = [self.emit("vector", [pos, self.literal(row[:3]), self.zero, self.zero], 8) for row in inv[:3]]
+        local = self.emit("combine", axes)
+        return self.emit("vector", [local, self.literal(inv.translation), self.zero, self.zero], 0)
+
+    def _rotation(self, node, shift):
+        def get(key):
+            return self.input(node.inputs[key], shift)
+
+        source, center = get("Vector"), get("Center")
+        axis = node.rotation_type
+        if axis == "EULER_XYZ":
+            return self.emit("rotate", [source, center, get("Rotation"), self.zero], 2 + int(node.invert))
+        if axis == "AXIS_ANGLE":
+            vector = get("Axis")
+        else:
+            vector = self.literal([float(axis == f"{name}_AXIS") for name in "XYZ"])
+        return self.emit("rotate", [source, center, vector, get("Angle")], int(node.invert))
+
+    def shader_link(self, socket, weight, depth):
+        # Blender implicitly converts a color connected to a shader input
+        # into unit-strength emission, including inside Add/Mix Shader.
+        if socket.is_linked and socket.links[0].from_socket.type == "RGBA":
+            require(depth < 24 and len(self.leaves) < 8, "excess emission branches")
+            args = [self.zero] * 28
+            args[0], args[1] = weight, self.input(socket)
+            args[7] = args[24] = self.one
+            self.meta.update(emission=[1.0] * 3, emission_strength=1.0)
+            self.leaves.append([7, 0, args])
+            return
+        return super().shader_link(socket, weight, depth)
 
     def shader(self, node, weight, depth=0):
         return self._visit(node, self._shader, node, weight, depth)

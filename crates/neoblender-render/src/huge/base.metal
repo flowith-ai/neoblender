@@ -1399,6 +1399,21 @@ inline float4 eval_lobe(thread const Lobe &l, float3 wi, float3 wo, bool geo_tra
     if (!NB_COMPACT && l.kind == K_SHEEN) {
         float z = dot(n,wo);
         if (geo_trans || z <= 0.f) return float4(0);
+#ifdef NB_PROJECT_CAPTURE
+        if(l.tint.x>0.f){
+            // Ashikhmin velvet: the normal distribution peaks at grazing
+            // angles. D is exponential in cot^2(theta_h) / sigma^2.
+            float v=dot(n,wi);
+            float3 h=safe_normalize(wi+wo);
+            float nh=dot(n,h),vh=dot(wi,h);
+            if(v<=0.f || vh<=1.e-5f || abs(nh)>=.99999f)return float4(0);
+            float invSin2=1.f/(1.f-nh*nh);
+            float invVariance=1.f/(l.alpha*l.alpha);
+            float d=INV_PI_F*invVariance*invSin2*invSin2*exp(-nh*nh*invSin2*invVariance);
+            float g=saturate(2.f*max(nh/vh,1.e-5f)*min(v,z));
+            return float4(l.weight*(.25f*d*g/v),.5f*INV_PI_F);
+        }
+#endif
         float3 axis = wi - n*dot(wi,n);
         float3 t, b;
         make_frame(n,t,b);
@@ -1882,6 +1897,12 @@ inline bool sample_closure(thread const Ctx &ctx, thread const Closure &c, float
     } else if (l.kind == K_TRANSLUCENT) {
         wo = -to_world(sample_cos_hemisphere(u.y,u.z),t,b,l.n);
         label = L_TRANSMIT;
+#ifdef NB_PROJECT_CAPTURE
+    } else if (!NB_COMPACT && l.kind == K_SHEEN && l.tint.x>0.f) {
+        float phi=TAU_F*u.z;
+        wo=l.n*u.y+sqrt(max(0.f,1.f-u.y*u.y))*(t*cos(phi)+b*sin(phi));
+        label=L_DIFFUSE;
+#endif
     } else if (!NB_COMPACT && l.kind == K_SHEEN) {
         float3 axis = wi - l.n*dot(l.n,wi);
         if (dot(axis,axis) > 1.e-9f) { t = normalize(axis); b = cross(l.n,t); }

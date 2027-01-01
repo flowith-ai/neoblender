@@ -100,7 +100,7 @@ def orient(rgb, angle, gain, limit):
     return pixels
 
 
-def radiance(world, folder):
+def radiance(world, folder, camera=None, notes=None):
     if not world:
         return [0.0, 0.0, 0.0], None
     if not world.node_tree:
@@ -113,6 +113,18 @@ def radiance(world, folder):
     )
     if not output.inputs[0].is_linked:
         return [0.0, 0.0, 0.0], None
+    root = source(output.inputs[0])
+    if root.type == "MIX_SHADER" or (
+        root.type == "BACKGROUND" and getattr(source(root.inputs[0]), "type", None) in {"MIX", "VALTORGB", "TEX_SKY"}
+    ):
+        from directional_world import WorldGraph
+
+        graph = WorldGraph(camera)
+        result = graph.export(output.inputs[0], folder)
+        if notes is not None:
+            for node in graph.textures:
+                notes.add(f"World / {world.name_full} / {node}: sampled to a 2048 x 1024 radiance map")
+        return result
     bg = _link(output.inputs[0], "BACKGROUND")
     require(
         not bg.inputs[1].is_linked, f"{bg.name}.Strength: linked {getattr(source(bg.inputs[1]), 'name', '')}"
@@ -129,17 +141,17 @@ def radiance(world, folder):
     require(
         im
         and im.source == "FILE"
-        and im.is_float
-        and im.colorspace_settings.name == "Linear Rec.709"
+        and im.colorspace_settings.name in {"Linear Rec.709", "Raw", "Non-Color", "sRGB"}
         and tex.projection == "EQUIRECTANGULAR"
         and tex.interpolation == "Linear",
-        f"{tex.name}: expected a linear Rec.709 equirectangular HDR image",
+        f"{tex.name}: expected a linear, non-color or sRGB equirectangular image with linear interpolation",
     )
     width, height = im.size
     require(0 < width * height <= 8388608, f"{tex.name}: missing or oversized {im.name}")
-    rgba = np.empty((height, width, 4), np.float32)
-    im.pixels.foreach_get(rgba.ravel())
-    pixels = orient(rgba[:, :, :3], rotation(tex), gain, limit)
+    from directional_world import read_image
+
+    rgb = read_image(im)
+    pixels = orient(rgb, rotation(tex), gain, limit)
     require(np.isfinite(pixels).all(), f"{tex.name}: nonfinite radiance")
     pixels.astype("<f4", copy=False).tofile(folder / "world.rgb")
     return [0.0, 0.0, 0.0], [width, height]

@@ -105,10 +105,12 @@ mod metal {
         "bench/integrated/compat/compat_math.py",
         "neoblender_bridge/blend_render/project_capture.py",
         "neoblender_bridge/blend_render/finish.py",
+        "neoblender_bridge/blend_render/displacement_values.py",
         "neoblender_bridge/blend_render/surfaces.py",
         "neoblender_bridge/blend_render/generated_coords.py",
         "neoblender_bridge/blend_render/light_range.py",
         "neoblender_bridge/blend_render/world.py",
+        "neoblender_bridge/blend_render/directional_world.py",
         "neoblender_bridge/blend_render/hosek.py",
         "neoblender_bridge/blend_render/hosek_xyz.csv",
     ];
