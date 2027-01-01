@@ -1,5 +1,7 @@
 # Render a Blender project
 
+On Windows, see the [NVIDIA OptiX preview](blend-optix.md) for setup, diagnostics and limitations.
+
 On a Mac with Metal ray tracing and Blender 5.3, run
 
 ```sh
