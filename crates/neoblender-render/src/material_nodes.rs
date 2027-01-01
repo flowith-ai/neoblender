@@ -460,7 +460,7 @@ impl Program {
                 43 => mode == 0 && payload == 11,
                 44 | 49..=51 => mode <= 1 && payload == 0,
                 48 | 52 => mode <= 3 && payload == 0,
-                53 => mode < 16 && payload == 0,
+                53 => (mode < 16 || matches!(mode, 16 | 20 | 24 | 28)) && payload == 0,
                 45 => matches!(mode, 0..=2 | 4..=6) && payload == 0,
                 46 => mode <= 3 && payload == 0,
                 47 => mode == 0 && payload == 0,

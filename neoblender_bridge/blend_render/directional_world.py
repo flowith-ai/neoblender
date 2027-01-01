@@ -39,6 +39,7 @@ class WorldGraph:
         self.textures = set()
         self.issues = set()
         self.skies = {}
+        self.procedural = False
         self.ortho = ortho
         self.separate = self.screen = self.check_only = self.primary = False
         self.uv = None
@@ -121,6 +122,10 @@ class WorldGraph:
             from material_inputs import blackbody
 
             return np.asarray(blackbody(read(0)), np.float32)
+        if t == "MIX" and node.data_type == "FLOAT":
+            f = np.clip(read(0), 0, 1) if node.clamp_factor else read(0)
+            v = read(2) * (1 - f) + read(3) * f
+            return np.clip(v, 0, 1) if node.clamp_result else v
         if t == "ADD_SHADER":
             return read(0) + read(1)
         if t == "BACKGROUND":
@@ -183,6 +188,8 @@ class WorldGraph:
             require(not fragments.strict, f"{label}: stochastic world input")
             self.issues.add(f"{label}: using mean white noise, background grain and edge softness may differ")
             return np.full(3, 0.5, np.float32) if output.name == "Color" else np.float32(0.5)
+        if t == "NEW_GEOMETRY" and output.name == "Position":
+            return self.direction
         if t == "NEW_GEOMETRY" and output.name == "Incoming":
             return -self.direction
         if (
@@ -244,7 +251,7 @@ class WorldGraph:
             return (read(0) * read(3)) @ matrix.T + loc
         if (
             t == "TEX_NOISE"
-            and output.type == "VALUE"
+            and output.type in {"RGBA", "VALUE"}
             and node.noise_dimensions == "3D"
             and node.noise_type == "FBM"
         ):
@@ -253,9 +260,15 @@ class WorldGraph:
             controls = ("Scale", "Detail", "Roughness", "Lacunarity", "Distortion")
             require(not any(node.inputs[k].is_linked for k in controls), f"{label}: linked noise controls")
             points = read(0) if node.inputs[0].is_linked else self.direction
-            return noise(points.reshape(-1, 3), *(read(k) for k in controls), node.normalize).reshape(
-                points.shape[:-1]
-            )
+            self.procedural = True
+            args = [read(k) for k in controls]
+
+            def channel(seed):
+                return noise(points.reshape(-1, 3), *args, node.normalize, seed).reshape(points.shape[:-1])
+
+            if output.type == "VALUE":
+                return channel(None)
+            return np.stack([channel(seed) for seed in (None, 3, 4)], axis=-1)
         if t == "TEX_SKY":
             direction = unit(read(0)) if node.inputs[0].is_linked else self.direction
             if node.sky_type not in {
@@ -356,7 +369,9 @@ class WorldGraph:
 
     def export_map(self, socket, path, screen):
         # Constant branches (often a flat camera background) need one texel.
-        width, height = 2048, 1024
+        width, height = (512, 256) if self.procedural and not self.skies else (2048, 1024)
+        if width == 512:
+            self.issues.add("procedural world noise resampled at 512 x 256, fine lighting detail can differ")
         with path.open("wb") as data:
             for start in range(0, height, 64):
                 self.cache = {}

@@ -52,6 +52,8 @@ def animated_shader(owner, *, world=False):
                 and any(s.is_linked and s.name in {"Camera", "Window"} for s in node.outputs)
             ):
                 return True
+            if node.type == "VECT_TRANSFORM" and "CAMERA" in {node.convert_from, node.convert_to}:
+                return True
             if node.type == "TEX_COORD" and node.object:
                 return True
     return False

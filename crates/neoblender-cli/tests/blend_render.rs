@@ -166,6 +166,32 @@ fn check_geometry(dir: &Path) {
         assert!(n > 350. && n < 650., "{n} pixels");
         assert!((x / n - 128. - sign * 41.57).abs() < 1. && (y / n - 96. - sign * 24.).abs() < 1.);
     }
+    let repeat = invoke(
+        dir,
+        &[
+            "repeat.blend",
+            "--samples",
+            "2",
+            "--no-denoise",
+            "--strict",
+            "--out",
+            "repeat.png",
+        ],
+        true,
+    );
+    assert!(!repeat["warnings"].to_string().contains("approximating"));
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("repeat.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut bytes).unwrap();
+    // 3 additions of 0.25 in linear green encode to 225 in Standard.
+    let green = bytes
+        .chunks_exact(4)
+        .filter(|p| p[0] == 0 && (223..=227).contains(&p[1]) && p[2] == 0)
+        .count();
+    assert!(green > 300, "repeat result covered {green} pixels");
+
     let error = invoke(dir, &["unsupported.blend", "--strict", "--out", "bad.png"], false);
     for part in ["Green nodes", "Green nodes material", "Hybrid field", "TEX_NOISE"] {
         assert!(error["error"]["message"].as_str().unwrap().contains(part), "{error}");
@@ -256,6 +282,36 @@ fn material_mask_gates_a_second_native_layer() {
 #[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
 fn extra_pass_is_named_and_the_compositor_is_skipped() {
     let dir = fixture("pass");
+    let passes = invoke(
+        &dir,
+        &[
+            "channels.blend",
+            "--samples",
+            "4",
+            "--strict",
+            "--no-denoise",
+            "--out",
+            "channels.png",
+        ],
+        true,
+    );
+    let meta = &passes["artifacts"][0]["details"];
+    assert_eq!(
+        meta["pass_plan"]["Markers"]["passes"],
+        serde_json::json!(["Depth", "Mist", "Normal"])
+    );
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("channels.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut bytes).unwrap();
+    assert_eq!(&bytes[..3], &[255, 255, 0]);
+    let marked = bytes
+        .chunks_exact(4)
+        .filter(|p| p[0] == 255 && (170..=210).contains(&p[1]) && p[2] > 20)
+        .count();
+    assert!(marked > 600, "camera passes covered {marked} pixels");
+
     let alpha = invoke(
         &dir,
         &[

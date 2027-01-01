@@ -133,8 +133,60 @@ class ProjectSurface(Surface):
                 raise
             return fragments.substitute(self, socket, shift, error)
 
+    def _repeat(self, out, shift):
+        # Unroll a bounded, statically sized zone into the ordinary
+        # forward-only VM. Each iteration reads the whole previous tuple.
+        # The VM has no jump instruction or runtime loop counter.
+        end = out.node
+        # Complex charts reused by bump offsets can overflow the register
+        # budget. A UV-only field can take the isolated chart bake instead.
+        if not fragments.strict and not self.groups and fragments.uv_field(out):
+            raise Unsupported("UV repeat field")
+        start = next((n for n in end.id_data.nodes if getattr(n, "paired_output", None) == end), None)
+        require(start is not None, "missing Repeat Input")
+        count = self.ops[self.input(start.inputs["Iterations"], shift)]
+        require(count[0] == "constant", "varying repeat count")
+        n = int(count[3][0][0])
+        budget = getattr(self, "repeat_budget", 256)
+        require(0 <= n <= min(64, budget), "repeat count outside unroll budget")
+        fields = {s.identifier: s for s in end.inputs if s.identifier.startswith("Item_")}
+        inputs = {s.identifier: s for s in start.inputs}
+        require(
+            fields and all(k in inputs and s.type in {"VALUE", "RGBA", "VECTOR"} for k, s in fields.items()),
+            "unsupported repeat state",
+        )
+        if not hasattr(self, "repeat_stack"):
+            self.repeat_stack = {}
+        require(start not in self.repeat_stack and len(self.repeat_stack) < 4, "nested repeat depth")
+        outer = self.seen
+        state = {k: self.input(inputs[k], shift) for k in fields}
+        try:
+            for iteration in range(n):
+                self.repeat_budget = getattr(self, "repeat_budget", 256) - 1
+                require(self.repeat_budget >= 0, "nested repeat budget")
+                self.seen = {}
+                self.repeat_stack[start] = dict(state, Iteration=self.literal(iteration))
+                state = {k: self.input(s, shift) for k, s in fields.items()}
+        finally:
+            self.seen = outer
+            self.repeat_stack.pop(start, None)
+        for pin in end.outputs:
+            if pin.identifier in state:
+                key = (
+                    pin.as_pointer(),
+                    shift,
+                    self.bump_width if shift else None,
+                    tuple(g.as_pointer() for g in self.groups),
+                )
+                outer[key] = state[pin.identifier]
+        return state[out.identifier]
+
     def output(self, out, shift):
         node = out.node
+        if not node.mute and node.type == "REPEAT_INPUT" and node in getattr(self, "repeat_stack", {}):
+            return self.repeat_stack[node][out.identifier]
+        if not node.mute and node.type == "REPEAT_OUTPUT":
+            return self._visit(node, self._repeat, out, shift)
         if not node.mute:
             name = ""
             if node.type in {"NORMAL_MAP", "TANGENT", "UVMAP"}:
@@ -153,6 +205,12 @@ class ProjectSurface(Surface):
             )
         if not node.mute and node.type == "TEX_COORD" and node.object and out.name == "Object":
             return self._visit(node, self._object_coordinates, node, shift)
+        if (
+            not node.mute
+            and node.type == "VECT_TRANSFORM"
+            and {node.convert_from, node.convert_to} == {"CAMERA", "WORLD"}
+        ):
+            return self._visit(node, self._camera_space, node, shift)
         if not node.mute and node.type == "VECTOR_ROTATE":
             return self._visit(node, self._rotation, node, shift)
         if node.type == "TEX_WHITE_NOISE" and node.noise_dimensions == "2D" and not node.mute:
@@ -170,6 +228,31 @@ class ProjectSurface(Surface):
         axes = [self.emit("vector", [pos, self.literal(row[:3]), self.zero, self.zero], 8) for row in inv[:3]]
         local = self.emit("combine", axes)
         return self.emit("vector", [local, self.literal(inv.translation), self.zero, self.zero], 0)
+
+    def _camera_space(self, node, shift):
+        from mathutils import Matrix
+        from project_capture import render_camera
+
+        # Blender camera space has +Z pointing into the scene.
+        matrix = render_camera.matrix_world.normalized() @ Matrix.Diagonal((1, 1, -1, 1))
+        if node.convert_from == "WORLD":
+            matrix = matrix.inverted_safe()
+        normal = node.vector_type == "NORMAL"
+        if normal:
+            matrix = matrix.to_3x3().inverted_safe().transposed()
+        src = self.input(node.inputs[0], shift)
+        result = self.emit(
+            "combine",
+            [
+                self.emit("vector", [src, self.literal(row[:3]), self.zero, self.zero], 8)
+                for row in matrix[:3]
+            ],
+        )
+        if normal:
+            return self.emit("vector", [result, self.zero, self.zero, self.zero], 12)
+        if node.vector_type == "POINT":
+            return self.emit("vector", [result, self.literal(matrix.translation), self.zero, self.zero], 0)
+        return result
 
     def _rotation(self, node, shift):
         def get(key):
@@ -192,7 +275,7 @@ class ProjectSurface(Surface):
     def shader_link(self, socket, weight, depth):
         # Blender implicitly converts a color connected to a shader input
         # into unit-strength emission, including inside Add/Mix Shader.
-        if socket.is_linked and socket.links[0].from_socket.type == "RGBA":
+        if socket.is_linked and socket.links[0].from_socket.type in {"RGBA", "VECTOR", "VALUE"}:
             require(depth < 24 and len(self.leaves) < 8, "excess emission branches")
             args = [self.zero] * 28
             args[0], args[1] = weight, self.input(socket)

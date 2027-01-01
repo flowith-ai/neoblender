@@ -2225,6 +2225,7 @@ inline float3 material_raycast(SceneAS as, thread const SceneBuffers &b, Project
     intersection_query<triangle_data,instancing,curve_data> it;
     it.reset(segment,as,63u,ip);
     float nearest=INFINITY;
+    bool self=false;
     float3 normal=0.f;
     for(uint i=0;it.next();++i){
         if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);return 0.f;}
@@ -2235,6 +2236,7 @@ inline float3 material_raycast(SceneAS as, thread const SceneBuffers &b, Project
         float t=it.get_candidate_triangle_distance();
         if(t>=nearest)continue;
         nearest=t;
+        if(mode&16u)self=same_placement(b,h.instance_id,key.x);
         if((mode&3u)==2u){
             ProjectPlacement inst=b.places[key.x];
             uint k=b.mesh[uint(inst.mesh)].base+3u*key.y;
@@ -2245,6 +2247,7 @@ inline float3 material_raycast(SceneAS as, thread const SceneBuffers &b, Project
         }
     }
     if(!isfinite(nearest))return 0.f;
+    if(mode&16u)return self?1.f:0.f;
     switch(mode&3u){
         case 0u:return 1.f;
         case 1u:return nearest;

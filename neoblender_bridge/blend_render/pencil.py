@@ -57,7 +57,7 @@ def strip(points, width, view, cyclic):
     return edges.reshape(-1, 3)[indices.ravel()]
 
 
-def drawing_triangles(obj, camera):
+def drawing_triangles(obj, camera, notes):
     result = defaultdict(list)
     view = np.array(
         obj.matrix_world.to_3x3().inverted_safe() @ camera.matrix_world.col[2].xyz, dtype=np.float32
@@ -65,6 +65,13 @@ def drawing_triangles(obj, camera):
     view /= max(np.linalg.norm(view), 1e-9)
     for order, layer in enumerate(obj.data.layers):
         if layer.hide or layer.opacity <= 0:
+            continue
+        if layer.use_masks and layer.blend_mode != "REGULAR" and len(layer.mask_layers):
+            # A multiply/subtract overlay is authored outside the silhouette.
+            # A solid fill would obscure unrelated geometry beyond the mask.
+            notes.add(
+                f"{obj.name_full} / Grease Pencil / {layer.name}: masked {layer.blend_mode} overlay omitted"
+            )
             continue
         frame = layer.current_frame()
         if not frame or not frame.drawing.strokes:
@@ -84,6 +91,10 @@ def drawing_triangles(obj, camera):
         opacity = field(drawing, "opacity", count, 1.0)
         material = field(drawing, "material_index", n, 0)
         closed = field(drawing, "cyclic", n, False)
+        fill = drawing.attributes.get("fill_color")
+        tints = np.zeros((n, 4), np.float32)
+        if fill and len(fill.data) == n:
+            fill.data.foreach_get("color", tints.ravel())
         for i in range(n):
             start, end = offsets[i : i + 2]
             slot = int(material[i])
@@ -94,7 +105,9 @@ def drawing_triangles(obj, camera):
                 continue
             p = positions[start:end]
             if ink.show_fill and ink.fill_color[3] > 0 and end - start >= 3:
-                color = (*ink.fill_color[:3], layer.opacity * ink.fill_color[3])
+                alpha = float(tints[i, 3])
+                rgb = (1 - alpha) * np.array(ink.fill_color[:3]) + alpha * tints[i, :3]
+                color = (*np.round(rgb, 3).tolist(), layer.opacity * ink.fill_color[3])
                 tris = tessellate_polygon([[Vector(v) for v in p]])
                 if tris:
                     result[color].append(p[np.asarray(tris).ravel()])
@@ -117,7 +130,7 @@ def prepare(scene, layer, notes):
     for obj in objects:
         label = f"{obj.name_full} / Grease Pencil"
         try:
-            triangles = drawing_triangles(obj.evaluated_get(graph), scene.camera)
+            triangles = drawing_triangles(obj.evaluated_get(graph), scene.camera, notes)
             if triangles:
                 pending.append((obj, triangles))
                 notes.add(

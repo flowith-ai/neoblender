@@ -125,6 +125,102 @@ def empty_medium(socket):
     return not density.is_linked and density.default_value <= 0
 
 
+def supported_medium(node):
+    if not node or node.mute:
+        return False
+    if node.type in {"VOLUME_SCATTER", "VOLUME_ABSORPTION"}:
+        return True
+    return (
+        node.type == "ADD_SHADER"
+        and all(s.is_linked for s in node.inputs)
+        and {source(s).type for s in node.inputs} == {"VOLUME_SCATTER", "VOLUME_ABSORPTION"}
+    )
+
+
+def medium_graph(tree, node, label, strict, notes):
+    """Copy a bounded world density graph to the native volume boundary.
+
+    World and material nodes cannot share links. Recreate only the fields
+    understood in both domains. Never import scripts, geometry or outputs.
+    """
+    copied = {}
+    allowed = {
+        "NEW_GEOMETRY",
+        "TEX_NOISE",
+        "SEPXYZ",
+        "COMBXYZ",
+        "INVERT",
+        "BRIGHTCONTRAST",
+        "MATH",
+        "VECT_MATH",
+        "VALUE",
+        "RGB",
+        "REROUTE",
+        "GAMMA",
+        "CLAMP",
+        "RGBTOBW",
+        "ADD_SHADER",
+        "VOLUME_SCATTER",
+        "VOLUME_ABSORPTION",
+    }
+
+    def duplicate(n, depth):
+        if n in copied:
+            return copied[n]
+        require(n.type in allowed and not n.mute and depth < 24 and len(copied) < 96, n.name)
+        target = tree.nodes.new(n.bl_idname)
+        target.name = n.name
+        for name in (
+            "operation",
+            "use_clamp",
+            "clamp_type",
+            "phase",
+            "invert",
+            "noise_dimensions",
+            "noise_type",
+            "normalize",
+        ):
+            if hasattr(n, name):
+                setattr(target, name, getattr(n, name))
+        for i, port in enumerate(n.inputs):
+            if not port.enabled:
+                continue
+            if hasattr(port, "default_value"):
+                target.inputs[i].default_value = port.default_value
+            if port.is_linked:
+                out = port.links[0].from_socket
+                upstream = duplicate(out.node, depth + 1)
+                tree.links.new(upstream.outputs[list(out.node.outputs).index(out)], target.inputs[i])
+        if n.type == "TEX_NOISE" and not n.inputs["Vector"].is_linked:
+            # The proxy box is arbitrary and must not supply generated
+            # coordinates for a field in world space.
+            position = tree.nodes.new("ShaderNodeNewGeometry").outputs["Position"]
+            tree.links.new(position, target.inputs["Vector"])
+        if n.type in {"VALUE", "RGB"}:
+            target.outputs[0].default_value = n.outputs[0].default_value
+        copied[n] = target
+        return target
+
+    try:
+        return duplicate(node, 0)
+    except (ValueError, TypeError, AttributeError, RuntimeError, KeyError, IndexError) as error:
+        require(not strict, f"{label}: unsupported world density input {error}")
+        notes.add(f"{label}: unsupported world density input {error}, using constant coefficients")
+
+        # Avoid retaining a partially copied graph on the active output.
+        def constant_branch(n):
+            dest = tree.nodes.new(n.bl_idname)
+            for i, port in enumerate(n.inputs):
+                if port.type == "SHADER":
+                    child = constant_branch(source(port))
+                    tree.links.new(child.outputs[0], dest.inputs[i])
+                elif port.enabled and hasattr(port, "default_value"):
+                    dest.inputs[i].default_value = port.default_value
+            return dest
+
+        return constant_branch(node)
+
+
 def preflight(world):
     """Reject unsupported active World links before building the render depsgraph."""
     if not world.node_tree:
@@ -132,8 +228,7 @@ def preflight(world):
     output = world.node_tree.get_output_node("CYCLES")
     require(output, "missing World Output")
     require(
-        empty_medium(output.inputs[1])
-        or source(output.inputs[1]).type in {"VOLUME_SCATTER", "VOLUME_ABSORPTION"},
+        empty_medium(output.inputs[1]) or supported_medium(source(output.inputs[1])),
         f"{output.name}.Volume: unsupported world medium {getattr(source(output.inputs[1]), 'name', '')}",
     )
     root = source(output.inputs[0])

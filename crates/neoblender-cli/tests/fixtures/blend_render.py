@@ -96,15 +96,49 @@ other.layer = secondary.name
 tree.links.new(other.outputs["Image"], negative.inputs["Color"])
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "layers.blend"))
 scene.view_layers.remove(secondary)
+
+# Check three camera passes simultaneously. Background has unit mist and
+# zero normal. Both front-facing markers are about halfway into the mist.
+scene.world = bpy.data.worlds.new("Fog")
+scene.world.mist_settings.start = 0
+scene.world.mist_settings.depth = 16
+scene.world.mist_settings.falloff = "LINEAR"
+layer = scene.view_layers[0]
+layer.use_pass_z = layer.use_pass_normal = layer.use_pass_mist = True
+channels = tree.nodes.new("CompositorNodeCombineColor")
+for i, pin in enumerate(("Depth", "Mist", "Normal")):
+    tree.links.new(rl.outputs[pin], channels.inputs[i])
+tree.links.new(channels.outputs[0], output.inputs[0])
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "channels.blend"))
+scene.world = None
 scene.render.use_compositing = False
 
+# A fixed repeat is evaluated in the native material
+# program, including the implicit Vector -> Emission conversion.
 nodes = green.data.materials[0].node_tree
+end = nodes.nodes.new("GeometryNodeRepeatOutput")
+start = nodes.nodes.new("GeometryNodeRepeatInput")
+start.pair_with_output(end)
+end.repeat_items.new("FLOAT", "Intensity")
+start.inputs["Iterations"].default_value = 3
+start.inputs["Intensity"].default_value = 0.0
+add = nodes.nodes.new("ShaderNodeMath")
+add.operation = "ADD"
+add.inputs[1].default_value = 0.25
+nodes.links.new(start.outputs["Intensity"], add.inputs[0])
+nodes.links.new(add.outputs[0], end.inputs["Intensity"])
+combine = nodes.nodes.new("ShaderNodeCombineXYZ")
+nodes.links.new(end.outputs["Intensity"], combine.inputs["Y"])
+material_output = nodes.get_output_node("CYCLES")
+nodes.links.new(combine.outputs[0], material_output.inputs["Surface"])
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "repeat.blend"))
+emit = next(n for n in nodes.nodes if n.type == "EMISSION")
+nodes.links.new(emit.outputs[0], material_output.inputs["Surface"])
 noise = nodes.nodes.new("ShaderNodeTexNoise")
 noise.name = "Hybrid field"
 noise.noise_type = "HYBRID_MULTIFRACTAL"
 nodes.links.new(nodes.nodes.new("ShaderNodeTexCoord").outputs["UV"], noise.inputs["Vector"])
 noise.noise_dimensions = "4D"
-emit = next(n for n in nodes.nodes if n.type == "EMISSION")
 nodes.links.new(noise.outputs["Color"], emit.inputs["Color"])
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "unsupported.blend"))
 red.hide_render = green.hide_render = True

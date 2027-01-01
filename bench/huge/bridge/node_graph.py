@@ -402,10 +402,10 @@ class Compiler:
         if t == "WIREFRAME":
             return self.emit("wire", [get(0)], int(n.use_pixel_size))
         if self.project and t == "MATERIAL_RAYCAST":
-            output = enum(out.name.replace(" ", ""), "IsHit HitDistance HitNormal HitPosition")
+            output = enum(out.name.replace(" ", ""), "IsHit HitDistance HitNormal HitPosition SelfHit")
             position = get("Position") if n.inputs["Position"].is_linked else self.coord("Position", shift)
             direction = get("Direction") if n.inputs["Direction"].is_linked else self.coord("Normal", shift)
-            mode = output | (4 if n.only_local else 0) | (8 if n.inputs["Position"].is_linked else 0)
+            mode = (16 if output == 4 else output) | (4 if n.only_local else 0) | (8 if n.inputs["Position"].is_linked else 0)
             return self.emit("raycast", [position, direction, get("Length")], mode)
         if t in ("AMBIENT_OCCLUSION", "BEVEL"):
             require(self.project or not any(op[0] == "occlusion" for op in self.ops), "multiple geometric queries")
@@ -1091,7 +1091,7 @@ class Compiler:
                 disp.type == "DISPLACEMENT"
                 and not disp.inputs["Normal"].is_linked
                 and not disp.inputs["Midlevel"].is_linked
-                and not disp.inputs["Scale"].is_linked
+                and (self.project or not disp.inputs["Scale"].is_linked)
                 and mat.displacement_method in ("BUMP", "BOTH")
                 and (self.project or len(self.leaves) == 1),
                 f"{disp.name}: unsupported material displacement",

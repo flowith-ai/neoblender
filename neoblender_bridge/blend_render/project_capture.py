@@ -193,12 +193,12 @@ def configure(req):
 
 
 def make_world_medium(scene):
-    """Reuse the native medium integrator for a homogeneous world.
+    """Reuse the native medium integrator for the world volume.
 
     A finite boundary lets the tracer sample a flight even for camera rays
     that would otherwise miss the scene. Put it just inside the clip planes.
     """
-    from world import empty_medium, source
+    from world import empty_medium, medium_graph, source, supported_medium
 
     world = scene.world
     if not world or not world.node_tree:
@@ -208,7 +208,7 @@ def make_world_medium(scene):
         return None
     node = source(output.inputs[1])
     label = f"World / {world.name_full} / {node.name if node else output.name}.Volume"
-    if not node or node.type not in {"VOLUME_SCATTER", "VOLUME_ABSORPTION"} or node.mute:
+    if not supported_medium(node):
         require(not strict, f"{label}: unsupported world medium")
         notes.add(f"{label}: skipping unsupported world medium, haze and absorption may differ")
         return None
@@ -217,14 +217,7 @@ def make_world_medium(scene):
     tree = material.node_tree
     result = tree.get_output_node("CYCLES")
     tree.links.remove(result.inputs[0].links[0])
-    volume = tree.nodes.new(node.bl_idname)
-    for socket in node.inputs:
-        if not socket.enabled or not hasattr(socket, "default_value"):
-            continue
-        if socket.is_linked:
-            require(not strict, f"{label}: linked {socket.name}")
-            notes.add(f"{label}: approximating linked {socket.name} with a constant")
-        volume.inputs[socket.name].default_value = socket.default_value
+    volume = medium_graph(tree, node, label, strict, notes)
     tree.links.new(volume.outputs[0], result.inputs[1])
     camera = scene.camera
     distance = camera.data.clip_end * 0.99
