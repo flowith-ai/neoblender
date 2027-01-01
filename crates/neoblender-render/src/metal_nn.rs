@@ -519,6 +519,7 @@ struct Plan {
     glints: Option<Buffer>,
     /// f32 RGB staging for CPU-side inputs (color, albedo, normal), allocated on first use
     staging: Option<[Buffer; 3]>,
+    epoch: crate::metal_work::Epoch,
     /// activation buffers still need their one-time zero fill
     fresh: bool,
     /// device memory held by this plan
@@ -567,6 +568,7 @@ impl Plan {
             out: shared(w * h * 12)?,
             staging: None,
             glints: None,
+            epoch: crate::metal_work::Epoch::current(),
             fresh: true,
             bytes: (act_bytes(lv[0], 80, tm)
                 + act_bytes(lv[1], 128, tm)
@@ -680,6 +682,7 @@ fn as_bytes<T: Copy>(v: &T) -> &[u8] {
 // stage before committing anything, so a failed encoder cannot leave an
 // in-flight writer to a plan that the caller is about to release.
 struct FilterCommands {
+    epoch: crate::metal_work::Epoch,
     stages: Vec<Retained<CmdBuf>>,
     // Waiting for the pixels and returning the plan to the cache both need
     // the same verdict. Observe each physical submission exactly once.
@@ -703,6 +706,7 @@ impl FilterCommands {
             buffers.push(cb);
         }
         Ok(Self {
+            epoch: crate::metal_work::Epoch::current(),
             stages: buffers,
             completion: std::cell::OnceCell::new(),
         })
@@ -716,10 +720,16 @@ impl FilterCommands {
         self.stages.last().unwrap()
     }
 
-    fn commit(&self) {
-        for cb in &self.stages {
-            cb.commit();
+    fn commit(&self) -> Result<(), String> {
+        for (i, cb) in self.stages.iter().enumerate() {
+            if let Err(error) = crate::metal_work::commit(cb) {
+                for submitted in &self.stages[..i] {
+                    submitted.waitUntilCompleted();
+                }
+                return Err(error);
+            }
         }
+        Ok(())
     }
 
     fn completed(&self) -> bool {
@@ -727,8 +737,11 @@ impl FilterCommands {
     }
 
     fn span(&self) -> &Result<(f64, f64), String> {
-        self.completion
-            .get_or_init(|| checked_span(self.stages.iter().map(|cb| wait_command(cb))))
+        self.completion.get_or_init(|| {
+            let span = checked_span(self.stages.iter().map(|cb| wait_command(cb)))?;
+            self.epoch.check()?;
+            Ok(span)
+        })
     }
 
     // Preserve the existing end-to-end GPU span, including any gap between
@@ -753,6 +766,10 @@ impl Net {
                     .ok_or("glint buffer alloc")?,
             );
             plan.bytes += bytes;
+        }
+        if plan.epoch != commands.epoch {
+            plan.fresh = true;
+            plan.epoch = commands.epoch;
         }
         if plan.fresh {
             let blit = cb.blitCommandEncoder().ok_or("blit encoder")?;
@@ -996,8 +1013,9 @@ fn checked_span(commands: impl IntoIterator<Item = Completion>) -> Result<(f64, 
     Ok((start, end))
 }
 
-fn read_rgb(b: &ProtocolObject<dyn MTLBuffer>, n: usize) -> Vec<[f32; 3]> {
-    unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const [f32; 3], n) }.to_vec()
+fn read_rgb(b: &ProtocolObject<dyn MTLBuffer>, n: usize) -> Result<Vec<[f32; 3]>, String> {
+    let rgb = unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const [f32; 3], n) };
+    crate::metal_work::checked_rgb(rgb.to_vec())
 }
 
 /// Denoise CPU-side buffers (linear HDR color, albedo, normal; `w * h` each). Returns the image and the
@@ -1052,11 +1070,11 @@ pub(crate) fn denoise_scaled(
         smooth_glints: false,
     };
     net.encode(&cb, plan, &inputs)?;
-    cb.commit();
+    cb.commit()?;
     let result = cb.interval(0.).map(|(begin, end)| (end - begin) * 1e3);
     plan.fresh = result.is_err();
     let gpu_ms = result?;
-    Ok((read_rgb(&plan.out, n), gpu_ms, read_scale(plan)))
+    Ok((read_rgb(&plan.out, n)?, gpu_ms, read_scale(plan)))
 }
 
 fn read_scale(plan: &Plan) -> f32 {
@@ -1079,7 +1097,7 @@ fn submit_with_border(w: usize, h: usize, inputs: &Inputs, border: usize) -> Res
     let mut plans = lock_plan(net, w, h, border)?;
     let cb = FilterCommands::new(net.queue)?;
     net.encode(&cb, plans.last_mut().unwrap(), inputs)?;
-    cb.commit();
+    cb.commit()?;
     Ok(Pending { plans, cb, n: w * h })
 }
 
@@ -1107,7 +1125,7 @@ impl Pending {
         let gpu_ms = (end - begin) * 1e3;
         let t = std::time::Instant::now();
         let plan = self.plans.last().unwrap();
-        let rgb = read_rgb(&plan.out, self.n);
+        let rgb = read_rgb(&plan.out, self.n)?;
         Ok((rgb, gpu_ms, t.elapsed().as_secs_f64() * 1e3, read_scale(plan)))
     }
 }
@@ -1152,7 +1170,7 @@ pub(crate) fn submit_animation(
         cb.first().encodeWaitForEvent_value(event, value);
     }
     net.encode(&cb, &mut plan, inputs)?;
-    cb.commit();
+    cb.commit()?;
     Ok(AnimPending {
         net,
         plan: Some(plan),
@@ -1195,7 +1213,7 @@ where
     }
     net.encode(&cb, &mut plan, inputs)?;
     encode_post(cb.last(), &plan.out)?;
-    cb.commit();
+    cb.commit()?;
     Ok(AnimPending {
         net,
         plan: Some(plan),
@@ -1223,7 +1241,7 @@ impl AnimPending {
     pub(crate) fn wait_profiled(self, trace_end: f64) -> Result<(Vec<[f32; 3]>, f64, f64, (f64, f64)), String> {
         let (begin, end) = self.cb.interval(trace_end)?;
         let t = std::time::Instant::now();
-        let rgb = read_rgb(&self.plan.as_ref().unwrap().out, self.n);
+        let rgb = read_rgb(&self.plan.as_ref().unwrap().out, self.n)?;
         Ok((rgb, (end - begin) * 1e3, t.elapsed().as_secs_f64() * 1e3, (begin, end)))
     }
 
@@ -1421,9 +1439,9 @@ mod tests {
         };
         enc.filter_glints(&input, &sums, &normals, &output, &ip);
         enc.finish();
-        cb.commit();
+        crate::metal_work::commit(&cb).unwrap();
         checked_span([wait_command(&cb)]).unwrap();
-        let filtered = read_rgb(&output, w * h);
+        let filtered = read_rgb(&output, w * h).unwrap();
         for y in 0..h {
             let i = y * w;
             assert!((0.115..0.27).contains(&filtered[i][0]), "row {y}: {:?}", filtered[i]);
@@ -1521,9 +1539,9 @@ mod tests {
         };
         let expected = submit_video(w, h, &staged_input).unwrap().wait_profiled(0.).unwrap().0;
         net.encode(&staged, &mut plan, &staged_input).unwrap();
-        staged.commit();
+        staged.commit().unwrap();
         staged.interval(0.).unwrap();
-        assert_eq!(read_rgb(&plan.out, n), expected);
+        assert_eq!(read_rgb(&plan.out, n).unwrap(), expected);
         // Submit the consumer before the producer. Only the event can
         // protect the first stage from reading uninitialized buffers.
         let pending = submit_animation(w, h, &input, Some((&*event, 1))).unwrap();
@@ -1536,7 +1554,7 @@ mod tests {
         }
         blit.endEncoding();
         cb.encodeSignalEvent_value(&event, 1);
-        cb.commit();
+        crate::metal_work::commit(&cb).unwrap();
         cb.waitUntilCompleted();
         assert_eq!(pending.wait_profiled(cb.GPUEndTime()).unwrap().0, expected);
     }

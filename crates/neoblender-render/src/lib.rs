@@ -50,6 +50,9 @@ mod metal_post;
 mod metal_pt;
 #[cfg(target_os = "macos")]
 mod metal_still;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod metal_work;
 pub mod microfacet;
 pub mod sampler;
 mod schedule;
@@ -597,6 +600,61 @@ mod tests {
             "Filmstrip cells barely changed across animation: diff={}",
             diff_count
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_fault_rejects_successful_still_movie_and_filter_readbacks() {
+        use crate::metal_work::FAULT_ON_SUBMIT;
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        let scene = build_rich_test_scene();
+        let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+        let opts = PathTraceOptions {
+            width: 96,
+            height: 64,
+            samples: 8,
+            denoise: false,
+            device: RenderDevice::Gpu,
+            ..Default::default()
+        };
+
+        // All of the actual commands succeed. A fault from an overlapping
+        // producer must still prevent that operation from returning pixels.
+        let still = || render_pathtrace_gpu_only(&scene, &frame, &opts);
+        let reference = still().unwrap().0;
+        FAULT_ON_SUBMIT.set(true);
+        let error = still().err().expect("accepted stale still");
+        assert!(error.contains("discarding GPU output"), "{error}");
+        assert!(reference.rgba == still().unwrap().0.rgba);
+
+        let plane = vec![[0.5; 3]; 96 * 64];
+        let filter = || denoise_metal_nn(96, 64, &plane, &plane, &plane);
+        FAULT_ON_SUBMIT.set(true);
+        let error = filter().unwrap_err();
+        assert!(error.contains("discarding GPU output"), "{error}");
+        filter().unwrap();
+
+        for deferred in [false, true] {
+            let mut video = AnimSequenceRenderer::new_for_video(
+                &scene,
+                &frame,
+                96,
+                64,
+                8,
+                true,
+                true,
+                false,
+                true,
+                RenderDevice::Gpu,
+            );
+            FAULT_ON_SUBMIT.set(true);
+            let rendered = video.try_gpu_frame(&scene, &frame, None, &[], 0, deferred);
+            let result = rendered.and_then(|pending| video.take_postprocess().finish_for_video(pending, true));
+            let error = result.err().expect("accepted stale movie frame");
+            assert!(error.contains("discarding GPU output"), "{error}");
+        }
     }
 
     /// The Metal and NVIDIA kernels are ports of the CPU tracer with the same sampler, so they must give the same

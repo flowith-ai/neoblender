@@ -1324,6 +1324,15 @@ fn render_clip(
             let mut schedule = tune.then(|| crate::schedule::Scheduler::new(frames.len()));
             let mut post = pipeline.then(|| renderer.take_postprocess());
             let look = scene.environment.look;
+            #[cfg(target_os = "macos")]
+            let epoch = renderer.stats.used_gpu.then(crate::metal_work::Epoch::current);
+            let check_device = || -> Result<(), String> {
+                #[cfg(target_os = "macos")]
+                if let Some(epoch) = epoch {
+                    epoch.check()?;
+                }
+                Ok(())
+            };
             let res = std::thread::scope(|scope| {
                 let queue_capacity = if gpu_pipeline {
                     crate::schedule::PIPE_CAPACITY
@@ -1528,7 +1537,7 @@ fn render_clip(
                                     }
                                     pending
                                 }
-                                Err(error) if failover => {
+                                Err(error) if failover && check_device().is_ok() => {
                                     // Discard the failed session: its AS, sample buffers or
                                     // display history may have been only partially written.
                                     let number = fr.frame as u32;
@@ -1618,6 +1627,7 @@ fn render_clip(
                     if let Some(frame) = renderer.resolve_cpu_observation(Some(pending), centered) {
                         if let Some(log) = &mut checkpoint {
                             renderer.save_movie_history(&mut log.history)?;
+                            check_device()?;
                             commit_frame(log, &mut progress, &frame, fallback)?;
                         } else if let Some(p) = &mut progress {
                             p.record(i + 1, fallback);
@@ -1660,6 +1670,19 @@ fn render_clip(
             renderer.sync_gpu_stats();
             renderer.stats.schedule = schedule.map(|s| s.stats);
             anim_stats = renderer.stats;
+            // A reported device loss is not a frame-local interruption.
+            // A successful CPU replacement cannot repair earlier history.
+            #[cfg(target_os = "macos")]
+            if let Err(fault) = check_device() {
+                let mut reason = res.err().unwrap_or(fault);
+                if let Some(log) = checkpoint.take().filter(|log| log.done > resumed) {
+                    match log.discard_last() {
+                        Ok(()) => reason.push_str("; previous frame invalidated, rerun to resume"),
+                        Err(e) => reason.push_str(&format!("; could not invalidate previous checkpoint: {e}")),
+                    }
+                }
+                return encoder.finish(stdin, Err(reason), anim_stats);
+            }
             if let Ok((write_ms, temporal_ms, tone_ms)) = &res {
                 anim_stats.write_ms = *write_ms;
                 if pipeline && !paired {

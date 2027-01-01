@@ -131,6 +131,7 @@ jobs:
           cargo test --release -p neoblender-render tests::gpu_matches_cpu -- --show-output
           cargo test --release -p neoblender-render metal_nn::tests -- --show-output
           cargo test --release -p neoblender-render --lib -- metal_budget::tests still_auxiliary_commands_require_completion_and_valid_clocks
+          cargo test --release -p neoblender-render --lib -- metal_work::tests incomplete_film_cannot_reach_readback metal_fault_rejects_successful_still_movie_and_filter_readbacks metal_device_loss_rewinds_history
           cargo test --release -p neoblender-render camera_sampling::
           cargo test --release -p neoblender-render metal_pt::offline::tests
           cargo test --release -p neoblender-render metal_pt::shutter_tests

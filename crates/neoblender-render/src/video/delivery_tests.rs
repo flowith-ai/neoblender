@@ -6,6 +6,8 @@ thread_local! {
     #[cfg(target_os = "macos")]
     static FAIL: Cell<Option<usize>> = const { Cell::new(None) };
     #[cfg(target_os = "macos")]
+    static DEVICE_LOSS: Cell<Option<usize>> = const { Cell::new(None) };
+    #[cfg(target_os = "macos")]
     static INTERRUPT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -19,6 +21,10 @@ pub fn stop_at_commit(done: usize) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub fn inject_at_frame(i: usize) {
+    if DEVICE_LOSS.get() == Some(i) {
+        DEVICE_LOSS.set(None);
+        crate::metal_work::FAULT_ON_SUBMIT.set(true);
+    }
     if INTERRUPT.get() {
         crate::metal_pt::movie::FAULTS.with(|f| {
             let mut queue = f.borrow_mut();
@@ -159,4 +165,75 @@ fn gpu_matches_cpu_movie_restart_and_isolated_fallback() {
     movie(RenderDevice::Gpu, false, 0.5, VideoSampling::GpuSeeded(172));
     movie(RenderDevice::Gpu, false, 0., VideoSampling::Preview);
     movie(RenderDevice::Gpu, true, 0.5, VideoSampling::GpuSeeded(172));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_device_loss_rewinds_history_even_when_fallback_is_allowed() {
+    if crate::metal_pt::device_name().is_none() || Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let mut session = neoblender_dsl::SceneSession::new();
+    session
+        .eval_script(
+            "timeline(start=1,end=6,fps=24)\na=cube(.25)\ncam(\"main\",pos=(0,-3,1),target=(0,0,0),lens=44)\nanim(a,1..6,to_pos=(.5,0,0),ease=\"linear\")",
+            true,
+        )
+        .unwrap();
+    let scene = &session.scene;
+    let dir = std::env::temp_dir().join(format!("nb-rollback-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("clip.mp4");
+    let render = || {
+        render_timeline_with_delivery(
+            scene,
+            VideoRange::on_timeline(&scene.timeline, 1..=6).unwrap(),
+            96,
+            64,
+            VideoMode::PathTrace {
+                samples: 8,
+                denoise: true,
+            },
+            VideoOptions {
+                shutter: 0.5,
+                motion_steps: 4,
+                temporal_stability: true,
+            },
+            RenderDevice::Gpu,
+            crate::ViewTransform::Neutral,
+            0.,
+            VideoSampling::GpuSeeded(137),
+            &path,
+            Some(Delivery {
+                json: true,
+                allow_cpu_fallback: true,
+            }),
+        )
+    };
+    let pixels = || {
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len(), 6 * 96 * 64 * 3);
+        decoded.stdout
+    };
+    let clean = render().unwrap();
+    assert_eq!(clean.cpu_frames, 0);
+    let expected = pixels();
+    fs::remove_file(&path).unwrap();
+    // A host-only notification during frame four invalidates frame three.
+    DEVICE_LOSS.set(Some(3));
+    let error = render().unwrap_err();
+    assert!(error.contains("previous frame invalidated"), "{error}");
+    assert!(!path.exists());
+    let resumed = render().unwrap();
+    assert_eq!(resumed.resumed_frames, 2);
+    assert_eq!(resumed.cpu_frames, 0);
+    assert!(expected == pixels());
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
 }

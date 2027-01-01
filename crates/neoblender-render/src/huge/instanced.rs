@@ -1396,7 +1396,7 @@ fn render_inner<'scope>(
         Ok(times)
     };
     let complete = |cb: &ProtocolObject<dyn MTLCommandBuffer>| {
-        cb.commit();
+        crate::metal_work::commit(cb)?;
         retire(cb, false)
     };
     let mut intervals = vec![];
@@ -2515,7 +2515,7 @@ fn render_inner<'scope>(
                             };
                             label(&cb, end_name, steps);
                             if overlap {
-                                cb.commit();
+                                crate::metal_work::commit(&cb)?;
                                 return Ok((Some(cb), subtotal));
                             }
                             let span = finish(&cb)?;

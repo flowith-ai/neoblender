@@ -68,6 +68,7 @@ impl Film {
         rows: usize,
         wave: bool,
         replay: Option<&Params>,
+        before_trace: impl FnOnce() -> Result<(), String>,
     ) -> Result<bool, TraceFailure> {
         let width = params.width as usize;
         let height = params.height as usize;
@@ -93,7 +94,10 @@ impl Film {
                 }
             }
         }
-        cb.commit();
+        // Only idle film planes were copied above. Let that backup overlap
+        // the independent geometry refit, then fence it before tracing.
+        before_trace()?;
+        crate::metal_work::commit(&cb)?;
         cb.waitUntilCompleted();
         let status = completed(&cb);
         let interrupted = crate::metal_budget::interrupted(&cb);
@@ -250,8 +254,9 @@ impl GpuAnimSession {
             }
         }
         blit.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         wait_anim_command(&cb, "history readback")?;
+        self.epoch.check()?;
         out.extend(hist.frame_seq.to_le_bytes());
         // SAFETY: the completed blit initialized the entire shared buffer.
         out.extend_from_slice(unsafe {
@@ -301,7 +306,7 @@ impl GpuAnimSession {
             );
         }
         blit.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         wait_anim_command(&cb, "history upload")?;
         self.finish_trace(&TraceCommands::default())
             .map_err(|e| e.to_string())?;

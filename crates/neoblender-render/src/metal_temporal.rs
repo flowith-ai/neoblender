@@ -410,7 +410,7 @@ impl Resolve {
             },
         );
         enc.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         wait_anim_trace(std::slice::from_ref(&cb), &s.pending_as)?;
         s.profile_trace(std::slice::from_ref(&cb));
         Ok((
@@ -533,7 +533,7 @@ impl Resolve {
             },
         );
         enc.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         wait_anim_trace(std::slice::from_ref(&cb), &session.pending_as)?;
         session.profile_trace(std::slice::from_ref(&cb));
         Ok((
@@ -648,7 +648,7 @@ impl Resolve {
             enc.dispatchThreads_threadsPerThreadgroup(grid, group);
         }
         enc.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         wait_anim_trace(std::slice::from_ref(&cb), &s.pending_as)?;
         s.profile_trace(std::slice::from_ref(&cb));
         Ok(())
@@ -1233,7 +1233,7 @@ impl Gather<'_> {
             },
         );
         enc.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         Ok(cb)
     }
 }
