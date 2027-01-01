@@ -1,5 +1,5 @@
 //! Render one evaluated .blend frame. Blender runs only as the dependency
-//! graph reader and the color-managed PNG writer. It never traces the scene.
+//! graph reader, optional compositor and color-managed PNG writer.
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -17,13 +17,18 @@ fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
         "project": true, "samples": 96, "seed": 17431, "height": null, "frame": null, "layer": null
     });
     let mut seen = std::collections::HashSet::new();
-    for pair in args.chunks(2) {
-        let flag = pair[0].as_str();
+    let mut args = args.iter();
+    while let Some(option) = args.next() {
+        let flag = option.as_str();
         if !seen.insert(flag) {
             return Err(format!("duplicate option {flag}"));
         }
-        let value = pair
-            .get(1)
+        if matches!(flag, "--no-denoise" | "--no-compositor") {
+            job[&flag[5..]] = json!(false);
+            continue;
+        }
+        let value = args
+            .next()
             .filter(|s| !s.is_empty() && !s.starts_with("--"))
             .ok_or_else(|| format!("missing value for {flag}"))?;
         let invalid = || format!("invalid value for {flag}: {value}");
@@ -105,6 +110,7 @@ mod metal {
         "bench/integrated/compat/compat_math.py",
         "neoblender_bridge/blend_render/project_capture.py",
         "neoblender_bridge/blend_render/finish.py",
+        "neoblender_bridge/blend_render/compositor.py",
         "neoblender_bridge/blend_render/displacement_values.py",
         "neoblender_bridge/blend_render/surfaces.py",
         "neoblender_bridge/blend_render/generated_coords.py",
@@ -211,6 +217,9 @@ mod metal {
         let seed = job["seed"].as_u64().unwrap() as u32;
         let report = neoblender_render::huge::instanced::render(&scratch.0, samples, seed, 1, "combined")
             .map_err(|e| format!("NeoBlender Metal render failed: {e}"))?;
+        if details["denoising"] == true {
+            details["denoiser"] = report["denoiser"].clone();
+        }
         if let Some(contacts) = report["surface_contacts"].as_array() {
             for pair in contacts {
                 let label = |i: usize| {

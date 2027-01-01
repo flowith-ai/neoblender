@@ -33,6 +33,15 @@ fn blend_validation_does_not_parse_binary_as_json() {
         (vec!["--out", "p.png", "--frame", "3.2"], "--frame"),
         (vec!["--out", "p.png", "--cycles", "x.png"], "--cycles"),
         (vec!["--out", "p.png", "--out", "p.png"], "duplicate"),
+        (vec!["--no-denoise", "--no-denoise"], "duplicate"),
+        (
+            vec!["--out", "p.png", "--no-compositor", "--no-compositor"],
+            "duplicate",
+        ),
+        (
+            vec!["--out", "p.png", "--no-denoise", "--no-compositor"],
+            "does not exist",
+        ),
         (vec!["--out", "p.png"], "does not exist"),
     ] {
         let mut args = vec![path];
@@ -61,7 +70,14 @@ fn never_replace_an_existing_output() {
 #[test]
 #[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
 fn evaluated_geometry_and_camera_roll() {
-    let dir = std::env::temp_dir().join(format!("nb-blend-camera-{}", std::process::id()));
+    let dir = fixture("camera");
+    check_geometry(&dir);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn fixture(case: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("nb-blend-{case}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let blender = std::env::var_os("NEOBLENDER_BLENDER").unwrap_or_else(|| "blender".into());
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blend_render.py");
@@ -82,16 +98,21 @@ fn evaluated_geometry_and_camera_roll() {
         .status()
         .unwrap()
         .success());
+    dir
+}
+
+#[cfg(target_os = "macos")]
+fn check_geometry(dir: &Path) {
     let source = fs::read(dir.join("rolled camera.blend")).unwrap();
     let invalid = invoke(
-        &dir,
+        dir,
         &["rolled camera.blend", "--out", "bad.png", "--layer", "missing"],
         false,
     );
     assert!(invalid["error"]["message"].as_str().unwrap().contains("Markers"));
     assert!(!dir.join("bad.png").exists());
     let out = invoke(
-        &dir,
+        dir,
         &[
             "rolled camera.blend",
             "--out",
@@ -100,6 +121,8 @@ fn evaluated_geometry_and_camera_roll() {
             "4",
             "--layer",
             "Markers",
+            "--no-denoise",
+            "--no-compositor",
         ],
         true,
     );
@@ -107,6 +130,8 @@ fn evaluated_geometry_and_camera_roll() {
     let details = &out["artifacts"][0]["details"];
     assert_eq!(details["engine"], "neoblender-metal");
     assert_eq!(details["frame"], 7);
+    assert_eq!(details["denoising"], false);
+    assert_eq!(details["compositing"], false);
     assert_eq!(details["view_layer"], "Markers");
     assert!(out["warnings"].as_array().unwrap().iter().any(|note| {
         let s = note.as_str().unwrap();
@@ -135,13 +160,64 @@ fn evaluated_geometry_and_camera_roll() {
         assert!(n > 350. && n < 650., "{n} pixels");
         assert!((x / n - 128. - sign * 41.57).abs() < 1. && (y / n - 96. - sign * 24.).abs() < 1.);
     }
-    let error = invoke(&dir, &["unsupported.blend", "--out", "bad.png"], false);
+    let error = invoke(dir, &["unsupported.blend", "--out", "bad.png"], false);
     for part in ["Green nodes", "Green nodes material", "Unsupported 4D", "TEX_NOISE"] {
         assert!(error["error"]["message"].as_str().unwrap().contains(part), "{error}");
     }
     assert!(!dir.join("bad.png").exists());
-    assert!(fs::read_dir(&dir)
+    assert!(fs::read_dir(dir)
         .unwrap()
         .all(|p| !p.unwrap().file_name().to_string_lossy().starts_with(".neoblender-")));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3, OpenImageDenoise and a ray-tracing Metal device"]
+fn native_combined_passes_through_the_saved_compositor() {
+    let dir = fixture("composite");
+    let result = invoke(&dir, &["graded.blend", "--samples", "4", "--out", "negative.png"], true);
+    let details = &result["artifacts"][0]["details"];
+    assert_eq!(details["engine"], "neoblender-metal");
+    assert_eq!(details["denoising"], true);
+    assert!(details["denoiser"].as_str().unwrap().starts_with("oidn_"));
+    assert_eq!(details["compositing"], true);
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("negative.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut bytes).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    for (x, y, absent) in [(170, 120, 0), (86, 72, 1)] {
+        let px = &bytes[4 * (256 * y + x)..][..4];
+        assert!(px[absent] < 60 && px[1 - absent] > 220 && px[2] > 220, "{px:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+fn extra_pass_is_named_and_the_compositor_is_skipped() {
+    let dir = fixture("pass");
+    let result = invoke(
+        &dir,
+        &[
+            "extra-pass.blend",
+            "--samples",
+            "2",
+            "--no-denoise",
+            "--out",
+            "combined.png",
+        ],
+        true,
+    );
+    let details = &result["artifacts"][0]["details"];
+    assert_eq!(details["compositing"], false);
+    assert_eq!(details["denoising"], false);
+    assert!(result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n.as_str().unwrap().contains("Render Layers.Alpha")));
     fs::remove_dir_all(dir).unwrap();
 }

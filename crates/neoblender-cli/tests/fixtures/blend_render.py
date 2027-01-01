@@ -15,6 +15,8 @@ scene.render.resolution_percentage = 100
 scene.view_settings.view_transform = "Standard"
 scene.view_layers[0].name = "Markers"
 scene.frame_set(7)
+scene.cycles.use_denoising = True
+scene.view_layers[0].cycles.use_denoising = True
 bpy.ops.object.camera_add(location=(0, 0, 8), rotation=(0, 0, math.radians(30)))
 scene.camera = bpy.context.object
 scene.camera.data.lens = 36
@@ -58,6 +60,25 @@ portal.name = "Window guide"
 portal.data.cycles.is_portal = True
 portal.data.energy = 100000
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "rolled camera.blend"))
+
+# The compositor should invert the native red and green markers. A
+# disconnected pass must not block Combined.
+scene.render.engine = "CYCLES"
+scene.render.use_compositing = True
+tree = bpy.data.node_groups.new("Project grade", "CompositorNodeTree")
+scene.compositing_node_group = tree
+tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+output = tree.nodes.new("NodeGroupOutput")
+rl = tree.nodes.new("CompositorNodeRLayers")
+rl.layer = "Markers"
+negative = tree.nodes.new("CompositorNodeInvert")
+tree.links.new(rl.outputs["Image"], negative.inputs["Color"])
+tree.links.new(negative.outputs[0], output.inputs[0])
+tree.links.new(rl.outputs["Alpha"], tree.nodes.new("NodeReroute").inputs[0])
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "graded.blend"))
+tree.links.new(rl.outputs["Alpha"], negative.inputs["Fac"])
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "extra-pass.blend"))
+scene.render.use_compositing = False
 
 nodes = green.data.materials[0].node_tree
 noise = nodes.nodes.new("ShaderNodeTexNoise")

@@ -148,6 +148,8 @@ struct Spec {
     /// Direct .blend captures opt into project transport separately from saved benchmark scenes.
     #[serde(default)]
     project: bool,
+    #[serde(default)]
+    project_denoise: bool,
     basis: String,
     width: u32,
     height: u32,
@@ -906,8 +908,9 @@ fn render_inner<'scope>(
         _ => return Err("invalid film AO request".into()),
     };
     let debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
-    let with_guides = std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
-    if with_guides && (profile || staged || std::env::var_os("NB_DENOISED_FD").is_none()) {
+    let project_denoise = spec.project && spec.project_denoise;
+    let with_guides = project_denoise || std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
+    if with_guides && (profile || staged || (!project_denoise && std::env::var_os("NB_DENOISED_FD").is_none())) {
         return Err("camera guides require in-frame denoising".into());
     }
     let live = std::env::var("NB_LIVE_FILM").as_deref() == Ok("1");
@@ -1809,6 +1812,7 @@ fn render_inner<'scope>(
         with_guides && clean.is_some() && ao_pass,
     )?;
     let mut denoise_ms = Vec::new();
+    let mut project_denoiser = None;
     let path_stats = if with_guides && reconstruct {
         Some(
             d.newBufferWithLength_options(
@@ -2739,9 +2743,9 @@ fn render_inner<'scope>(
                 .map_err(|e| e.to_string())?;
         }
         handoff.push(write_start.elapsed().as_secs_f64() * 1e3);
-        if let Some(slot) = &clean {
+        if project_denoise || clean.is_some() {
             let start = Instant::now();
-            if crate::oidn::device_kind() != Some("metal") {
+            if !project_denoise && crate::oidn::device_kind() != Some("metal") {
                 return Err("instanced denoising requires Metal OIDN".into());
             }
             let inv = 1.0 / spp as f32;
@@ -2758,8 +2762,10 @@ fn render_inner<'scope>(
             } else {
                 None
             };
-            for (offset, buffer) in [(0, Some(slot)), (32, clean_ao.as_ref())] {
-                let Some(buffer) = buffer else { continue };
+            for (offset, buffer) in [(0, clean.as_ref()), (32, clean_ao.as_ref())] {
+                if buffer.is_none() && !(project_denoise && offset == 0) {
+                    continue;
+                }
                 let color: Vec<[f32; 3]> = pixels
                     .par_chunks_exact(if extended_film { 64 } else { 48 })
                     .map(|p| {
@@ -2769,6 +2775,22 @@ fn render_inner<'scope>(
                         })
                     })
                     .collect();
+                if project_denoise {
+                    // The standalone command owns the complete film and both
+                    // guides. Keep alpha and the raw input separate from OIDN.
+                    let (albedo, normal) = aux.as_ref().ok_or("missing project camera guides")?;
+                    let (rgb, device) =
+                        crate::oidn::denoise_camera_film(w as usize, h as usize, &color, albedo, normal)
+                            .ok_or("project denoising failed, check OIDN or pass --no-denoise")?;
+                    if rgb.len() != color.len() || !rgb.iter().flatten().all(|v| v.is_finite()) {
+                        return Err("invalid project denoiser output".into());
+                    }
+                    let bytes: Vec<_> = rgb.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                    std::fs::write(dir.join("denoised.rgb"), bytes).map_err(|e| e.to_string())?;
+                    project_denoiser = Some(format!("oidn_{device}"));
+                    break;
+                }
+                let buffer = buffer.ok_or("missing denoised output mapping")?;
                 // Camera statistics are available only with a reconstructed,
                 // guided Combined. Never use them on compositor data passes.
                 let stats = path_stats.as_ref().filter(|_| offset == 0).map(|buffer| {
@@ -2916,7 +2938,9 @@ fn render_inner<'scope>(
     let (count, max_ms, valid) = metal_commands.get();
     report["metal_commands"] = json!({"count":count,"max_ms":max_ms,"valid":valid});
     report["film_ao"] = json!(ao_pass);
-    if clean.is_some() {
+    if let Some(name) = project_denoiser {
+        report["denoiser"] = json!(name);
+    } else if clean.is_some() {
         report["denoise_ao"] = json!(clean_ao.is_some());
         report["denoise_ms"] = json!(denoise_ms);
         report["denoiser"] = json!("metal_oidn");
@@ -3457,6 +3481,7 @@ mod tests {
         let m = material(0);
         let mut spec = Spec {
             project: false,
+            project_denoise: false,
             environment: None,
             environment_bsdf_only: false,
             camera_passes: None,

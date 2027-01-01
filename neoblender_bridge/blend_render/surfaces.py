@@ -182,7 +182,12 @@ class ProjectSurface(Surface):
             roughness = n.inputs["Roughness"]
             if roughness.is_linked or roughness.default_value:
                 self.issues.append("rough Beckmann transmission uses GGX at the same roughness and IOR")
-            # At zero roughness both distributions are delta lobes.
+            else:
+                # Primary rays see a delta distribution. Filter Glossy may
+                # still broaden this interface on an indirect path.
+                self.issues.append(
+                    "sharp Beckmann glass: paths broadened by Filter Glossy use GGX, indirect light can differ"
+                )
             n = SimpleNamespace(type=n.type, inputs=n.inputs, distribution="GGX", mute=n.mute)
         return super().shader(n, weight, depth)
 

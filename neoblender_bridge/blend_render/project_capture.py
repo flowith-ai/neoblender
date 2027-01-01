@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 import bpy
 import numpy as np
+from compositor import usable
 from generated_coords import (
     bind_generated,
     from_rest,
@@ -20,6 +21,7 @@ current_object = ""
 ranges = []
 notes = set()
 environment = None
+post = {}
 
 
 def dimensions(render, height):
@@ -77,13 +79,17 @@ def configure(req):
     bpy.context.window.view_layer = layer
     if getattr(layer, "world_override", None):
         scene.world = layer.world_override
-    if r.use_compositing and scene.compositing_node_group:
-        tree = scene.compositing_node_group
-        notes.add(
-            f"{scene.name} / {tree.name}: Combined before compositing (skipping "
-            + ", ".join(n.name for n in tree.nodes if n.type not in {"FRAME", "REROUTE"})
-            + ")"
-        )
+    post["compositing"] = req.get("compositor", True) and usable(scene, layer, notes)
+    post["denoising"] = (
+        req.get("denoise", True) and scene.cycles.use_denoising and layer.cycles.use_denoising
+    )
+    if post["denoising"]:
+        cy = scene.cycles
+        if cy.denoiser != "OPENIMAGEDENOISE" or cy.denoising_input_passes != "RGB_ALBEDO_NORMAL":
+            notes.add(
+                f"{scene.name} / {layer.name}: using OpenImageDenoise with native albedo and normal guides "
+                f"for {cy.denoiser} / {cy.denoising_input_passes}"
+            )
     if r.use_sequencer and scene.sequence_editor and scene.sequence_editor.strips:
         notes.add(f"{scene.name}: rendering the camera, skipping the video sequencer")
     if r.use_border and (r.border_min_x, r.border_min_y, r.border_max_x, r.border_max_y) != (0, 0, 1, 1):
@@ -207,6 +213,7 @@ def finish(scene, dg, out):
     cy = dg.scene_eval.cycles
     scene.update(
         project=True,
+        project_denoise=post["denoising"],
         pixel_filter=cy.pixel_filter_type,
         environment=environment,
         view_layer=layer.name,
@@ -217,6 +224,7 @@ def finish(scene, dg, out):
     scene["notes"].extend(sorted(notes))
     summary = {k: scene[k] for k in ("frame", "width", "height", "stats", "view_layer", "notes")}
     summary["camera"] = dg.scene_eval.camera.name_full
+    summary.update(post)
     labels = []
     for asset in scene["assets"]:
         material = scene["materials"][asset["mat"]]

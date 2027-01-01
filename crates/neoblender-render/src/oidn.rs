@@ -1467,10 +1467,7 @@ pub fn denoise_on(
 
 /// Prefilter both fresh camera guides before the high-quality colour pass.
 #[cfg(feature = "huge-scenes")]
-#[expect(
-    dead_code,
-    reason = "the CLI enables huge-scenes for raw Combined films without OIDN guides"
-)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn denoise_camera_film(
     w: usize,
     h: usize,

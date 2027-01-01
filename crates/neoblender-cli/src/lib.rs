@@ -2037,8 +2037,9 @@ USAGE:
   neoblender bpy --batch <new-directory> <script.py>... [--json]   Native GLBs, one per script
   neoblender render <scene.json|capture.json> [eval options]
   neoblender render <file.blend> --out <new.png> [--height H] [--samples N] [--seed S]
-                    [--frame F] [--layer NAME] [--json]
-    Native Metal Combined pass, before compositing. Requires Blender 5.3 and ray tracing on macOS.
+                    [--frame F] [--layer NAME] [--no-denoise] [--no-compositor] [--json]
+    Native Metal Combined with project denoising and compatible image-only compositing.
+    Requires Blender 5.3 and ray tracing on macOS.
     Defaults to the saved camera, frame and size, 96 samples, seed 17431. Embedded scripts stay off.
   neoblender three import <url|directory|index.html> --out capture.json [--fps 60 --frames N]
   neoblender three export <scene.json|capture.json|file.blend> --out viewer/

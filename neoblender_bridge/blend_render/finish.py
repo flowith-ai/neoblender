@@ -16,10 +16,17 @@ if film.stat().st_size != w * h * 48:
     raise ValueError("invalid native Combined film size")
 raw = np.memmap(film, dtype="<f4", mode="r", shape=(h, w, 3, 4))
 pixels = raw[::-1, :, 0] / np.float32(job["samples"])
+if info["denoising"]:
+    clean = folder / "denoised.rgb"
+    if clean.stat().st_size != w * h * 12:
+        raise ValueError("invalid denoised film size")
+    # Keep coverage from the actual camera samples. Only RGB is denoised.
+    pixels[..., :3] = np.memmap(clean, dtype="<f4", mode="r", shape=(h, w, 3))[::-1]
+    if np.any(pixels[..., 3] < 1):
+        pixels[pixels[..., 3] <= 0, :3] = 0
 if not np.isfinite(pixels).all():
     raise ValueError("nonfinite native Combined film")
 # Read the saved view curves as well as the look, display, exposure and gamma.
-# Do not run the compositor or any scene render operator.
 if bpy.ops.wm.open_mainfile(filepath=job["blend"], load_ui=False, use_scripts=False) != {"FINISHED"}:
     raise ValueError("cannot reload project color settings")
 scene = bpy.context.scene
@@ -33,4 +40,10 @@ scene.render.dither_intensity = 0
 image = bpy.data.images.new("NeoBlender Combined", width=w, height=h, alpha=True, float_buffer=True)
 image.alpha_mode = "PREMUL"
 image.pixels.foreach_set(pixels.ravel())
-image.save_render(str(folder / "result.png"), scene=scene)
+if info["compositing"]:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from compositor import compose
+
+    compose(scene, scene.view_layers[info["view_layer"]], image, w, h, folder / "result.png")
+else:
+    image.save_render(str(folder / "result.png"), scene=scene)
