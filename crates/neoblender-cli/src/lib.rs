@@ -160,6 +160,11 @@ fn error_info(e: &str) -> (&'static str, &'static str) {
             "EXPECT",
             "Declare expect(...) checks and fix failing measurements before exporting. No outputs were written.",
         )
+    } else if e.starts_with("macOS reset the GPU during ") {
+        (
+            "GPU_RESET",
+            "An automatic retry already failed. Run the render again with the same inputs to reuse any verified movie frames.",
+        )
     } else if e.starts_with("path conflict:") {
         (
             "OUTPUT_CONFLICT",
@@ -2405,6 +2410,14 @@ mod video_tests {
         let off = video_details(&AnimRenderStats::default(), 640, 480, mode, 25.);
         assert!(off["schedule"].is_null());
     }
+}
+
+#[test]
+fn gpu_reset_has_a_specific_retry_hint() {
+    let (code, hint) =
+        error_info("macOS reset the GPU during still rendering. The automatic retry failed: unknown device.");
+    assert_eq!(code, "GPU_RESET");
+    assert!(hint.contains("Run the render again"));
 }
 
 #[cfg(test)]

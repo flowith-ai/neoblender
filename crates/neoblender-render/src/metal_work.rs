@@ -19,7 +19,7 @@ struct State {
     workers: usize,
     producer: Option<ThreadId>,
     commands: usize,
-    faults: u64,
+    epoch: Epoch,
 }
 
 #[derive(Default)]
@@ -54,9 +54,9 @@ impl Work {
         Ok(())
     }
 
-    fn finish(&self, job: Job, failed: bool) {
+    fn finish(&self, job: Job, outcome: Outcome) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.faults += u64::from(failed);
+        s.epoch.record(outcome);
         match job {
             Job::Worker => s.workers -= 1,
             Job::Command => s.commands -= 1,
@@ -79,10 +79,13 @@ impl Work {
     }
 
     fn epoch(&self) -> Epoch {
-        let faults = self.state.lock().unwrap_or_else(|e| e.into_inner()).faults;
+        let epoch = self.state.lock().unwrap_or_else(|e| e.into_inner()).epoch;
         #[cfg(test)]
-        let faults = faults.wrapping_add(TEST_FAULTS.get());
-        Epoch(faults)
+        let epoch = Epoch {
+            faults: epoch.faults.wrapping_add(TEST_EPOCH.get().faults),
+            resets: epoch.resets.wrapping_add(TEST_EPOCH.get().resets),
+        };
+        epoch
     }
 }
 
@@ -92,17 +95,36 @@ static WORK: Work = Work {
         workers: 0,
         producer: None,
         commands: 0,
-        faults: 0,
+        epoch: Epoch { faults: 0, resets: 0 },
     }),
     idle: Condvar::new(),
 };
 
 /// An operation spanning several queues cannot rely solely on the last
 /// buffer reporting success. A fresh render may retry after a fault.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Epoch(u64);
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Epoch {
+    faults: u64,
+    resets: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Complete,
+    Failed,
+    Reset,
+}
 
 impl Epoch {
+    fn record(&mut self, outcome: Outcome) {
+        self.faults = self.faults.wrapping_add(u64::from(outcome != Outcome::Complete));
+        self.resets = self.resets.wrapping_add(u64::from(outcome == Outcome::Reset));
+    }
+
+    pub(crate) fn reset(self) -> bool {
+        self.resets != Self::current().resets
+    }
+
     pub(crate) fn current() -> Self {
         WORK.epoch()
     }
@@ -136,27 +158,89 @@ fn start(job: Job) -> Result<(), String> {
 /// Register *before* spawning a worker. For third-party synchronous APIs
 /// hold this guard through their own fence and error/readback checks.
 pub(crate) struct Worker {
-    failed: bool,
+    outcome: Outcome,
 }
 
 impl Worker {
-    pub(crate) fn device_error(&mut self) {
-        self.failed = true;
+    pub(crate) fn device_error(&mut self, message: &str) {
+        self.outcome = if reset_description(message) {
+            Outcome::Reset
+        } else {
+            Outcome::Failed
+        };
     }
 }
 
 pub(crate) fn worker() -> Result<Worker, String> {
     start(Job::Worker)?;
-    Ok(Worker { failed: false })
+    Ok(Worker {
+        outcome: Outcome::Complete,
+    })
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        WORK.finish(Job::Worker, self.failed);
+        WORK.finish(Job::Worker, self.outcome);
     }
 }
 
 type Command = ProtocolObject<dyn MTLCommandBuffer>;
+
+// Apple reports both the faulting process and innocent victims through
+// command buffer errors. Some drivers use Internal for all three callbacks
+// (including ordinary desktop interruptions). Never infer a reset from
+// elapsed time, an output path, or a render/encoder error string.
+fn reset_description(message: &str) -> bool {
+    message
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|part| {
+            matches!(
+                part,
+                "kIOGPUCommandBufferCallbackErrorHang"
+                    | "kIOGPUCommandBufferCallbackErrorInnocentVictim"
+                    | "kIOGPUCommandBufferCallbackErrorTimeout"
+            )
+        })
+        || {
+            let text = message.to_ascii_lowercase();
+            [
+                "device lost",
+                "device removed",
+                "gpu hang",
+                "gpu reset",
+                "device was reset",
+            ]
+            .iter()
+            .any(|what| text.contains(what))
+        }
+}
+
+// A failed OIDN device or filter setup can return before a plan exists.
+// Keep ordinary availability failures eligible for the usual fallback.
+pub(crate) fn setup_error(message: &str) {
+    if reset_description(message) {
+        let mut state = WORK.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.epoch.record(Outcome::Reset);
+    }
+}
+
+fn command_outcome(cb: &Command) -> Outcome {
+    use objc2_metal::MTLCommandBufferError as Code;
+    if cb.status() == MTLCommandBufferStatus::Completed || crate::metal_budget::interrupted(cb) {
+        return Outcome::Complete;
+    }
+    if let Some(error) = cb.error() {
+        // SAFETY: Metal owns the error domain for the life of the process.
+        let metal = unsafe { objc2_metal::MTLCommandBufferErrorDomain };
+        if &*error.domain() == metal
+            && (matches!(Code(error.code() as usize), Code::Timeout | Code::DeviceRemoved)
+                || reset_description(&error.localizedDescription().to_string()))
+        {
+            return Outcome::Reset;
+        }
+    }
+    Outcome::Failed
+}
 
 block2::global_block! {
     static FINISHED = |ptr: NonNull<Command>| -> () {
@@ -164,8 +248,7 @@ block2::global_block! {
         let cb = unsafe { ptr.as_ref() };
         // A typed desktop interruption has its own checked rollback point.
         // Its submitter still has to validate or replay the failed command.
-        let failed = cb.status() != MTLCommandBufferStatus::Completed && !crate::metal_budget::interrupted(cb);
-        WORK.finish(Job::Command, failed);
+        WORK.finish(Job::Command, command_outcome(cb));
     };
 }
 
@@ -173,8 +256,16 @@ block2::global_block! {
 // runs normal rendering commands and other concurrent tests see no fault.
 #[cfg(test)]
 thread_local! {
-    static TEST_FAULTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_EPOCH: std::cell::Cell<Epoch> = const { std::cell::Cell::new(Epoch { faults: 0, resets: 0 }) };
+    pub(crate) static RESET_ON_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FAULT_ON_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn simulate(outcome: Outcome) {
+    let mut epoch = TEST_EPOCH.get();
+    epoch.record(outcome);
+    TEST_EPOCH.set(epoch);
 }
 
 pub(crate) fn commit(cb: &Command) -> Result<(), String> {
@@ -184,8 +275,10 @@ pub(crate) fn commit(cb: &Command) -> Result<(), String> {
     unsafe { cb.addCompletedHandler(std::ptr::from_ref(&*FINISHED).cast_mut()) };
     cb.commit();
     #[cfg(test)]
-    if FAULT_ON_SUBMIT.replace(false) {
-        TEST_FAULTS.set(TEST_FAULTS.get() + 1);
+    if RESET_ON_SUBMIT.replace(false) {
+        simulate(Outcome::Reset);
+    } else if FAULT_ON_SUBMIT.replace(false) {
+        simulate(Outcome::Failed);
     }
     Ok(())
 }
@@ -215,6 +308,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_replays_once_and_ignores_unrelated_failures() {
+        for event in [
+            "Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)",
+            "kIOGPUCommandBufferCallbackErrorInnocentVictim",
+            "OIDN Metal: device lost",
+        ] {
+            assert!(reset_description(event));
+        }
+        for event in [
+            "kIOGPUCommandBufferCallbackErrorImpactingInteractivity",
+            "out of memory",
+            "bad argument",
+        ] {
+            assert!(!reset_description(event));
+        }
+        let mut calls = 0;
+        let error = crate::recovery::run(true, "still rendering", false, |attempt| {
+            assert_eq!(attempt.retrying, calls == 1);
+            calls += 1;
+            simulate(Outcome::Reset);
+            attempt.check()
+        })
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(
+            error.contains("macOS reset the GPU") && error.contains("run the render again"),
+            "{error}"
+        );
+
+        let mut calls = 0;
+        let error: Result<(), _> = crate::recovery::run(true, "still rendering", false, |_| {
+            calls += 1;
+            simulate(Outcome::Failed);
+            // Even a filename containing a driver message cannot trigger the retry.
+            Err("cannot write gpu hang.png".to_string())
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(error.unwrap_err(), "cannot write gpu hang.png");
+    }
+
+    #[test]
     fn shutdown_rejects_late_submissions_and_waits_for_every_owner() {
         let work = Work::default();
         work.start(Job::Command).unwrap();
@@ -225,9 +359,9 @@ mod tests {
                 std::thread::yield_now();
             }
             assert!(work.start(Job::Command).is_err());
-            work.finish(Job::Command, true);
+            work.finish(Job::Command, Outcome::Failed);
             assert!(!closing.is_finished());
-            work.finish(Job::Command, false);
+            work.finish(Job::Command, Outcome::Complete);
             closing.join().unwrap();
         });
         work.wait(true);
@@ -246,15 +380,15 @@ mod tests {
                 tx.send("started").unwrap();
                 work.start(Job::Command).unwrap();
                 tx.send("admitted").unwrap();
-                work.finish(Job::Command, false);
+                work.finish(Job::Command, Outcome::Complete);
             });
             assert_eq!(rx.recv().unwrap(), "started");
-            work.finish(Job::Command, false);
+            work.finish(Job::Command, Outcome::Complete);
             assert_eq!(
                 rx.recv_timeout(std::time::Duration::from_millis(20)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             );
-            work.finish(Job::Command, false);
+            work.finish(Job::Command, Outcome::Complete);
             assert_eq!(rx.recv().unwrap(), "admitted");
         });
         work.wait(false);
@@ -304,13 +438,13 @@ mod tests {
         let frame = work.epoch();
         work.start(Job::Command).unwrap();
         work.start(Job::Command).unwrap();
-        work.finish(Job::Command, true);
-        work.finish(Job::Command, false);
+        work.finish(Job::Command, Outcome::Failed);
+        work.finish(Job::Command, Outcome::Complete);
         work.wait(false);
         assert!(frame.check_in(&work).is_err());
         let retry = work.epoch();
         work.start(Job::Command).unwrap();
-        work.finish(Job::Command, false);
+        work.finish(Job::Command, Outcome::Complete);
         retry.check_in(&work).unwrap();
     }
 }

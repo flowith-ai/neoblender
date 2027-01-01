@@ -275,8 +275,7 @@ fn finish_device(api: &'static Api, dev: Handle, kind: &'static str) -> Option<M
         return None;
     }
     unsafe { (api.oidnCommitDevice)(dev) };
-    let mut msg: *const c_char = std::ptr::null();
-    if unsafe { (api.oidnGetDeviceError)(dev, &mut msg) } != 0 {
+    if !unsafe { setup_ok(api, dev, kind) } {
         return None;
     }
     Some(Mutex::new(Device {
@@ -742,7 +741,7 @@ impl Plan {
             if b.is_null() {
                 // The first allocation can fail before there is a plan to
                 // release. Consume its setup error on this same thread.
-                let _ = check_device(api, dev);
+                let _ = setup_ok(api, dev, kind);
                 return None;
             }
             Some(b)
@@ -819,7 +818,7 @@ impl Plan {
         })();
         // Drain the setup error even if allocation returned a null handle.
         // Otherwise it can be mistaken for a later execution failure.
-        if check_device(api, dev).is_err() || ok.is_none() {
+        if !setup_ok(api, dev, kind) || ok.is_none() {
             plan.release(api);
             return None;
         }
@@ -831,6 +830,17 @@ impl Plan {
 enum PlanError {
     Unavailable,
     Device(String),
+}
+
+unsafe fn setup_ok(api: &Api, dev: Handle, _kind: &str) -> bool {
+    let status = check_device(api, dev);
+    #[cfg(target_os = "macos")]
+    if _kind == "metal" {
+        if let Err(PlanError::Device(message)) = &status {
+            crate::metal_work::setup_error(message);
+        }
+    }
+    status.is_ok()
 }
 
 unsafe fn check_device(api: &Api, dev: Handle) -> Result<(), PlanError> {
@@ -1198,8 +1208,8 @@ unsafe fn execute_plan(
     };
     #[cfg(target_os = "macos")]
     let out = if let Some((mut worker, epoch)) = metal {
-        if matches!(out, Err(PlanError::Device(_))) {
-            worker.device_error();
+        if let Err(PlanError::Device(message)) = &out {
+            worker.device_error(message);
         }
         out.and_then(|pixels| {
             epoch.check().map_err(PlanError::Device)?;

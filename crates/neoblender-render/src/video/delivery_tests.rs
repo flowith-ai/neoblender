@@ -6,7 +6,7 @@ thread_local! {
     #[cfg(target_os = "macos")]
     static FAIL: Cell<Option<usize>> = const { Cell::new(None) };
     #[cfg(target_os = "macos")]
-    static DEVICE_LOSS: Cell<Option<usize>> = const { Cell::new(None) };
+    static RESETS: Cell<usize> = const { Cell::new(0) };
     #[cfg(target_os = "macos")]
     static INTERRUPT: Cell<bool> = const { Cell::new(false) };
 }
@@ -21,9 +21,9 @@ pub fn stop_at_commit(done: usize) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub fn inject_at_frame(i: usize) {
-    if DEVICE_LOSS.get() == Some(i) {
-        DEVICE_LOSS.set(None);
-        crate::metal_work::FAULT_ON_SUBMIT.set(true);
+    if i == 3 && RESETS.get() != 0 {
+        RESETS.set(RESETS.get() - 1);
+        crate::metal_work::RESET_ON_SUBMIT.set(true);
     }
     if INTERRUPT.get() {
         crate::metal_pt::movie::FAULTS.with(|f| {
@@ -226,8 +226,22 @@ fn metal_device_loss_rewinds_history_even_when_fallback_is_allowed() {
     let expected = pixels();
     fs::remove_file(&path).unwrap();
     // A host-only notification during frame four invalidates frame three.
-    DEVICE_LOSS.set(Some(3));
+    RESETS.set(1);
+    let retried = render().unwrap();
+    assert_eq!(retried.resumed_frames, 2);
+    assert_eq!(retried.cpu_frames, 0);
+    assert!(expected == pixels());
+    fs::remove_file(&path).unwrap();
+
+    // Lose the same frame on the retry too. No third attempt, no partial
+    // movie, no CPU substitution, and a later invocation can still resume.
+    RESETS.set(2);
     let error = render().unwrap_err();
+    assert_eq!(RESETS.get(), 0);
+    assert!(
+        error.contains("macOS reset the GPU") && error.contains("run the render again"),
+        "{error}"
+    );
     assert!(error.contains("previous frame invalidated"), "{error}");
     assert!(!path.exists());
     let resumed = render().unwrap();
@@ -236,4 +250,55 @@ fn metal_device_loss_rewinds_history_even_when_fallback_is_allowed() {
     assert!(expected == pixels());
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_movie_uses_authored_glossy_transport() {
+    if crate::metal_pt::device_name().is_none() {
+        return;
+    }
+    // A folded reflector lit by the world. Multiple glossy bounces
+    // amplify the difference between the film settings and defaults.
+    let mut session = neoblender_dsl::SceneSession::new();
+    session.eval_script(r#"
+        render_settings(clamp_indirect=10, filter_glossy=.35)
+        env("solid", color=#ffffff, strength=.52)
+        a=box(3.15,.02,3.1)|rot(0,0,-62.62)|move(.725,-.4,0)|mat("A",base_color=#dfdfdf,metallic=.6,roughness=.27,ior=1.48)
+        b=box(3.15,.02,3.1)|rot(0,0,62.62)|move(-.725,-.4,0)|mat("B",base_color=#dfdfdf,metallic=.22,roughness=.39,ior=1.48)
+        cam("view",pos=(0,-3,0),target=(0,0,0),lens=52)
+    "#, true).unwrap();
+    let scene = &session.scene;
+    let pose = neoblender_kernel::evaluate_frame(scene, 1.);
+    let opts = crate::PathTraceOptions {
+        width: 96,
+        height: 64,
+        samples: 128,
+        device: RenderDevice::Cpu,
+        denoise: false,
+        view: crate::ViewTransform::Standard,
+        ..Default::default()
+    };
+    let cpu = crate::render_pathtrace(scene, &pose, &opts);
+    let mut movie = AnimSequenceRenderer::new_for_video(
+        scene,
+        &pose,
+        opts.width,
+        opts.height,
+        opts.samples,
+        false,
+        false,
+        false,
+        false,
+        RenderDevice::Gpu,
+    )
+    .with_display(opts.view, 0.);
+    let PendingAnimFrame::Ready(gpu) = movie.try_gpu_frame(scene, &pose, None, &[], 0, false).unwrap() else {
+        panic!("synchronous film expected");
+    };
+    let mean = |image: &crate::ImageBuffer| {
+        image.rgba.chunks_exact(4).map(|px| f64::from(px[1])).sum::<f64>() / f64::from(opts.width * opts.height)
+    };
+    let (a, b) = (mean(&cpu), mean(&gpu));
+    assert!(a > 80. && (a - b).abs() < 0.8, "folded reflector: CPU {a}, GPU {b}");
 }

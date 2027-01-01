@@ -5691,13 +5691,51 @@ pub fn render_pathtrace_with_stats(
     frame: &EvaluatedFrame,
     opts: &PathTraceOptions,
 ) -> (ImageBuffer, PathTraceStats) {
-    let result = render_pathtrace_traced(scene, frame, opts);
-    apply_still_look(scene, opts, result)
+    // Keep the legacy, infallible Rust API's CPU contract. File writers
+    // use FilmBackground::render so they can report an exhausted retry.
+    render_still(scene, frame, opts, false).unwrap_or_else(|error| {
+        eprintln!("nb: {error} Falling back to CPU.");
+        let cpu = PathTraceOptions {
+            device: RenderDevice::Cpu,
+            ..opts.clone()
+        };
+        let result = try_trace(scene, frame, &cpu, false, None, None).expect("CPU fallback always enabled");
+        apply_still_look(scene, opts, result)
+    })
 }
 
 /// Like render_pathtrace_with_stats, but fail before a CPU trace when no
 /// GPU can complete the job. Useful for benchmarks and long references.
 pub fn render_pathtrace_gpu_only(
+    scene: &Scene,
+    frame: &EvaluatedFrame,
+    opts: &PathTraceOptions,
+) -> Result<(ImageBuffer, PathTraceStats), String> {
+    render_still(scene, frame, opts, true)
+}
+
+fn render_still(
+    scene: &Scene,
+    frame: &EvaluatedFrame,
+    opts: &PathTraceOptions,
+    require_gpu: bool,
+) -> Result<(ImageBuffer, PathTraceStats), String> {
+    let metal = opts.trace_device() != Ok(RenderDevice::Cpu);
+    crate::recovery::run(metal, "still rendering", false, |attempt| {
+        let result = if require_gpu {
+            gpu_still_once(scene, frame, opts)?
+        } else {
+            let result = try_trace(scene, frame, opts, attempt.retrying, None, None)?;
+            apply_still_look(scene, opts, result)
+        };
+        // Include guide filtering, post and optional readbacks, even if a
+        // permissive filter policy produced a usable-looking result.
+        attempt.check()?;
+        Ok(result)
+    })
+}
+
+fn gpu_still_once(
     scene: &Scene,
     frame: &EvaluatedFrame,
     opts: &PathTraceOptions,
@@ -6028,16 +6066,6 @@ fn prepare_still_with_motion(
     (ctx, post_rays, aperture, focus)
 }
 
-/// The path-traced picture before `look(...)` (applied by [`render_pathtrace_with_stats`] for stills and by the
-/// video writer per frame).
-fn render_pathtrace_traced(
-    scene: &Scene,
-    frame: &EvaluatedFrame,
-    opts: &PathTraceOptions,
-) -> (ImageBuffer, PathTraceStats) {
-    try_trace(scene, frame, opts, false, None, None).expect("CPU fallback always enabled")
-}
-
 enum FilmPass<'a> {
     Movie,
     // Only the multi-part Metal caustic pass accumulates independent films.
@@ -6129,6 +6157,7 @@ fn try_trace(
     let mut pre_denoised: Option<PreDenoised> = None;
     #[cfg(target_os = "macos")]
     if device != RenderDevice::Cpu && !crate::metal_pt::disabled() {
+        let epoch = crate::metal_work::Epoch::current();
         let cam = crate::metal_pt::Camera {
             eye: eye_f,
             fwd: fwd_f,
@@ -6187,7 +6216,7 @@ fn try_trace(
                 gpu_out = Some((g.color, g.albedo, g.normal));
             }
             Err(e) => {
-                if require_gpu {
+                if require_gpu || (pass.is_none() && epoch.reset()) {
                     return Err(e);
                 }
                 if device == RenderDevice::Gpu || neoblender_ir::envvar::var_os("DEBUG").is_some() {
@@ -9492,9 +9521,15 @@ impl AnimSequenceRenderer {
                 obj_inv: inc.obj_inv.clone(),
                 obj_tex: object_texspaces(scene, &inc.obj_ids),
                 env,
+                // Match the CPU shutter and still integrators. An empty
+                // scene here changes both bounce limits and the glossy
+                // response, even when the only light is the world.
+                transport: Transport {
+                    flat_lights: u32::from(lights.flat_lights),
+                    ..Transport::resolve(scene)
+                },
                 lights,
-                transport: Transport::resolve(&Scene::default()),
-                max_bounce: 12,
+                max_bounce: Transport::depth(scene, 12),
                 delta_glass: false,
                 stratify_glass: false,
                 sharp_caustics: false,

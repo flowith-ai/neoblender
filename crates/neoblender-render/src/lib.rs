@@ -56,6 +56,7 @@ mod metal_still;
 #[doc(hidden)]
 pub mod metal_work;
 pub mod microfacet;
+mod recovery;
 pub mod sampler;
 mod schedule;
 pub use schedule::ScheduleStats;
@@ -607,7 +608,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_fault_rejects_successful_still_movie_and_filter_readbacks() {
-        use crate::metal_work::FAULT_ON_SUBMIT;
+        use crate::metal_work::{FAULT_ON_SUBMIT, RESET_ON_SUBMIT};
         if crate::metal_pt::device_name().is_none() {
             return;
         }
@@ -630,6 +631,23 @@ mod tests {
         let error = still().err().expect("accepted stale still");
         assert!(error.contains("discarding GPU output"), "{error}");
         assert!(reference.rgba == still().unwrap().0.rgba);
+
+        // This time report a reset, including one through Auto (the
+        // default CLI, daemon and Studio film policy). Keep the same seed.
+        for (device, denoise) in [(RenderDevice::Gpu, false), (RenderDevice::Auto, true)] {
+            let opts = PathTraceOptions {
+                device,
+                denoise,
+                ..opts.clone()
+            };
+            let render = || FilmBackground::Scene.render(&scene, &frame, &opts).unwrap();
+            let expected = render().0;
+            RESET_ON_SUBMIT.set(true);
+            let (recovered, stats) = render();
+            assert!(!RESET_ON_SUBMIT.get());
+            assert_eq!(stats.device, "metal");
+            assert!(expected.rgba == recovered.rgba, "reset changed still pixels");
+        }
 
         let plane = vec![[0.5; 3]; 96 * 64];
         let filter = || denoise_metal_nn(96, 64, &plane, &plane, &plane);
