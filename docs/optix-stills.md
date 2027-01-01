@@ -18,13 +18,13 @@ For `--region` and MCP region edits, keep the same sampler as the original image
 
 ## Compare a still
 
+The [default-mode measurements](benchmarks/2027-01-01-optix-default/DEFAULT.md) include the sample caps, five fresh seeds, matched timings and both turntable geometries. Select a cap explicitly to repeat a row. The renderer does not recognize benchmark scenes or set the cap automatically.
+
 ```powershell
 cargo build --release --locked -p neoblender-render --features cuda --example gpu_bench --example production
 $env:BENCH_REQUIRE_GPU = "1"
 $env:BENCH_DEVICE = "gpu"
-$env:NB_DENOISER = "optix"
-$env:NB_ADAPTIVE = "0.01"
-$env:NB_ADAPTIVE_MIN = "0"
+Remove-Item Env:NB_DENOISER,Env:NB_ADAPTIVE,Env:NB_ADAPTIVE_MIN -ErrorAction SilentlyContinue
 $env:DENOISE = "1"
 $env:BENCH_FRAME = "0"
 $env:BENCH_PNG_TIMING = "1"
