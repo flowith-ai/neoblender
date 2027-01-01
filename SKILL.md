@@ -335,6 +335,98 @@ For delivery, pass `--require-expect` to native CLI `eval` or `require_expect: t
 - Lens and film look on path-traced stills and MP4: `look()` (restrained) or `look("cinema", vignette=0.35, chromatic=0.3, halation=0.5, grain=0.3)` (each 0..1; `look("none")` off); applied to the finished picture; not in studio previews, `--cycles` or `.blend`.
 - `cam("hero", frame="all", angle=(38, 25), fill=0.72, lens=50, dof_fstop=2.8)` · exact placement: `cam("hero", pos=(4,-4,2), target=(0,0,0.5), lens=35)` (`target=` also takes an object: its box center); with no `cam(...)` at all the scene is shot as `cam("main", frame="all")`
 
+### Following, banking, focus and dolly zoom
+
+These calls write ordinary animation keys. Put object motion first, then the travel of the
+camera, then optics. Re-run the block after editing an upstream path. Times include both ends.
+Use the path tracer for depth of field. All of these examples stand alone.
+
+Follow an animated object's world bounds centre (or an empty's origin). The offset is in
+world axes and defaults to the initial camera offset. Lag is a smoothing time in frames.
+Use zero for an exact lock. Roll in degrees can be a number or a pair of endpoints.
+
+```nb
+b = sphere(.1)
+anim(b,0..48,move=(2,0,0))
+cam("c",pos=(0,-1,.3),target=b)
+follow_cam("c",0..48,target=b,lag=2,roll=(-3,3))
+```
+
+Ride a smooth rail through the points. Leave out the target to look ahead along the rail.
+Bank scales the lean into turns (default 12 degrees on rails, 0 on follow cameras).
+Use `bank=0` for a level shot. The default rail speed is uniform along the sampled arc.
+
+```nb
+b = cube(.3)
+cam("c",pos=(-2,-1,1),target=b)
+rail_cam("c",0..48,points=[(-2,-1,1),(0,-2,1),(2,-1,.5)],target=b,bank=15)
+```
+
+Transfer the focal plane between moving subjects or points. A camera without an aperture
+gets f/2.8. Use the same subject twice to keep it in focus. Use `anim_cam` for numeric
+distances or to animate the aperture independently.
+
+```nb
+a = sphere(.1) | move(-.15,0,0)
+b = cube(.2) | move(.15,1,0)
+cam("c",pos=(0,-1,0),target=(0,0,0))
+rack_focus("c",0..36,from=a,to=b,fstop=2)
+```
+
+Scale the camera-to-target distance and focal length together, retaining the apparent
+size at the target plane. Apply this after a follow, rail, orbit or dolly move.
+For an independent zoom over a straight move, use `dolly_cam` and `anim_cam`.
+
+```nb
+b = cube(.3)
+cam("c",pos=(0,-3,1),target=b,lens=70)
+dolly_zoom("c",0..48,factor=.5)
+```
+
+### Groups, dominoes and rolling
+
+`grid(columns,rows,spacing=1,center=(0,0,0))` makes up to 16,384 centred positions for
+`inst` in row order. Use a pair for different X and Y spacing. Stagger accepts a list or a
+quoted prefix ending in `*`. The range is the first leg, with `delay` frames per step
+(default 1) or `spread` frames total. Distance uses the rest pivots in world space and
+assigns equal offsets at equal distances. Random order is repeatable for the same seed.
+Use move, rot and scale as in `anim`. Adjacent legs share their boundary.
+
+```nb
+inst(cube(.08),at=grid(40,25,spacing=.1),prefix="cell")
+stagger("cell_*",0..12,order="distance",origin=(0,0,0),spread=40,move=(0,0,.2))
+```
+
+```nb
+a = cube(.2)
+b = cube(.2) | move(1,0,0)
+stagger([a,b],0..12,delay=3,rot=(0,0,90))
+stagger([a,b],24..36,order="random",seed=7,move=(0,0,1))
+```
+
+A straight row of 2–512 rigid rectangular tiles tips from one contact to the next.
+The range covers the whole cascade. The origin is the first leading foot. Yaw turns the
+row from +X in degrees. Size is thickness along the row, width across it, then height.
+Pitch must exceed thickness and the diagonal of pitch and thickness must be shorter
+than the tile. Give each row its own prefix. Rows do not interact.
+
+```nb
+dominoes(32,0..90,size=(.018,.05,.1),pitch=.048,mat="white_ceramic")
+```
+
+`roll_path` moves the centre of a sphere or the origin of an empty along a rail and
+accumulates rotation by distance / radius. Use the rolling radius in scene units.
+Points and up (default +Z) are in parent coordinates. Avoid tangents parallel to up.
+`rail_points` samples the same curve for a tube, optionally offset sideways and down
+in the moving frame. For translation alone use `follow_path`.
+
+```nb
+p = [(0,0,.1),(1,.25,.1),(2,0,.1)]
+track = tube(rail_points(p,drop=.11),.01)
+ball = sphere(.1)
+roll_path(ball,0..60,points=p,radius=.1)
+```
+
 ### Animation & Articulated Rigs (FK + IK)
 - `timeline(fps=30, frames=90)`
   - Frame numbers are inclusive. To export only the middle of an animation,
