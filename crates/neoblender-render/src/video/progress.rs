@@ -46,7 +46,17 @@ pub fn estimate_timeline(
     };
     let spp = samples.div_ceil(steps).clamp(1, 4);
     let eval = |t| neoblender_kernel::evaluate_frame(scene, t);
-    let start = eval(first as f64);
+    // Match the initial acceleration structure to the first trace just
+    // as in the full renderer. A one-frame pilot has no warm-up pass.
+    let interval = options.shutter.min(1.) as f64 / steps as f64;
+    let start = eval(
+        first as f64
+            + if gpu && options.shutter > 1e-4 {
+                pose_offset(interval, 0, 1)
+            } else {
+                0.
+            },
+    );
     let mut probe = AnimSequenceRenderer::new_for_video(scene, &start, w, h, spp, false, false, false, false, device);
     probe.locked_seed = sampling.seed();
     if device == RenderDevice::Gpu && !probe.stats.used_gpu {
@@ -69,7 +79,13 @@ pub fn estimate_timeline(
         let timer = Instant::now();
         if probe.stats.used_gpu {
             let (mut ends, poses) = if options.shutter > 1e-4 {
-                gpu_shutter_poses(t, options.shutter.min(1.) as f64 / steps as f64, 1, &eval)
+                gpu_shutter_poses(
+                    t,
+                    interval,
+                    1,
+                    &eval,
+                    Some(&|at| neoblender_kernel::evaluate_camera_endpoint(scene, at)),
+                )
             } else {
                 (Vec::new(), Vec::new())
             };
