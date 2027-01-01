@@ -675,6 +675,15 @@ pub fn housing(size: [f64; 3], radius: f64, edge: f64, wall: f64, segs: u32) -> 
         let (s, c) = quarter(i);
         section.push((edge * (1. - c), z - edge * (1. - s), c, s));
     }
+    // A Boolean operation rebuilds corner normals. Separate each flat
+    // cap from its fillet by a narrow planar ring so that smoothing the
+    // tangent edge cannot tilt the large triangles across the panel.
+    let support = |(inset, height, radial, vertical): (f64, f64, f64, f64)| {
+        let width = (edge * 0.25).min((radius - inset) * 0.5);
+        (inset + width, height, radial, vertical)
+    };
+    section.insert(0, support(section[0]));
+    section.push(support(*section.last().unwrap()));
     let mut points = Vec::new();
     let mut normals = Vec::new();
     let mut faces = Vec::new();

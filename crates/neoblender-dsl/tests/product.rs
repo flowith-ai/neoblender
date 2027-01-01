@@ -83,3 +83,29 @@ fn reject_bad_sizes_and_unavailable_characters() {
         assert!(SceneSession::new().eval_script(&format!("body={src}"), true).is_err());
     }
 }
+
+#[test]
+fn cuts_do_not_pull_the_fillet_highlight_across_the_flat_panel() {
+    let mut s = SceneSession::new();
+    s.eval_script(
+        r#"_blank = housing(.18,.11,.03,.022,edge=.003,wall=.005,segs=18)
+_panel = _blank | cut(cyl(.009,.06,segs=64),at=[(.037,.002,0)])
+body = _panel | cut(stencil("A-07",.012,.002),at=[(-.033,.002,.015)])"#,
+        true,
+    )
+    .unwrap();
+    let m = &s.scene.meshes[&s.scene.objects["body"].mesh_id];
+    assert!(m.topology_stats().watertight);
+    let lid = m.aabb().max.z;
+    let mut inspected = 0;
+    for (tri, normals) in m.indices.iter().zip(m.corner_normals()) {
+        let p = tri.map(|i| m.positions[i as usize]);
+        if p.iter().all(|v| (v[2] - lid).abs() < 1e-7) && p.iter().any(|v| v[0].abs() < 0.072 && v[1].abs() < 0.04) {
+            inspected += 1;
+            for n in normals {
+                assert!(n[2] > 0.999999, "tilted normal {n:?} on panel {p:?}");
+            }
+        }
+    }
+    assert!(inspected > 20);
+}
