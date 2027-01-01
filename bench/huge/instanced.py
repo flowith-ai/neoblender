@@ -299,6 +299,7 @@ def bind(mat, lo, hi, o):
         with project.context(o.name_full, mat.name_full):
             m = program(mat).copy()
             project.diagnostics(m)
+        m["project_object"] = o.name_full
         m["emission_sampling"] = getattr(mat.cycles, "emission_sampling", "AUTO")
     else:
         m = program(mat).copy()
@@ -316,7 +317,10 @@ def bind(mat, lo, hi, o):
     if "boundary" in m:
         volume = m.pop("boundary")
         m["medium_index"] = len(materials)
-        materials.append(dict(volume, node_instance=m["node_instance"]))
+        interior = dict(volume, node_instance=m["node_instance"])
+        if project:
+            interior.update(project_object=o.name_full, surface_node=volume.get("surface_node", "Volume"))
+        materials.append(interior)
     materials.append(m)
     return m
 
@@ -566,6 +570,11 @@ def paths(o, ps, emitter_start):
     mesh = o.data
     uv = next((j for j, l in enumerate(mesh.uv_layers) if l.active_render), 0)
     mode = m["channels"]
+    # A single attribute fits in the legacy root. For several, keep the
+    # active UV intact and interleave all named values in strand order.
+    packed = project and len(mode) > 1
+    if packed:
+        m["strand_channels"] = [stats["extra"], stats["strands"]]
     parent = ps.particles[0]
     # The render depsgraph provides child paths in world coordinates. Keep
     # original endpoints, taper and source emitter coordinates for each strand.
@@ -628,19 +637,25 @@ def paths(o, ps, emitter_start):
         if cached is None and mesh.uv_layers:
             root[:, :2] = emitter_uv(ids, uv)
             loaded_uv = uv
+        if packed:
+            layers = np.zeros((ni, len(mode), 4), np.float32)
         if cached is None and mode:
-            for kind, name in mode:
+            for slot, (kind, name) in enumerate(mode):
                 if kind == "uv":
                     layer = mesh.uv_layers.find(name)
                     if project and layer < 0 and begin == first:
                         project.missing_channel(m, kind, name, None)
-                    if layer >= 0 and layer != loaded_uv:
+                    if packed and layer >= 0:
+                        layers[:, slot, :2] = emitter_uv(ids, layer)
+                        layers[:, slot, 3] = 1
+                    elif layer >= 0 and layer != loaded_uv:
                         root[:, :2] = emitter_uv(ids, layer)
                         loaded_uv = layer
                 else:
                     layer = mesh.vertex_colors.find(name)
                     if layer >= 0:
-                        root[:, 4:7] = vector_block(
+                        target = layers[:, slot] if packed else root[:, 4:8]
+                        target[:, :3] = vector_block(
                             (
                                 ps.mcol_on_emitter(
                                     md, particle=parent, particle_no=i, vcol_no=layer
@@ -650,12 +665,19 @@ def paths(o, ps, emitter_start):
                             ni,
                             3,
                         )
-                        root[:, 7] = 1
+                        target[:, 3] = 1
                     elif project and begin == first:
                         project.missing_channel(m, kind, name, None)
                     elif begin == first:
                         warnings.append([o.name, "missing strand color", name])
-        if root[0, 7]:
+        if packed:
+            for slot, (kind, _) in enumerate(mode):
+                if kind != "uv":
+                    rgb = layers[:, slot, :3]
+                    rgb[:] = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+            layers.tofile(extra)
+            stats["extra"] += ni * len(mode)
+        elif root[0, 7]:
             rgb = root[:, 4:7]
             rgb[:] = np.where(
                 rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4

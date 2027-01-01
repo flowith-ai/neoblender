@@ -178,6 +178,16 @@ class ProjectSurface(Surface):
             self.issues.append(
                 "legacy Hair BSDF on curves: reflection/transmission can leave backlit strands too dark"
             )
+        if n.type == "BSDF_PRINCIPLED" and not n.mute:
+            transmission = n.inputs["Transmission Weight"]
+            normal = n.inputs["Normal"]
+            if normal.is_linked and (transmission.is_linked or transmission.default_value > 0):
+                source = normal.links[0].from_node
+                if source.type == "BUMP" and not source.mute:
+                    self.issues.append(
+                        f"{source.name} (BUMP) on transmissive surface: projected pixel footprint, "
+                        "reflected highlights and refracted detail can differ"
+                    )
         if n.type in ("BSDF_GLASS", "BSDF_REFRACTION") and n.distribution == "BECKMANN":
             roughness = n.inputs["Roughness"]
             if roughness.is_linked or roughness.default_value:

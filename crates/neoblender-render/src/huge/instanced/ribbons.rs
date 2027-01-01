@@ -95,7 +95,14 @@ fn split(keys: &mut [Root], chunk: usize) {
     split(right, chunk);
 }
 
-fn reorder(points: &mut [u8], arcs: &mut [u8], roots: &mut [u8], stride: usize, chunk: usize) {
+fn reorder(
+    points: &mut [u8],
+    arcs: &mut [u8],
+    roots: &mut [u8],
+    attributes: Option<(&mut [u8], usize)>,
+    stride: usize,
+    chunk: usize,
+) {
     let mut keys: Vec<Root> = points
         .chunks_exact(stride * 16)
         .enumerate()
@@ -108,7 +115,10 @@ fn reorder(points: &mut [u8], arcs: &mut [u8], roots: &mut [u8], stride: usize, 
         })
         .collect();
     split(&mut keys, chunk);
-    for (buf, width) in [(points, 16 * stride), (arcs, 4 * stride), (roots, 32)] {
+    for (buf, width) in [(points, 16 * stride), (arcs, 4 * stride), (roots, 32)]
+        .into_iter()
+        .chain(attributes)
+    {
         let source = buf.to_vec();
         for (dest, (_, i)) in buf.chunks_exact_mut(width).zip(&keys) {
             dest.copy_from_slice(&source[i * width..][..width]);
@@ -116,7 +126,42 @@ fn reorder(points: &mut [u8], arcs: &mut [u8], roots: &mut [u8], stride: usize, 
     }
 }
 
-// All three streams are private uploads. If two assets share storage,
+// Offset in float4s and number of interleaved attributes. Partitioned
+// curves still reference the original material and its first strand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Channels {
+    pub offset: u32,
+    pub width: u32,
+}
+
+impl Channels {
+    pub fn read(s: &Shape, material: &serde_json::Value, capacity: u32) -> Result<Option<Self>> {
+        let Some(data) = material.get("strand_channels") else {
+            return Ok(None);
+        };
+        let width = material["channels"].as_array().ok_or("missing strand inputs")?.len() as u64;
+        let start = data[0].as_u64().ok_or("missing strand attribute offset")?;
+        let first = data[1].as_u64().ok_or("missing strand ordinal")?;
+        let index = (s.channel as u64).checked_sub(first).ok_or("invalid strand ordinal")?;
+        if !(2..=8).contains(&width) || start > capacity as u64 || s.stride < 4 {
+            return Err("invalid strand attribute layout".into());
+        }
+        let offset = start + index * width;
+        if offset + s.count as u64 * width > capacity as u64 || offset > (u32::MAX >> 4) as u64 {
+            return Err("invalid strand attribute span".into());
+        }
+        Ok(Some(Self {
+            offset: offset as u32,
+            width: width as u32,
+        }))
+    }
+
+    pub fn packed(self) -> u32 {
+        (self.offset << 4) | self.width
+    }
+}
+
+// All streams are private uploads. If two assets share storage,
 // leave their index order intact so either can address the original data.
 pub(super) fn cluster(
     assets: &[Shape],
@@ -124,6 +169,8 @@ pub(super) fn cluster(
     points: &mut super::Buffer,
     arcs: &mut super::Buffer,
     roots: &mut super::Buffer,
+    channels: &mut super::Buffer,
+    layouts: &[Option<Channels>],
 ) -> Result<()> {
     let mut curves: Vec<_> = assets.iter().filter(|s| s.stride >= 4).collect();
     curves.sort_unstable_by_key(|s| s.base);
@@ -144,10 +191,20 @@ pub(super) fn cluster(
         let s = assets[id as usize];
         let count = s.count + range.clone().map(|j| assets[j as usize].count).sum::<u32>();
         let n = count.checked_mul(s.stride).ok_or("curve span")?;
+        let attributes = if let Some(layout) = layouts[id as usize] {
+            let size = count.checked_mul(layout.width).ok_or("curve attribute span")?;
+            Some((
+                super::region(channels, layout.offset, size, 16)?,
+                layout.width as usize * 16,
+            ))
+        } else {
+            None
+        };
         reorder(
             super::region(points, s.base, n, 16)?,
             super::region(arcs, s.base, n, 4)?,
             super::region(roots, s.channel, count, 32)?,
+            attributes,
             s.stride as usize,
             s.count as usize,
         );
@@ -176,7 +233,8 @@ mod tests {
             roots.extend([i; 32]);
         }
         let before = points.clone();
-        reorder(&mut points, &mut arcs, &mut roots, 7, 5);
+        let mut layers: Vec<u8> = (0u8..10).flat_map(|i| [i, 100 + i]).collect();
+        reorder(&mut points, &mut arcs, &mut roots, Some((&mut layers, 2)), 7, 5);
         let mut seen = [false; 10];
         for (j, root) in roots.chunks_exact(32).enumerate() {
             let i = root[0] as usize;
@@ -184,11 +242,24 @@ mod tests {
             assert!(!seen[i]);
             seen[i] = true;
             assert_eq!(root, [i as u8; 32]);
+            assert_eq!(&layers[2 * j..][..2], &[i as u8, 100 + i as u8]);
             assert_eq!(&points[j * 112..][..112], &before[i * 112..][..112]);
             for k in 0..7 {
                 assert_eq!(&arcs[(j * 7 + k) * 4..][..4], &[i as u8, k as u8, 0, 0]);
             }
         }
+    }
+
+    #[test]
+    fn multiple_root_inputs_stay_in_bounds_after_partitioning() {
+        let mat = serde_json::json!({"strand_channels":[21, 8], "channels":[["attr","a"], ["uv","b"]]});
+        let s = shape(11, 4);
+        let layout = Channels::read(&s, &mat, 35).unwrap().unwrap();
+        assert_eq!(layout, Channels { offset: 27, width: 2 });
+        assert_eq!(layout.packed(), 27 * 16 + 2);
+        assert!(Channels::read(&s, &mat, 34).is_err());
+        assert!(Channels::read(&Shape { channel: 7, ..s }, &mat, 35).is_err());
+        assert!(Channels::read(&s, &serde_json::json!({}), 0).unwrap().is_none());
     }
 
     fn shape(stride: u32, count: u32) -> Shape {

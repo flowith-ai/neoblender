@@ -501,7 +501,9 @@ impl Program {
         }
         let bump_reference = match graph.get("bump_reference") {
             None => 0,
-            Some(id) if instanced && graph["version"] == 2 && leaves.len() == 1 => {
+            // Displacement supplies a common reference normal before the
+            // surface is split into closures. Every leaf header stores it.
+            Some(id) if instanced && graph["version"] == 2 => {
                 let slot = index(id, ops.len())?;
                 if ops[slot][0] != "bump" {
                     return Err("invalid displacement normal".into());

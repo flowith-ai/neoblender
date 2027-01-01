@@ -255,6 +255,16 @@ impl Shape {
     }
 }
 
+fn material_error(m: &Value, reason: &str) -> String {
+    if let Some(object) = m["project_object"].as_str() {
+        let name = m["name"].as_str().unwrap_or("Material");
+        let node = m["surface_node"].as_str().unwrap_or("Material Output");
+        format!("{object} / {name} / {node}: {reason}")
+    } else {
+        format!("{}: {reason}", m["name"])
+    }
+}
+
 #[derive(Deserialize)]
 struct Counts {
     corners: u32,
@@ -1019,7 +1029,7 @@ fn render_inner<'scope>(
         } else {
             Program::read_instanced(dir, m, &mut atlas)
         }
-        .map_err(|e| format!("{}: {e}", m["name"]))?;
+        .map_err(|e| material_error(m, &e))?;
         features.observe(m);
         let n = code.len();
         offsets.push((
@@ -1203,8 +1213,28 @@ fn render_inner<'scope>(
     let parts = ribbons::partition(&mut spec.assets)?;
     let meshes = build_budget::Meshes::new(&spec.assets)?;
     let mut copies = Vec::new();
+    let root_inputs = spec
+        .assets
+        .iter()
+        .map(|s| {
+            if spec.project && s.stride > 0 {
+                let material = spec.materials.get(s.mat).ok_or("strand material index")?;
+                ribbons::Channels::read(s, material, c.extra).map_err(|e| material_error(material, &e))
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
     if !parts.is_empty() {
-        ribbons::cluster(&spec.assets, &parts, &mut points, &mut arcs, &mut roots)?;
+        ribbons::cluster(
+            &spec.assets,
+            &parts,
+            &mut points,
+            &mut arcs,
+            &mut roots,
+            &mut channels,
+            &root_inputs,
+        )?;
     }
     if !parts.is_empty() || !meshes.extra.is_empty() {
         let mut expanded = ribbons::expand(&parts, &mut descriptors, data, &mut copies)?;
@@ -1221,23 +1251,24 @@ fn render_inner<'scope>(
         build_budget::check_serial(w, if profile { h } else { 1 }, dispatch_lanes, dense_scene)?;
     }
     let row_limit = if dense_scene {
-        let limit = build_budget::trace_rows(w, dispatch_lanes)?;
-        // Imported scenes keep visibility, contact queries and continuation
-        // in the same dispatch. Leave headroom on the shared desktop GPU,
-        // preserving absolute sample and pixel indices even at one row.
-        if spec.project {
-            (limit / 2).max(1)
-        } else {
-            limit
-        }
+        build_budget::trace_rows(w, dispatch_lanes)?
     } else {
         u32::MAX
     };
+    // Project visibility, contact queries and optional camera guides add
+    // work per path even on small meshes. Preserve the single-row minimum
+    // on wide images and leave the existing hard limits above in effect.
+    let row_limit = if spec.project {
+        row_limit.min((8192 / w / dispatch_lanes).max(1))
+    } else {
+        row_limit
+    };
+    let serial_bands = dense_scene || spec.project;
     let mut instances = buf_with(d, &descriptors).ok_or("instances")?;
     drop(descriptors);
     let mut meta = vec![];
     let mut index = vec![];
-    for s in &spec.assets {
+    for (s, root_input) in spec.assets.iter().zip(root_inputs) {
         let &(offset, flags, attrs) = offsets.get(s.mat).ok_or("material index")?;
         let base = s.base as u64;
         let count = s.count as u64;
@@ -1247,7 +1278,7 @@ fn render_inner<'scope>(
             || nch > 8
             || if stride > 0 {
                 stride < 4
-                    || nch > 1
+                    || (nch > 1 && root_input.is_none())
                     || base + stride * count > c.points as u64
                     || s.channel as u64 + count > c.strands as u64
                     || !matches!(attrs, 0)
@@ -1257,11 +1288,14 @@ fn render_inner<'scope>(
                     || (attrs != 0 && attrs as u64 != 3 * count)
             }
         {
-            return Err("invalid geometry span".into());
+            return Err(material_error(&spec.materials[s.mat], "invalid geometry span"));
         }
         // Hair uses the last lane for root UVs. A solid triangle can
         // instead reference the interior shader on the same physical hit.
-        let mut extra = u32::from(spec.materials[s.mat]["channels"][0][0] == "uv");
+        let mut extra = root_input.map_or_else(
+            || u32::from(spec.materials[s.mat]["channels"][0][0] == "uv"),
+            ribbons::Channels::packed,
+        );
         let mut flags = flags;
         if non_tree_clamp && stride == 0 && mesh_emission(&spec.materials[s.mat]) {
             if can_draw[s.mat] {
@@ -1956,10 +1990,13 @@ fn render_inner<'scope>(
     // queue scan / permutation, each path stage and the final film filter.
     // Separate command buffers add overhead; never mix these with timings.
     let split = std::env::var_os("NB_INSTANCED_TIMESTAMPS").is_some();
-    // NB_FOOTPRINT keeps per-lane trace results separate from history.
-    // Only this adaptive production path has a verified replay boundary.
+    // In a standalone project NB_FOOTPRINT gives every camera lane a
+    // fresh weight, film and guide slot. Only reconstruction updates the
+    // accumulated frame. As in adaptive mode we can discard an interrupted
+    // group up to that boundary, even after earlier groups have completed.
+    let private_project_film = spec.project && mapped.is_none() && !extended_film;
     let replayable = reconstruction.is_some()
-        && estimate.is_some()
+        && (estimate.is_some() || private_project_film)
         && !profile
         && !split
         && !debug_interval
@@ -2135,7 +2172,7 @@ fn render_inner<'scope>(
             // previous one, so the GPU never idles while this thread wakes,
             // reads counts and encodes. Sizing lags by one measured band.
             let pipelined =
-                wave && !deferred && !split && !profile && !debug_interval && !dense_scene && continuations.is_some();
+                wave && !deferred && !split && !profile && !debug_interval && !serial_bands && continuations.is_some();
             let mut serial_tail = false;
             let mut inflight: Option<QueuedBand> = None;
             let mut sequence = 0usize;
@@ -2432,11 +2469,16 @@ fn render_inner<'scope>(
                                 enc.endEncoding();
                                 encoded.set(encoded.get() + 1);
                                 let more_stages = stage + 1 < steps;
-                                let limit = retry.limit(throttle.get().trace(stage_capacity, steps, dense_scene));
+                                // Even a two-row band with several inline visibility walks
+                                // can impede desktop interaction. Split at stage fences so
+                                // the sample IDs, continuation order and filter stay intact.
+                                let batch_steps = if spec.project { steps.min(2) } else { steps };
+                                let limit =
+                                    retry.limit(throttle.get().trace(stage_capacity, batch_steps, serial_bands));
                                 if (more_stages || has_film)
                                     && (split
                                         || (more_stages && encoded.get() >= limit.stages)
-                                        || (!more_stages && (replayable || dense_scene || throttle.get().active())))
+                                        || (!more_stages && (replayable || serial_bands || throttle.get().active())))
                                 {
                                     boundary(&mut cb, if phase == 1 { "visibility" } else { "trace_shade" }, stage)?;
                                 }

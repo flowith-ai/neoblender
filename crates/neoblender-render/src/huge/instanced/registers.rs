@@ -148,6 +148,13 @@ mod tests {
         assert_eq!(p.rows[leaf + 1][2], p.rows[normal][3]);
         assert_ne!(p.rows[leaf][2], p.rows[leaf + 1][2]);
         assert_ne!(p.rows[leaf][2], p.rows[leaf + 1][3]);
+        desc["node_graph"]["leaves"] = json!([[0, 0, inputs], [2, 0, inputs]]);
+        let mut mixed = read(&desc).unwrap();
+        compact(&mut mixed);
+        for start in [leaf, leaf + 8] {
+            assert_eq!(mixed.rows[start][2], mixed.rows[bump][3]);
+            assert_eq!(mixed.rows[start + 1][2], mixed.rows[normal][3]);
+        }
         for bad in [0, 2, 7] {
             desc["node_graph"]["bump_reference"] = json!(bad);
             assert!(read(&desc).is_err());

@@ -271,6 +271,14 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
         float4 root=b.roots[2u*(mesh.channel+strand)];
         q.uv=root.xy;
         q.strandColor=mesh.rootOrVolume?float4(root.xy,0,1):b.roots[2u*(mesh.channel+strand)+1u];
+#ifdef NB_PROJECT_CAPTURE
+        // Zero channelStride identifies a strand. Keep that distinction
+        // for Hair Info, BSDF tangents and bump visibility.
+        if(mesh.rootOrVolume>1u){
+            uint layers=mesh.rootOrVolume&15u;
+            q.channels=b.channels+(mesh.rootOrVolume>>4u)+strand*layers;
+        }
+#endif
         // Hair Info Random uses the two-word Jenkins hash of (ordinal, 0).
         // Subtract four from all lanes to reuse the three-word initializer.
         // Old exports use a nonnegative per-system particle index.

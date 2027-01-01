@@ -1041,6 +1041,9 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
 #endif
                 value=buf[q.attributes.x]*weights.x+buf[q.attributes.y]*weights.y+buf[q.attributes.z]*weights.z;
             }
+#ifdef NB_PROJECT_CAPTURE
+            else if(q.channels!=nullptr)value=q.channels[mode/8u];
+#endif
             uint field=mode%8u;
             val=field==3u?float3(value.w):field>=2u?float3(avg3(value.xyz)):value.xyz;
             break;
