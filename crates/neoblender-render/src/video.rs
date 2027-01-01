@@ -953,6 +953,7 @@ pub fn render_timeline_with_delivery(
 
 /// A complete custom sequence, or a nonempty contiguous prefix followed
 /// by lazily sampled scene times (a single repeated pose for a fixed scene).
+#[derive(Clone, Copy)]
 struct FrameSource<'a> {
     // Only the native timeline can evaluate cameras independently. Custom
     // callbacks may position the camera using arbitrary scene state.
@@ -993,6 +994,30 @@ fn render_clip(
     sampling: VideoSampling,
     out_path: &Path,
     delivery: Option<Delivery>,
+) -> Result<AnimRenderStats, String> {
+    let metal = sampling.device(device).resolve() != RenderDevice::Cpu;
+    crate::recovery::run(metal, "video rendering", delivery.is_some_and(|d| d.json), |attempt| {
+        render_clip_once(
+            scene, input, width, height, mode, vopts, device, view, exposure, sampling, out_path, delivery, attempt,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_clip_once(
+    scene: &Scene,
+    input: FrameSource<'_>,
+    width: u32,
+    height: u32,
+    mode: VideoMode,
+    vopts: VideoOptions,
+    device: RenderDevice,
+    view: crate::ViewTransform,
+    exposure: f32,
+    sampling: VideoSampling,
+    out_path: &Path,
+    delivery: Option<Delivery>,
+    attempt: &mut crate::recovery::Attempt,
 ) -> Result<AnimRenderStats, String> {
     let mut device = sampling.device(device);
     let first_index = input.first_index;
@@ -1050,7 +1075,6 @@ fn render_clip(
         && !crate::pathtracer::denoise_disabled_by_env()
         && neoblender_ir::envvar::var("VIDEO_DENOISE").as_deref() == Ok("temporal");
     let rgb = path_traced && (stills || temporal);
-
     #[cfg(target_os = "macos")]
     let shot = match mode {
         VideoMode::PathTrace { denoise: true, .. } if !is_gif && vopts.temporal_stability => {
@@ -1103,6 +1127,18 @@ fn render_clip(
             let hardware = gpu.then(crate::pathtracer::gpu_device_name);
             let settings = format!("{first} {first_index} {} {} {width} {height} {mode:?} {vopts:?} {device:?} {hardware:?} {view:?} {exposure:?} {sampling:?} {}",
                 input.count, input.has_next, policy.allow_cpu_fallback);
+            // Older Metal movies ignored authored light paths. Don't
+            // append newly lit frames to a prefix rendered with defaults.
+            #[cfg(target_os = "macos")]
+            let settings = if gpu
+                && (scene.cycles.is_some()
+                    || scene.render_settings.clamp_indirect.is_some()
+                    || scene.render_settings.filter_glossy.is_some())
+            {
+                format!("{settings} metal-scene-transport-v1")
+            } else {
+                settings
+            };
             let key = checkpoint::fingerprint(scene, &settings)?;
             let mut log = checkpoint::Checkpoint::open(
                 out_path,
@@ -1131,6 +1167,7 @@ fn render_clip(
             match estimate_timeline(scene, &range, width, height, mode, vopts, device, sampling) {
                 Ok(estimate) => estimate,
                 Err(error) if device != RenderDevice::Gpu || policy.allow_cpu_fallback => {
+                    attempt.check()?;
                     eprintln!("nb: movie probe failed ({error}), estimating on CPU");
                     estimate_timeline(scene, &range, width, height, mode, vopts, RenderDevice::Cpu, sampling)?
                 }
@@ -1145,6 +1182,7 @@ fn render_clip(
             estimate,
         ));
     }
+    attempt.check()?;
     let (encoder, mut stdin) = encoder::Encoder::start(
         scene.timeline.fps,
         (width, height),
@@ -1189,6 +1227,9 @@ fn render_clip(
                 exposure,
                 ..Default::default()
             };
+            // Independent stills already own a per-image retry. A second retry
+            // here would multiply that budget and re-render unrelated frames.
+            attempt.disable();
             render_stills(scene, input.iter(), &opts, &mut stdin, &mut anim_stats)
         }
         #[cfg(target_os = "macos")]
@@ -1267,7 +1308,10 @@ fn render_clip(
             };
             let mut renderer = make_renderer();
             let failover = device != RenderDevice::Gpu || delivery.is_some_and(|p| p.allow_cpu_fallback);
-            let require_gpu = device == RenderDevice::Gpu;
+            if let Err(error) = attempt.check() {
+                return encoder.finish(stdin, Err(error), anim_stats);
+            }
+            let require_gpu = device == RenderDevice::Gpu || attempt.retrying;
             if require_gpu && !renderer.stats.used_gpu {
                 let error = renderer.gpu_session_error.unwrap_or_else(|| {
                     if scene.environment.bloom.is_some() {
@@ -1327,6 +1371,7 @@ fn render_clip(
             #[cfg(target_os = "macos")]
             let epoch = renderer.stats.used_gpu.then(crate::metal_work::Epoch::current);
             let check_device = || -> Result<(), String> {
+                attempt.check()?;
                 #[cfg(target_os = "macos")]
                 if let Some(epoch) = epoch {
                     epoch.check()?;
@@ -1678,7 +1723,11 @@ fn render_clip(
                 if let Some(log) = checkpoint.take().filter(|log| log.done > resumed) {
                     match log.discard_last() {
                         Ok(()) => reason.push_str("; previous frame invalidated, rerun to resume"),
-                        Err(e) => reason.push_str(&format!("; could not invalidate previous checkpoint: {e}")),
+                        Err(e) => {
+                            // Never reopen a record we failed to invalidate.
+                            attempt.disable();
+                            reason.push_str(&format!("; could not invalidate previous checkpoint: {e}"));
+                        }
                     }
                 }
                 return encoder.finish(stdin, Err(reason), anim_stats);
@@ -1721,7 +1770,7 @@ fn render_clip(
         }
     };
 
-    let stats = encoder.finish(stdin, write_res, anim_stats)?;
+    let stats = encoder.finish(stdin, write_res.and_then(|()| attempt.check()), anim_stats)?;
     if let Some(log) = checkpoint {
         log.finish();
     }
