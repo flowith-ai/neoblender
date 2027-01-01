@@ -163,7 +163,7 @@ fn main() {
                     "{}",
                     serde_json::json!({
                         "mode": "still", "scene": stem, "frame": frame, "glass_samples": opts.glass_samples, "w": w, "h": h, "spp": spp, "denoise": denoise,
-                        "device": st.device, "denoiser": st.denoiser, "first_ms": first,
+                        "device": st.device, "denoiser": st.denoiser, "optix_passes": st.optix_passes, "first_ms": first,
                         "first_trace_ms": first_trace, "first_denoise_ms": first_den,
                         "warm_with_png_ms": (!png_times.is_empty()).then(|| median(png_times)),
                         "warm_ms": median(times), "trace_ms": median(trace), "denoise_ms": median(den),

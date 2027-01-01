@@ -12,6 +12,12 @@
 extern "C" {
 #endif
 
+// Still flags shared with cuda_pt.rs. Any nonzero value enables the
+// lens, receiver and transport corrections. Movies leave all bits clear.
+#define NB_ORDERED_ENV 2u
+#define NB_DUAL_FILTER 4u
+#define NB_BUDGET_FILTER 8u
+
 // What the local light-selection weights read of an analytic light (round 14), in the launch parameters so every
 // lane of a warp reads the same light through the constant cache. a = (centre / position xyz, luminance of Le);
 // b = (rect normal or spot axis xyz, rect area or point radius); c = (kind 0 rect / 1 point / 2 sun, has_spot,

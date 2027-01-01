@@ -156,9 +156,10 @@ pub struct PathTraceOptions {
     pub glass_samples: u32,
     /// Total bounce limit (Cycles "Total", default 12).
     pub max_bounces: u32,
-    /// Use the higher quality sampler on OptiX stills. With the OptiX denoiser
-    /// this also averages two orientations of the same noisy frame.
+    /// Force OptiX still quality even with NB_OPTIX_QUALITY=0.
     pub optix_quality: bool,
+    /// For region edits, preserve the full frame's OptiX denoiser decision.
+    pub optix_passes: Option<u32>,
     pub denoise: bool,
     pub seed: u64,
     pub view: ViewTransform,
@@ -170,7 +171,7 @@ pub struct PathTraceOptions {
     /// margin for the denoiser and pass the full frame's [`Self::denoise_scale`]; post effects that spread light
     /// over the frame (bloom) are not applied to a window.
     pub window: Option<PixelRect>,
-    /// Denoiser input scale (the autoexposure of OIDN and of the Metal UNet) to use instead of measuring it on
+    /// Denoiser input scale (OIDN or Metal UNet autoexposure, or OptiX HDR intensity) to use instead of measuring it on
     /// the traced pixels. A window must denoise with its full frame's value ([`PathTraceStats::denoise_scale`]).
     pub denoise_scale: Option<f32>,
 }
@@ -279,9 +280,55 @@ pub fn quality_samples(name: &str) -> Option<u32> {
 /// Samples of `--quality final`.
 pub const FINAL_SPP: u32 = 128;
 
+/// Resolve once from full-film parameters, including for a cropped trace.
+/// This decision is recorded with the image so old and new films cannot mix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum OptixStill {
+    Legacy,
+    Compact,
+    Uniform,
+    Ordered,
+}
+
+impl OptixStill {
+    pub(crate) fn adaptive(self, spp: u32, denoise: bool) -> Option<crate::adaptive::Adaptive> {
+        // A constant world has no rare bright map texels. Allow the first
+        // aligned 16-sample check here. Keep the noise threshold, the
+        // neighbourhood check and every explicit minimum unchanged.
+        let minimum = if denoise && self == Self::Uniform { 8 } else { 0 };
+        crate::adaptive::Adaptive::for_still_with_min(spp, denoise, minimum)
+    }
+}
+
 impl PathTraceOptions {
-    pub(crate) fn use_optix_quality(&self) -> bool {
-        self.optix_quality || neoblender_ir::envvar::var("OPTIX_QUALITY").as_deref() == Ok("1")
+    /// Effective policy when tracing a still on NVIDIA. Other devices and
+    /// animation sessions decide independently.
+    pub fn use_optix_quality(&self) -> bool {
+        // Raw comparisons rely on matching the CPU sample stream. Keep it
+        // unless the caller explicitly requests the OptiX proposals.
+        self.optix_quality
+            || (cfg!(feature = "cuda")
+                && match neoblender_ir::envvar::var("OPTIX_QUALITY").as_deref() {
+                    Ok("0") => false,
+                    Ok("1") => true,
+                    _ => self.denoise && self.width >= 4 && self.height >= 4 && !denoise_disabled_by_env(),
+                })
+    }
+
+    pub(crate) fn optix_still(&self, scene: &Scene) -> OptixStill {
+        if !self.use_optix_quality() {
+            return OptixStill::Legacy;
+        }
+        // For small preview budgets the map build and second filter cost
+        // more than they save. Count full-film paths, never pixels in a crop.
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        if self.samples < 32 && pixels.saturating_mul(u64::from(self.samples)) < (64 << 20) {
+            OptixStill::Compact
+        } else if scene.environment.preset == neoblender_ir::EnvPreset::Solid && scene.environment.hdri_path.is_none() {
+            OptixStill::Uniform
+        } else {
+            OptixStill::Ordered
+        }
     }
 
     pub(crate) fn trace_device(&self) -> Result<RenderDevice, String> {
@@ -327,6 +374,7 @@ impl Default for PathTraceOptions {
             glass_samples: 0,
             max_bounces: 12,
             optix_quality: false,
+            optix_passes: None,
             denoise: true,
             seed: 42,
             view: ViewTransform::AgX,
@@ -340,13 +388,14 @@ impl Default for PathTraceOptions {
 
 #[derive(Debug, Clone, Default)]
 pub struct PathTraceStats {
+    /// Number of OptiX denoiser orientations used for this frame (zero for other filters).
+    pub optix_passes: u32,
     pub trace_ms: f64,
     pub denoise_ms: f64,
     pub denoiser: &'static str,
     /// "metal", "optix" (NVIDIA, `--features cuda`) or "cpu"
     pub device: &'static str,
-    /// Input scale the denoiser ran with (OIDN / Metal UNet autoexposure, or the one passed in
-    /// [`PathTraceOptions::denoise_scale`]); `None` for A-Trous, OptiX or no denoiser.
+    /// Input scale the denoiser ran with, including OptiX HDR intensity on quality stills.
     pub denoise_scale: Option<f32>,
 }
 
@@ -6026,6 +6075,8 @@ fn try_trace(
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut cuda_denoiser: &'static str = "optix";
     #[cfg(feature = "cuda")]
+    let mut optix_passes = 0;
+    #[cfg(feature = "cuda")]
     if gpu_out.is_none() && device != RenderDevice::Cpu {
         let cam = crate::cuda_pt::Camera {
             eye: eye_f,
@@ -6038,6 +6089,12 @@ fn try_trace(
             focus,
         };
         let gpu_denoise = denoise && cuda_gpu_denoise();
+        // Includes the movie fallback that traces one frame at a time.
+        let plan = if pass.is_none() {
+            opts.optix_still(scene)
+        } else {
+            OptixStill::Legacy
+        };
         match crate::cuda_pt::render(
             ctx,
             &cam,
@@ -6049,10 +6106,16 @@ fn try_trace(
             // run.
             ((!denoise || gpu_denoise) && scene.environment.bloom.is_none() && !post_wanted)
                 .then_some((opts.view, opts.exposure)),
-            adaptive,
-            opts.use_optix_quality(),
+            if plan == OptixStill::Uniform {
+                plan.adaptive(spp, denoise_frame)
+            } else {
+                adaptive
+            },
+            plan,
+            opts,
         ) {
             Ok(g) => {
+                optix_passes = g.optix_passes;
                 if let Some(rgba) = g.rgba {
                     // Denoised and display-transformed on the GPU: nothing left for the CPU.
                     let img = ImageBuffer {
@@ -6068,7 +6131,8 @@ fn try_trace(
                             denoise_ms: g.denoise_ms,
                             denoiser: if gpu_denoise { g.denoiser } else { "none" },
                             device: "optix",
-                            denoise_scale: None,
+                            optix_passes,
+                            denoise_scale: g.optix_intensity,
                         },
                     ));
                 }
@@ -6078,7 +6142,7 @@ fn try_trace(
                 pre_denoised = g.denoised.map(|v| PreDenoised {
                     hdr: v,
                     ms: g.denoise_ms,
-                    scale: None,
+                    scale: g.optix_intensity,
                 });
                 gpu_out = Some((g.color, g.albedo, g.normal));
                 used_device = "optix";
@@ -6196,6 +6260,10 @@ fn try_trace(
     )?;
     if used_device == "optix" && st.denoiser == "optix" {
         st.denoiser = cuda_denoiser;
+        #[cfg(feature = "cuda")]
+        {
+            st.optix_passes = optix_passes;
+        }
     }
     Ok((img, st))
 }
@@ -8271,6 +8339,7 @@ fn finish_hdr<E>(
         final_hdr,
         PathTraceStats {
             trace_ms,
+            optix_passes: 0,
             denoise_ms,
             denoiser,
             device,
