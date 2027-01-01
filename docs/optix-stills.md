@@ -61,6 +61,8 @@ Interior has persistent differences around the window and sunlit floor. Solstice
 
 For a matched timing comparison, sweep **both** builds from 8 samples in steps of 8. Choose the first cap that passes for all five seeds in each build, then time fresh pairs at those caps. Use a new process per side, one warm-up plus three complete renders per process, and the time through PNG write. The [PR results](https://github.com/flowith-ai/neoblender/pull/95) include the regressions.
 
+Before quoting a speedup, verify each selected cap on different seeds. The [follow-up benchmark](benchmarks/2027-01-01-windows-nvidia/OPTIX.md) shows where Flange and Relay missed their initial targets, records the retries and times a new set of seeds after freezing the caps.
+
 ## Preview an existing production benchmark snapshot
 
 The OptiX example reads the repository's existing flat benchmark snapshot. It does not introduce another project importer. The instanced project capture used by the Metal CLI in [#89](https://github.com/flowith-ai/neoblender/pull/89) has a different format. The CUDA example accepts a completed snapshot directory, not a .blend file or a Metal instance cache.
