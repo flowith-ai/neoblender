@@ -461,6 +461,11 @@ fn dispatch_tool(
                                 let (info, prepared) =
                                     crate::export_native(&session.scene, p, pose.as_ref(), bake_materials, 4. / 3.)?;
                                 text.push_str(&format!("EXPORT[{}]: {}\n", p_str, info));
+                                if ext == "glb" {
+                                    for note in crate::glb_notes(&prepared, &Default::default()) {
+                                        text.push_str(&format!("WARN[GLB]: {note}\n"));
+                                    }
+                                }
                                 // .glb / .obj / .stl / .3mf read back: lines only when the file differs from the scene.
                                 if let Some(rb) =
                                     crate::readback::read_back_from(&prepared, &session.scene, p, pose.as_ref())
@@ -742,6 +747,9 @@ fn dispatch_tool(
                     let mut content = vec![
                         json!({"type":"text","text":format!("Blender {} render ({}x{}, {} spp, {:.1}ms, device={}) -> {}", mode, w, h, samples, st.render_ms, st.device, tmp_path)}),
                     ];
+                    for note in &st.warnings {
+                        content.push(json!({"type":"text","text":format!("WARN[Blender]: {note}")}));
+                    }
                     if out_path.is_none() {
                         if let Ok(bytes) = std::fs::read(&tmp_path) {
                             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);

@@ -488,7 +488,7 @@ fn export_native<'a>(
 
 fn blend_details(st: &neoblender_bridge::CompileStats) -> serde_json::Value {
     serde_json::json!({"objects":st.objects,"materials":st.materials,"rigs":st.rigs,"actions":st.actions,
-        "ms":st.compile_ms, "editable_booleans":st.editable_booleans,"boolean_fallbacks":st.boolean_fallbacks})
+        "ms":st.compile_ms, "warnings":st.warnings, "editable_booleans":st.editable_booleans,"boolean_fallbacks":st.boolean_fallbacks})
 }
 
 // Resolve offsets before sampling any poses. Keep the scene's timeline
@@ -648,8 +648,64 @@ fn video_details(st: &AnimRenderStats, width: u32, height: u32, mode: VideoMode,
     })
 }
 
+/// A clean geometry readback does not imply a viewer can reproduce the shot.
+fn glb_notes(scene: &neoblender_ir::Scene, output: &neoblender_bridge::BlenderOutput) -> Vec<&'static str> {
+    use neoblender_ir::{AnimChannel, LightKind, ProceduralTex};
+    let mut notes = Vec::new();
+    let env = &scene.environment;
+    if !scene.cameras.is_empty()
+        || *env != neoblender_ir::Environment::default()
+        || output.view.is_some()
+        || output.exposure.is_some()
+    {
+        notes.push(
+            "GLB omits world lighting, camera background, fog and display grading. Configure the viewer separately.",
+        );
+    }
+    if output.shutter.is_some_and(|v| v > 1e-4) || output.motion_steps.is_some() {
+        notes.push("GLB has no native shutter or motion sampling settings.");
+    }
+    if scene
+        .cameras
+        .iter()
+        .any(|c| c.dof_fstop.is_some() || c.dof_focus_dist.is_some())
+        || scene
+            .animations
+            .iter()
+            .any(|t| matches!(t.channel, AnimChannel::CameraFocus | AnimChannel::CameraFstop))
+    {
+        notes.push("Focus distance and aperture are camera extras. Core glTF does not render depth of field.");
+    }
+    if scene
+        .animations
+        .iter()
+        .any(|t| matches!(t.channel, AnimChannel::CameraLens))
+    {
+        notes.push("Animated field of view requires KHR_animation_pointer. Other viewers use a fixed lens.");
+    }
+    if scene.lights.iter().any(|l| match l.kind {
+        LightKind::Area { .. } => true,
+        LightKind::Point { radius, .. } => radius > 0.,
+        LightKind::Sun { angle_deg, .. } => angle_deg > 0.,
+        _ => false,
+    }) {
+        notes.push("KHR_lights_punctual uses points for area lights and omits emitter radius and sun angle.");
+    }
+    if scene
+        .materials
+        .values()
+        .any(|m| m.graph.is_some() || !matches!(m.procedural, ProceduralTex::None))
+    {
+        notes.push("Core glTF cannot replay procedural shaders or node graphs. Bake supported maps for portability.");
+    }
+    notes
+}
+
 fn blend_notes(st: &neoblender_bridge::CompileStats) -> String {
     let mut notes = String::new();
+    for message in &st.warnings {
+        notes.push_str(&format!("WARN[Blender]: {message}\n"));
+    }
     for (name, count) in &st.editable_booleans {
         notes.push_str(&format!("EDITABLE[{name}]: {count} Boolean modifier(s)\n"));
     }
@@ -1357,13 +1413,24 @@ fn eval_with_sheet(
     let _core = neoblender_render::studio_render_scope(&session.scene);
     // The scene's pinned clamp / glossy filter, before any render reads the integrator switches.
     neoblender_render::apply_render_settings(&session.scene);
+    let dimensions = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-W" | "-H" | "--width" | "--height"));
+    let output = neoblender_bridge::BlenderOutput {
+        width: dimensions.then_some(width),
+        height: dimensions.then_some(height),
+        view: look_given.then(|| look.name().to_string()),
+        exposure: exposure_given.then_some(exposure),
+        shutter: args.iter().any(|a| a == "--shutter").then_some(shutter),
+        motion_steps,
+    };
     for out_str in &outs {
         let p = Path::new(out_str);
         // The scene handed to a mesh exporter, read back against the written file below.
         let mut exported: Option<std::borrow::Cow<neoblender_ir::Scene>> = None;
         let mut details = serde_json::json!({});
         if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("blend")) {
-            let b = BlenderBridge::discover(None)?;
+            let b = BlenderBridge::discover(None)?.with_output(output.clone());
             b.ensure_running()?;
             let ev = current();
             let bscene = prepare_scene_for_blender(&session.scene, ev, width as f64 / height.max(1) as f64);
@@ -1402,6 +1469,25 @@ fn eval_with_sheet(
             }
         }
         if readback::Format::of(p) == Some(readback::Format::Glb) {
+            if let Some(scene) = &exported {
+                let mut notes = glb_notes(scene, &output);
+                if mesh_only_glb {
+                    if !include_cameras_glb && !session.scene.cameras.is_empty() {
+                        notes.push("bpy glTF export omits cameras unless export_cameras=True.");
+                    }
+                    if !session.scene.lights.is_empty() {
+                        notes.push("bpy mesh export omits lights.");
+                    }
+                }
+                if !notes.is_empty() {
+                    details["warnings"] = serde_json::json!(notes);
+                    if !json_out {
+                        for note in notes {
+                            eprintln!("WARN[GLB]: {note}");
+                        }
+                    }
+                }
+            }
             if let Some(side) = bake_materials {
                 details["bake_materials"] = serde_json::json!(side);
             }
@@ -1754,7 +1840,7 @@ fn eval_with_sheet(
     }
 
     if blend_out.is_some() || cycles_out.is_some() || eevee_out.is_some() {
-        let b = BlenderBridge::discover(None)?;
+        let b = BlenderBridge::discover(None)?.with_output(output.clone());
         b.ensure_running()?;
         let ev = current();
         let bscene = prepare_scene_for_blender(&session.scene, ev, width as f64 / height.max(1) as f64);
@@ -1782,9 +1868,12 @@ fn eval_with_sheet(
             artifact(
                 Path::new(p),
                 "cycles",
-                serde_json::json!({"width":width,"height":height,"requested_spp":blender_samples,"device":st.device,"ms":st.render_ms}),
+                serde_json::json!({"width":width,"height":height,"requested_spp":blender_samples,"device":st.device,"ms":st.render_ms,"warnings":st.warnings}),
             );
             if !json_out {
+                for note in &st.warnings {
+                    eprintln!("WARN[Blender]: {note}");
+                }
                 println!(
                     "CYCLES {}: {}x{} {}spp device={} in {:.1}ms",
                     p, width, height, blender_samples, st.device, st.render_ms
@@ -1804,9 +1893,12 @@ fn eval_with_sheet(
             artifact(
                 Path::new(p),
                 "eevee",
-                serde_json::json!({"width":width,"height":height,"requested_spp":blender_samples,"device":st.device,"ms":st.render_ms}),
+                serde_json::json!({"width":width,"height":height,"requested_spp":blender_samples,"device":st.device,"ms":st.render_ms,"warnings":st.warnings}),
             );
             if !json_out {
+                for note in &st.warnings {
+                    eprintln!("WARN[Blender]: {note}");
+                }
                 println!("EEVEE {}: {}x{} in {:.1}ms", p, width, height, st.render_ms);
             }
         }
@@ -2067,6 +2159,24 @@ USAGE:
 #[cfg(test)]
 mod video_tests {
     use super::*;
+
+    #[test]
+    fn glb_reports_losses_even_when_geometry_roundtrips() {
+        let mut scene = neoblender_ir::Scene::default();
+        scene.cameras.clear();
+        assert!(glb_notes(&scene, &Default::default()).is_empty());
+        let mut cam = scene.active_camera();
+        cam.dof_fstop = Some(2.8);
+        scene.cameras.push(cam);
+        let output = neoblender_bridge::BlenderOutput {
+            shutter: Some(0.5),
+            ..Default::default()
+        };
+        let messages = glb_notes(&scene, &output).join(" ");
+        for word in ["shutter", "aperture", "background"] {
+            assert!(messages.contains(word), "{messages}");
+        }
+    }
 
     #[test]
     fn only_one_shot_exports_defer_layout_retention() {
