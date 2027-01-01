@@ -1430,8 +1430,8 @@ fn eval_with_sheet(
         let mut exported: Option<std::borrow::Cow<neoblender_ir::Scene>> = None;
         let mut details = serde_json::json!({});
         if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("blend")) {
+            // compile_to_blend connects or starts the appropriate worker itself.
             let b = BlenderBridge::discover(None)?.with_output(output.clone());
-            b.ensure_running()?;
             let ev = current();
             let bscene = prepare_scene_for_blender(&session.scene, ev, width as f64 / height.max(1) as f64);
             let st = b.compile_to_blend(&bscene, p)?;
@@ -1841,7 +1841,6 @@ fn eval_with_sheet(
 
     if blend_out.is_some() || cycles_out.is_some() || eevee_out.is_some() {
         let b = BlenderBridge::discover(None)?.with_output(output.clone());
-        b.ensure_running()?;
         let ev = current();
         let bscene = prepare_scene_for_blender(&session.scene, ev, width as f64 / height.max(1) as f64);
         if let Some(ref p) = blend_out {
