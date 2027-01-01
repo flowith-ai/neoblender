@@ -3146,7 +3146,6 @@ fn guide_pass(
     anim_temporal: bool,
 ) -> Result<GuidePass, String> {
     let mode = guide_mode();
-    let parallel = params.env_solid & still_sampling::QUALITY != 0 && has_transmission && !has_transparent && mode == 0;
     let samples: u32 = match mode {
         2 | 3 => 2,
         _ => {
@@ -3158,18 +3157,16 @@ fn guide_pass(
                     .clamp(1, 4)
             } else if !has_transmission || has_transparent {
                 2
-            } else if parallel {
-                16
             } else {
                 8
             }
         }
     };
-    // More independent guide rays resolve thin reflections before OIDN.
-    // The existing work cap reduces the tile size as the lane count grows.
-    let compact = neoblender_ir::envvar::var("GUIDE_COMPACT").ok();
+    // Keep transmission on the direct eight-sample pass even for quality
+    // stills. On M4 Pro, the bounded 16-lane path has failed in this
+    // command buffer. Compact dispatch must be explicitly requested.
     let lanes = compact_guide_lanes(
-        compact.as_deref().or(parallel.then_some("16")),
+        neoblender_ir::envvar::var("GUIDE_COMPACT").ok().as_deref(),
         params.width,
         params.height,
     );
