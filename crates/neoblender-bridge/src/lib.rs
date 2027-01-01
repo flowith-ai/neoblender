@@ -74,8 +74,22 @@ pub struct BlenderInfo {
     pub bridge_mode: Option<String>,
 }
 
+/// Per-export choices. An absent setting preserves the authored scene value.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BlenderOutput {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub view: Option<String>,
+    pub exposure: Option<f32>,
+    pub shutter: Option<f32>,
+    pub motion_steps: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompileStats {
+    /// Lossy or unsupported features reported by the scene compiler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Successful editable stacks by object id and number of modifiers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub editable_booleans: BTreeMap<String, usize>,
@@ -100,6 +114,9 @@ pub struct CompileStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderStats {
+    /// Lossy or unsupported features reported by the scene compiler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default)]
     pub out_png: Option<String>,
     #[serde(default)]
@@ -631,6 +648,7 @@ fn default_socket_path() -> PathBuf {
 
 #[derive(Debug, Clone)]
 pub struct BlenderBridge {
+    output: BlenderOutput,
     pub socket_path: PathBuf,
     pub blender_bin: PathBuf,
     pub bridge_dir: PathBuf,
@@ -749,6 +767,12 @@ fn bridge_mode() -> String {
 }
 
 impl BlenderBridge {
+    /// Pass output settings to compilation without mutating the scene or worker defaults.
+    pub fn with_output(mut self, output: BlenderOutput) -> Self {
+        self.output = output;
+        self
+    }
+
     /// Discover the headless Blender runtime and `neoblender_bridge/` directory.
     ///
     /// Prefers headless `bpy` Python (`.venv-bpy/bin/python` or `$NEOBLENDER_BPY_PYTHON`),
@@ -764,6 +788,7 @@ impl BlenderBridge {
             bridge_dir,
             is_bpy_python,
             oneshot: Default::default(),
+            output: BlenderOutput::default(),
         })
     }
 
@@ -951,6 +976,7 @@ impl BlenderBridge {
         let temp_guard = TempFileGuard::write_scene_json(scene)?;
         let params = json!({
             "scene_json_path": temp_guard.path().to_string_lossy(),
+            "output": self.output,
             "out_blend": abs_blend.to_string_lossy(),
         });
         let val = self.rpc_with_autostart("compile_scene", params, Duration::from_secs(300))?;
@@ -977,6 +1003,7 @@ impl BlenderBridge {
             None => None,
         };
         let mut params = json!({
+            "output": self.output,
             "out_png": abs_png.to_string_lossy(),
             "engine": engine.as_str(),
             "width": width,
@@ -1007,6 +1034,7 @@ impl BlenderBridge {
             None => None,
         };
         let mut params = json!({
+            "output": self.output,
             "out_mp4": abs_mp4.to_string_lossy(),
             "engine": engine.as_str(),
             "width": width,
@@ -1832,6 +1860,7 @@ mod tests {
             bridge_dir: dir.clone(),
             is_bpy_python: false,
             oneshot: Default::default(),
+            output: BlenderOutput::default(),
         };
         (dir, bridge)
     }

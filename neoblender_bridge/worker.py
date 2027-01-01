@@ -165,13 +165,14 @@ def _handle_compile_scene(params: Dict[str, Any]) -> Dict[str, Any]:
     if scene_dict is None:
         raise ValueError("compile_scene requires 'scene' or 'scene_json_path'")
     out_blend = params.get("out_blend")
-    return compiler.compile_scene(scene_dict, out_blend=out_blend)
+    return compiler.compile_scene(scene_dict, out_blend=out_blend, output=params.get("output"))
 
 
 def _handle_render_still(params: Dict[str, Any]) -> Dict[str, Any]:
     scene_dict = _load_scene_param(params)
+    stats = {}
     if scene_dict is not None:
-        compiler.compile_scene(scene_dict, out_blend=params.get("out_blend"))
+        stats = compiler.compile_scene(scene_dict, out_blend=params.get("out_blend"), output=params.get("output"))
 
     out_png = params.get("out_png")
     if not out_png:
@@ -217,6 +218,7 @@ def _handle_render_still(params: Dict[str, Any]) -> Dict[str, Any]:
         "render_ms": round(render_ms, 2),
         "device": device_label,
         "engine": engine_id,
+        "warnings": stats.get("warnings", []),
         "width": scene.render.resolution_x,
         "height": scene.render.resolution_y,
         "samples": samples,
@@ -227,8 +229,9 @@ def _handle_render_still(params: Dict[str, Any]) -> Dict[str, Any]:
 
 def _handle_render_animation(params: Dict[str, Any]) -> Dict[str, Any]:
     scene_dict = _load_scene_param(params)
+    stats = {}
     if scene_dict is not None:
-        compiler.compile_scene(scene_dict, out_blend=params.get("out_blend"))
+        stats = compiler.compile_scene(scene_dict, out_blend=params.get("out_blend"), output=params.get("output"))
 
     out_mp4 = params.get("out_mp4")
     if not out_mp4:
@@ -322,6 +325,7 @@ def _handle_render_animation(params: Dict[str, Any]) -> Dict[str, Any]:
         "render_ms": round(render_ms, 2),
         "device": device_label,
         "engine": engine_id,
+        "warnings": stats.get("warnings", []),
         "bytes": size_bytes,
     }
 
