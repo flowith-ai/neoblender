@@ -307,8 +307,15 @@ case = housing(.18,.11,.03,.02) | material("space_gray_aluminum")
 shot("white_studio",balance="edges",aspect="4:5")
 ```
 
+When comparing glass with Cycles, keep the same physical interfaces in both scenes.
+Two faces at exactly the same depth leave the first hit ambiguous. NeoBlender resolves
+opposing glass and metal surfaces as a thin air gap. For a separate cover, model that
+gap explicitly on both sides. Here the cover sits 0.2 mm above the plate in metre units.
+Keep the preset's alpha (0.45) and transmission weight (0.85) as distinct inputs.
+
 ```nb
-lens = housing(.09,.07,.022,.015) | material("frosted_glass")
+plate = housing(.086,.066,.002,.013,edge=.0005) | ground() | material("polished_aluminum")
+lens = housing(.09,.07,.022,.015) | ground() | move(0,0,.0022) | material("frosted_glass")
 shot("white_studio",angle=(40,25))
 ```
 

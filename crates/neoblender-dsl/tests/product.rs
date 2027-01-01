@@ -109,3 +109,23 @@ body = _panel | cut(stencil("A-07",.012,.002),at=[(-.033,.002,.015)])"#,
     }
     assert!(inspected > 20);
 }
+
+#[test]
+fn glass_cover_keeps_the_air_gap_and_separate_alpha_and_transmission() {
+    let mut s = SceneSession::new();
+    s.eval_script(
+        r#"plate = housing(.086,.066,.002,.013,edge=.0005) | ground() | material("polished_aluminum")
+lens = housing(.09,.07,.022,.015) | ground() | move(0,0,.0022) | material("frosted_glass")
+shot("white_studio",angle=(40,25))"#,
+        true,
+    )
+    .unwrap();
+    let pose = neoblender_kernel::evaluate_frame(&s.scene, 0.);
+    let gap = pose.object_aabb["lens"].min.z - pose.object_aabb["plate"].max.z;
+    assert!((gap - 0.0002).abs() < 1e-10);
+    let glass = &s.scene.materials[&s.scene.objects["lens"].material_id];
+    assert_eq!(
+        (glass.roughness, glass.ior, glass.alpha, glass.transmission),
+        (0.28, 1.5, 0.45, 0.85)
+    );
+}
