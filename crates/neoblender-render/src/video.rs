@@ -397,9 +397,21 @@ fn gpu_shutter_poses(
     let mut starts = Vec::with_capacity(steps);
     let mut ends = Vec::with_capacity(steps);
     for i in 0..steps {
-        starts.push(evaluate(at(i)));
+        // A refit holds geometry fixed while rays interpolate the camera.
+        // Holding the left pose here puts moving objects half a step behind
+        // the CPU. Keep the left time for camera up keys, and the left lens,
+        // eye and target, but evaluate transforms (including skinning) at
+        // the same midpoint as cpu_poses. Never interpolate across a cut.
+        let left = evaluate(at(i));
+        starts.push(EvaluatedFrame {
+            frame: left.frame,
+            camera_pos: left.camera_pos,
+            camera_target: left.camera_target,
+            camera_optics: left.camera_optics,
+            ..evaluate(frame + shutter * (i as f64 + 0.5) / steps as f64)
+        });
         let mut end = evaluate(at(i + 1).next_down().max(at(i)));
-        // Only the start supplies geometry. Keep the full end pose for
+        // Only the midpoint supplies geometry. Keep the full end pose for
         // auto-framing if the evaluator didn't resolve a camera direction.
         let mut len2 = 0.;
         for (p, t) in end.camera_pos.iter().zip(end.camera_target) {
@@ -1849,6 +1861,94 @@ mod tests {
                     assert_eq!(renderer.stats.single_frame_gpu_frames, 0);
                 }
             }
+        }
+    }
+
+    fn moving_bead() -> Scene {
+        let mut session = neoblender_dsl::SceneSession::new();
+        session
+            .eval_script(
+                r#"timeline(start=0,end=1,fps=24)
+a=sphere(.18)|mat("emissive_cyan",base_color=#ff0000,emission_color=#ff0000,emission_strength=2)
+anim(a,0..1,from_pos=(0,0,-.3),to_pos=(0,0,.3),ease="linear")
+cam("view",pos=(0,-3,0),target=(0,0,0),lens=45)"#,
+                true,
+            )
+            .unwrap();
+        session.scene
+    }
+
+    #[test]
+    fn refits_match_cpu_midpoints_while_cameras_span_the_interval() {
+        let scene = moving_bead();
+        let eval = |t| {
+            let mut pose = neoblender_kernel::evaluate_frame(&scene, t);
+            pose.camera_pos[0] = t;
+            pose
+        };
+        let frame = eval(0.);
+        for steps in [1, 4, 16] {
+            let (ends, starts) = gpu_shutter_poses(0., 1., steps, &eval);
+            let cpu = cpu_poses(&frame, None, Some(&eval), 1., steps, 76);
+            assert_eq!(cpu.len(), starts.len());
+            for (i, (pose, reference)) in starts.iter().zip(cpu).enumerate() {
+                assert_eq!(pose.object_world, reference.object_world);
+                // The generated sphere's pivot is at its base.
+                let expected = frame.scene_aabb.center().z + 0.6 * (i as f64 + 0.5) / steps as f64;
+                assert!((pose.scene_aabb.center().z - expected).abs() < 1e-6);
+                assert_eq!(pose.camera_pos[0], i as f64 / steps as f64);
+                assert_eq!(ends[i].camera_pos[0], ((i + 1) as f64 / steps as f64).next_down());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_matches_cpu_moving_bead_centroid() {
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        let scene = moving_bead();
+        let eval = |t| neoblender_kernel::evaluate_frame(&scene, t);
+        let frame = eval(0.);
+        // The bead moves 32 pixels during the exposure. A left-edge
+        // refit at 16 steps shifts its centroid down by one full pixel.
+        let renderer = |device| {
+            AnimSequenceRenderer::new_for_video(&scene, &frame, 128, 128, 128, false, false, false, false, device)
+        };
+        let center = |pending| {
+            let PendingAnimFrame::Ready(image) = pending else {
+                panic!("expected a synchronous frame")
+            };
+            let mut total = 0.;
+            let mut moment = 0.;
+            for (i, p) in image.rgba.chunks_exact(4).enumerate() {
+                let red = p[0].saturating_sub(p[1].max(p[2])) as f64;
+                total += red;
+                moment += red * (i / 128) as f64;
+            }
+            assert!(total > 1000.);
+            moment / total
+        };
+        for steps in [16, 1] {
+            let poses = cpu_poses(&frame, None, Some(&eval), 1., steps, 128);
+            let cpu = center(renderer(RenderDevice::Cpu).trace_exposure(
+                &scene,
+                &frame,
+                poses.map(std::borrow::Cow::Owned),
+                0,
+            ));
+            let mut renderer = renderer(RenderDevice::Gpu);
+            let (mut ends, poses) = gpu_shutter_poses(0., 1., steps, &eval);
+            let last = ends.pop();
+            renderer.shutter_camera_ends = ends;
+            let gpu = center(
+                renderer
+                    .try_gpu_frame(&scene, &frame, last.as_ref(), &poses, 0, false)
+                    .unwrap(),
+            );
+            assert_eq!(renderer.stats.cpu_frames, 0);
+            assert!((cpu - gpu).abs() < 0.25, "{steps} steps: CPU y={cpu}, GPU y={gpu}");
         }
     }
 
