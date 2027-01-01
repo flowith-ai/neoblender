@@ -9709,6 +9709,9 @@ impl AnimSequenceRenderer {
         frame_index: usize,
         require_gpu: bool,
     ) -> Result<PendingAnimFrame, String> {
+        // Strict and pipelined video can bypass render_frame. A one-step
+        // exposure still carries a midpoint refit and a start camera.
+        let frame = single_exposure_pose(frame, shutter_subframes, self.samples);
         #[cfg(any(target_os = "macos", feature = "cuda"))]
         let (w, h) = (self.width, self.height);
         #[cfg(any(target_os = "macos", feature = "cuda"))]

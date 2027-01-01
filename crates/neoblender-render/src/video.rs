@@ -210,6 +210,10 @@ pub fn render_video_mp4(
 
 // Each time slice has the same duration. Sample its midpoint, even at
 // one path per pixel, and never request more poses than we can trace.
+fn pose_offset(shutter: f64, i: usize, count: usize) -> f64 {
+    shutter * (i as f64 + 0.5) / count as f64
+}
+
 fn cpu_poses<'a>(
     frame: &'a EvaluatedFrame,
     next: Option<&'a EvaluatedFrame>,
@@ -225,7 +229,7 @@ fn cpu_poses<'a>(
         steps.clamp(1, 64).min(samples.max(1) as usize)
     };
     (0..count).map(move |i| {
-        let t = shutter * (i as f64 + 0.5) / count as f64;
+        let t = pose_offset(shutter, i, count);
         if let Some(evaluate) = eval_at {
             return evaluate(frame.frame + t);
         }
@@ -392,14 +396,28 @@ fn gpu_shutter_poses(
     shutter: f64,
     steps: usize,
     evaluate: &dyn Fn(f64) -> EvaluatedFrame,
+    camera_at: Option<&dyn Fn(f64) -> EvaluatedFrame>,
 ) -> (Vec<EvaluatedFrame>, Vec<EvaluatedFrame>) {
+    let camera = camera_at.unwrap_or(evaluate);
     let at = |i: usize| shutter_boundary(frame, shutter, i, steps);
     let mut starts = Vec::with_capacity(steps);
     let mut ends = Vec::with_capacity(steps);
     for i in 0..steps {
-        starts.push(evaluate(at(i)));
-        let mut end = evaluate(at(i + 1).next_down().max(at(i)));
-        // Only the start supplies geometry. Keep the full end pose for
+        // A refit holds geometry fixed while rays interpolate the camera.
+        // Holding the left pose here puts moving objects half a step behind
+        // the CPU. Keep the left time for camera up keys, and the left lens,
+        // eye and target, but evaluate transforms (including skinning) at
+        // the same midpoint as cpu_poses. Never interpolate across a cut.
+        let left = camera(at(i));
+        starts.push(EvaluatedFrame {
+            frame: left.frame,
+            camera_pos: left.camera_pos,
+            camera_target: left.camera_target,
+            camera_optics: left.camera_optics,
+            ..evaluate(frame + pose_offset(shutter, i, steps))
+        });
+        let mut end = camera(at(i + 1).next_down().max(at(i)));
+        // Only the midpoint supplies geometry. Keep the full end pose for
         // auto-framing if the evaluator didn't resolve a camera direction.
         let mut len2 = 0.;
         for (p, t) in end.camera_pos.iter().zip(end.camera_target) {
@@ -705,6 +723,7 @@ pub fn render_video_mp4_with_sampling(
             count: frames.len(),
             first_index: 0,
             has_next: false,
+            camera_at: None,
             eval_at,
         },
         width,
@@ -883,6 +902,7 @@ pub fn render_timeline_with_delivery(
                 count,
                 first_index: 0,
                 has_next: false,
+                camera_at: Some(&|t| neoblender_kernel::evaluate_camera_endpoint(scene, t)),
                 eval_at: Some(&eval),
             },
             width,
@@ -912,6 +932,7 @@ pub fn render_timeline_with_delivery(
         first_index,
         has_next,
         count,
+        camera_at: None,
         eval_at: if fixed { None } else { Some(&eval) },
     };
     render_clip(
@@ -933,6 +954,9 @@ pub fn render_timeline_with_delivery(
 /// A complete custom sequence, or a nonempty contiguous prefix followed
 /// by lazily sampled scene times (a single repeated pose for a fixed scene).
 struct FrameSource<'a> {
+    // Only the native timeline can evaluate cameras independently. Custom
+    // callbacks may position the camera using arbitrary scene state.
+    camera_at: Option<&'a dyn Fn(f64) -> EvaluatedFrame>,
     first_index: usize,
     has_next: bool,
     ready: &'a [EvaluatedFrame],
@@ -1213,10 +1237,19 @@ fn render_clip(
                         && neoblender_ir::envvar::var("ANIM_GPU_POST").map_or(true, |v| v != "0")
                         && can_probe_geometry(scene, frames)));
             let gpu_pipeline = readback_batch || fused_batch;
+            let gpu_steps = vopts.gpu_steps(samples);
             let make_renderer = || {
+                // Build the acceleration structure at the first pose we
+                // actually trace. Starting at the integer frame adds a full
+                // refit before the first sample. Reopen at the same pose
+                // on restart so the initial build stays deterministic.
+                let initial = eval_at.filter(|_| gpu && shutter > 1e-4).map(|eval| {
+                    let steps = camera_steps.first().copied().unwrap_or(gpu_steps);
+                    eval(frames[0].frame + pose_offset(camera_duration, 0, steps))
+                });
                 let mut renderer = AnimSequenceRenderer::new_for_video(
                     scene,
-                    &frames[0],
+                    initial.as_ref().unwrap_or(&frames[0]),
                     width,
                     height,
                     samples.max(1),
@@ -1283,7 +1316,6 @@ fn render_clip(
             let cpu_shutter = shutter > 1e-4 && !renderer.stats.used_gpu;
             // Keep the full CPU budget even after a mid-clip Auto fallback.
             let cpu_steps = vopts.pose_budget(true);
-            let gpu_steps = vopts.gpu_steps(samples);
             // Display history stays ordered on one post queue (or the CPU consumer). Two scene
             // slots can have GPU commands outstanding; the event-dependent NN
             // queue reads only an owned accumulation lease. The bounded channel
@@ -1443,7 +1475,8 @@ fn render_clip(
                         if !cpu_shutter && shutter > 1e-4 {
                             if let Some(ev_fn) = eval_at {
                                 let steps = camera_steps.get(i).copied().unwrap_or(gpu_steps);
-                                let (mut ends, subs) = gpu_shutter_poses(fr.frame, camera_duration, steps, ev_fn);
+                                let (mut ends, subs) =
+                                    gpu_shutter_poses(fr.frame, camera_duration, steps, ev_fn, input.camera_at);
                                 let end = ends.pop();
                                 renderer.shutter_camera_ends = ends;
                                 (end, subs)
@@ -1852,6 +1885,118 @@ mod tests {
         }
     }
 
+    fn moving_bead() -> Scene {
+        let mut session = neoblender_dsl::SceneSession::new();
+        session
+            .eval_script(
+                r#"timeline(start=0,end=1,fps=24)
+a=sphere(.18)|mat("emissive_cyan",base_color=#ff0000,emission_color=#ff0000,emission_strength=2)
+anim(a,0..1,from_pos=(0,0,-.3),to_pos=(0,0,.3),ease="linear")
+cam("view",pos=(0,-3,0),target=(0,0,0),lens=45)"#,
+                true,
+            )
+            .unwrap();
+        session.scene
+    }
+
+    #[test]
+    fn camera_endpoints_skip_unrelated_geometry_but_preserve_zoom_and_cuts() {
+        let mut scene = moving_bead();
+        let mut zoom = lens_cut_scene(0.5).animations.remove(0);
+        zoom.target_id.clone_from(&scene.cameras[0].id);
+        scene.animations.push(zoom);
+        for time in [0., 0.5_f64.next_down(), 0.5, 0.9] {
+            let full = neoblender_kernel::evaluate_frame(&scene, time);
+            let camera = neoblender_kernel::evaluate_camera_endpoint(&scene, time);
+            assert!(!full.object_world.is_empty());
+            assert!(camera.object_world.is_empty());
+            assert_eq!(camera.frame, full.frame);
+            assert_eq!(camera.camera_pos, full.camera_pos);
+            assert_eq!(camera.camera_target, full.camera_target);
+            assert_eq!(camera.camera_optics, full.camera_optics);
+        }
+    }
+
+    #[test]
+    fn refits_match_cpu_midpoints_while_cameras_span_the_interval() {
+        let scene = moving_bead();
+        let eval = |t| {
+            let mut pose = neoblender_kernel::evaluate_frame(&scene, t);
+            pose.camera_pos[0] = t;
+            pose
+        };
+        let frame = eval(0.);
+        for steps in [1, 4, 16] {
+            let (ends, starts) = gpu_shutter_poses(0., 1., steps, &eval, None);
+            let cpu = cpu_poses(&frame, None, Some(&eval), 1., steps, 76);
+            assert_eq!(cpu.len(), starts.len());
+            for (i, (pose, reference)) in starts.iter().zip(cpu).enumerate() {
+                assert_eq!(pose.object_world, reference.object_world);
+                // The generated sphere's pivot is at its base.
+                let expected = frame.scene_aabb.center().z + 0.6 * (i as f64 + 0.5) / steps as f64;
+                assert!((pose.scene_aabb.center().z - expected).abs() < 1e-6);
+                assert_eq!(pose.camera_pos[0], i as f64 / steps as f64);
+                assert_eq!(ends[i].camera_pos[0], ((i + 1) as f64 / steps as f64).next_down());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_matches_cpu_moving_bead_centroid() {
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        let scene = moving_bead();
+        let eval = |t| neoblender_kernel::evaluate_frame(&scene, t);
+        let frame = eval(0.);
+        // The bead moves 32 pixels during the exposure. A left-edge
+        // refit at 16 steps shifts its centroid down by one full pixel.
+        let renderer = |device| {
+            AnimSequenceRenderer::new_for_video(&scene, &frame, 128, 128, 128, false, false, false, false, device)
+        };
+        let center = |pending| {
+            let PendingAnimFrame::Ready(image) = pending else {
+                panic!("expected a synchronous frame")
+            };
+            let mut total = 0.;
+            let mut moment = 0.;
+            for (i, p) in image.rgba.chunks_exact(4).enumerate() {
+                let red = p[0].saturating_sub(p[1].max(p[2])) as f64;
+                total += red;
+                moment += red * (i / 128) as f64;
+            }
+            assert!(total > 1000.);
+            moment / total
+        };
+        for steps in [16, 1] {
+            let poses = cpu_poses(&frame, None, Some(&eval), 1., steps, 128);
+            let cpu = center(renderer(RenderDevice::Cpu).trace_exposure(
+                &scene,
+                &frame,
+                poses.map(std::borrow::Cow::Owned),
+                0,
+            ));
+            let mut renderer = renderer(RenderDevice::Gpu);
+            let (mut ends, poses) = gpu_shutter_poses(
+                0.,
+                1.,
+                steps,
+                &eval,
+                Some(&|t| neoblender_kernel::evaluate_camera_endpoint(&scene, t)),
+            );
+            let last = ends.pop();
+            renderer.shutter_camera_ends = ends;
+            let gpu = center(
+                renderer
+                    .try_gpu_frame(&scene, &frame, last.as_ref(), &poses, 0, false)
+                    .unwrap(),
+            );
+            assert_eq!(renderer.stats.cpu_frames, 0);
+            assert!((cpu - gpu).abs() < 0.25, "{steps} steps: CPU y={cpu}, GPU y={gpu}");
+        }
+    }
+
     #[test]
     fn gpu_shutter_holds_a_cut_but_keeps_a_continuous_zoom() {
         use neoblender_ir::{AnimChannel, AnimTrack, Easing, Keyframe};
@@ -1881,7 +2026,7 @@ mod tests {
                 pose
             };
             for steps in [1, 4] {
-                let (ends, poses) = gpu_shutter_poses(0., 1., steps, &evaluate);
+                let (ends, poses) = gpu_shutter_poses(0., 1., steps, &evaluate, None);
                 let end = ends.last().unwrap();
                 assert_eq!(poses.len(), steps);
                 for pose in poses.iter().chain(&ends) {
@@ -1910,7 +2055,7 @@ mod tests {
         };
         for i in 0..2 {
             let frame = evaluate(i as f64);
-            let (_, starts) = gpu_shutter_poses(frame.frame, 1., 1, &evaluate);
+            let (_, starts) = gpu_shutter_poses(frame.frame, 1., 1, &evaluate, None);
             let recovered = cpu_poses(&frame, None, Some(&evaluate), 1., 1, 16).next().unwrap();
             assert_eq!(starts[0].camera_optics.lens_mm, Some(24. + i as f64 * 72.));
             assert_eq!(recovered.camera_optics.lens_mm, Some(60. + i as f64 * 72.));
@@ -1957,7 +2102,7 @@ mod tests {
             let plan = GpuShutter::new(&scene, samples, options);
             let steps = plan.steps_at(0.).unwrap();
             assert_eq!(steps, expected);
-            let (ends, starts) = gpu_shutter_poses(0., 1., steps, &evaluate);
+            let (ends, starts) = gpu_shutter_poses(0., 1., steps, &evaluate, None);
             for (i, (start, end)) in starts.iter().zip(&ends).enumerate() {
                 let lens = if i < steps / 2 { 24. } else { 96. };
                 assert_eq!(start.camera_optics.lens_mm, Some(lens));
@@ -1979,7 +2124,13 @@ mod tests {
             let steps = plan.steps_at(0.).unwrap();
             assert_eq!(steps, expected);
             let sample = |t| neoblender_kernel::evaluate_frame(&scene, t);
-            let (ends, starts) = gpu_shutter_poses(0., plan.duration, steps, &sample);
+            let (ends, starts) = gpu_shutter_poses(
+                0.,
+                plan.duration,
+                steps,
+                &sample,
+                Some(&|t| neoblender_kernel::evaluate_camera_endpoint(&scene, t)),
+            );
             for (i, (start, end)) in starts.iter().zip(ends).enumerate() {
                 let lens = Some(if i == 0 { 24. } else { 96. });
                 assert_eq!(start.camera_optics.lens_mm, lens);
@@ -2008,7 +2159,13 @@ mod tests {
                 let plan = GpuShutter::new(&scene, samples, options);
                 let steps = plan.steps_at(0.).unwrap();
                 assert_eq!(steps, 3);
-                let (ends, starts) = gpu_shutter_poses(0., plan.duration, steps, &sample);
+                let (ends, starts) = gpu_shutter_poses(
+                    0.,
+                    plan.duration,
+                    steps,
+                    &sample,
+                    Some(&|t| neoblender_kernel::evaluate_camera_endpoint(&scene, t)),
+                );
                 assert_eq!(starts[index].frame, cut);
                 assert_eq!(ends[index - 1].frame, cut.next_down());
                 for (i, (start, end)) in starts.iter().zip(ends).enumerate() {
@@ -2048,7 +2205,7 @@ mod tests {
                 };
                 let plan = GpuShutter::new(&scene, 16, options);
                 assert_eq!(plan.steps_at(frame), Ok(count));
-                let (ends, starts) = gpu_shutter_poses(frame, plan.duration, count, &sample);
+                let (ends, starts) = gpu_shutter_poses(frame, plan.duration, count, &sample, None);
                 assert_eq!(ends[0].frame, cut.next_down());
                 for (i, (start, end)) in starts.iter().zip(ends).enumerate() {
                     let expected = Some(if i == 0 { 24. } else { 96. });
@@ -2091,7 +2248,13 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
         let steps = plan.steps_at(0.).unwrap();
         assert_eq!(steps, 2);
         let sample = |t| neoblender_kernel::evaluate_frame(scene, t);
-        let (ends, starts) = gpu_shutter_poses(0., plan.duration, steps, &sample);
+        let (ends, starts) = gpu_shutter_poses(
+            0.,
+            plan.duration,
+            steps,
+            &sample,
+            Some(&|t| neoblender_kernel::evaluate_camera_endpoint(scene, t)),
+        );
         for (i, (start, end)) in starts.iter().zip(ends).enumerate() {
             let x = if i == 0 { -3. } else { 3. };
             assert_eq!(start.scene_aabb.center().x, x);
@@ -2151,7 +2314,7 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
             p.camera_pos[0] = if frame < 0.5 { -2. } else { 5. };
             p
         };
-        let (ends, starts) = gpu_shutter_poses(0., 1., 2, &evaluate);
+        let (ends, starts) = gpu_shutter_poses(0., 1., 2, &evaluate, None);
         for (i, lens) in [24., 96.].into_iter().enumerate() {
             assert_eq!(starts[i].camera_optics.lens_mm, Some(lens));
             assert_eq!(ends[i].camera_optics.lens_mm, Some(lens));
@@ -2269,6 +2432,7 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
             eval(f64::from(start + 2)),
         ];
         let source = FrameSource {
+            camera_at: None,
             ready: &first,
             count: 100,
             first_index: 0,
@@ -2286,6 +2450,7 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
         assert_eq!(it.last().unwrap().frame, f64::from(u32::MAX));
 
         let hold = FrameSource {
+            camera_at: None,
             ready: &first[..1],
             count: 100,
             first_index: 0,
@@ -2302,6 +2467,7 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
             ..Default::default()
         });
         let source = FrameSource {
+            camera_at: None,
             ready: &poses,
             count: 4,
             first_index: 0,

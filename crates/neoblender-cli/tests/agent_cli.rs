@@ -3348,7 +3348,12 @@ fn movie_estimate_and_progress_keep_stdout_machine_readable() {
         assert_eq!(event["done"], i);
         assert_eq!(event["total"], 4);
         assert!(event["frame_seconds"].as_f64().unwrap() > 0.);
-        assert_eq!(event["eta_seconds"].as_f64().unwrap() > 0., i < 4);
+        let eta = event["eta_seconds"].as_f64().unwrap();
+        let low = event["eta_min_seconds"].as_f64().unwrap();
+        let high = event["eta_max_seconds"].as_f64().unwrap();
+        assert_eq!(eta > 0., i < 4);
+        assert!(0. <= low && low <= eta && eta <= high);
+        assert_eq!(high > 0., i < 4);
     }
     std::fs::remove_file(out).unwrap();
     std::fs::remove_file(src).unwrap();
