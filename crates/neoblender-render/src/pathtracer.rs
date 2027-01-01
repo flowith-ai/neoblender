@@ -47,6 +47,8 @@ mod bump;
 mod cpu_panels;
 mod cpu_samples;
 mod cpu_shutter;
+#[cfg(not(target_family = "wasm"))]
+pub mod playblast;
 pub use cpu_shutter::CameraSequence;
 mod cpu_temporal;
 pub(crate) mod defocus;

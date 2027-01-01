@@ -263,11 +263,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "nb_render",
-            "description": "Render views or video. Relight edits a capture.",
+            "description": "Animation first: preview (MP4, timed sheet, checks). Relight edits a capture.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["quad", "iso", "cam", "front", "right", "left", "back", "top", "filmstrip", "pathtrace", "shots", "relight", "cycles", "eevee", "mp4", "svg"] },
+                    "mode": { "type": "string", "enum": ["quad", "iso", "cam", "front", "right", "left", "back", "top", "filmstrip", "preview", "pathtrace", "shots", "relight", "cycles", "eevee", "mp4", "svg"] },
+                    "accurate": { "type": "boolean" },
+                    "subject": { "type": "string" },
+                    "allow_contact": { "type": "array", "items": { "type": "string" }, "description": "A:B pairs" },
                     "gains": { "type": "object", "description": "Per-group nonnegative gain or [r,g,b] (default 1, 0 off)" },
                     "aliases": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map light IDs to 8 groups max, plus world and emissive" },
                     "device": { "type": "string", "enum": ["auto", "cpu", "gpu"] },
@@ -665,6 +668,9 @@ fn dispatch_tool(
                 .map(|v| v.as_str().ok_or("mode must be a string"))
                 .transpose()?
                 .unwrap_or("quad");
+            if mode == "preview" {
+                return crate::preview::mcp(&session.scene, args);
+            }
             let studio_samples = crate::requests::studio_samples(
                 args,
                 args.get("studio_samples").is_none() || preview_view(mode).is_ok(),

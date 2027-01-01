@@ -26,6 +26,7 @@ mod live;
 mod mcp;
 #[cfg(feature = "portable-math")]
 mod portable_math;
+mod preview;
 mod readback;
 mod relight;
 mod requests;
@@ -257,6 +258,7 @@ pub(crate) fn run_main(mut args: Vec<String>) -> i32 {
         command.as_str(),
         "eval"
             | "render"
+            | "preview"
             | "relight"
             | "bpy"
             | "three"
@@ -307,6 +309,7 @@ fn run(args: &[String]) -> Result<(), String> {
         args[1].as_str(),
         "eval"
             | "render"
+            | "preview"
             | "relight"
             | "bpy"
             | "three"
@@ -329,6 +332,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "eval" => cmd_eval_scene(&args[2..], None, None),
         "bpy" => bpy::run(&args[2..]),
         "three" => three::run(&args[2..]),
+        "preview" => preview::run(&args[2..]),
         "render" => {
             let path = args
                 .get(2)
@@ -1980,6 +1984,12 @@ fn print_usage() {
         "NeoBlender (hb) {} — Agent-Native Headless 3D Modeling, Animation & PBR Engine
 
 USAGE:
+  neoblender preview <scene.json | script.nb> [--accurate] [--out shot.mp4] [--json]
+                           Animation first step: full denoised clip, timed sheet and frame checks.
+    --aspect 4:5           Match delivery framing (default 16:9), or set -W and -H in pixels
+    --subject ID           Track this object and its children (default: first central hit)
+    --allow-contact A:B    Intentional pair, repeatable, trailing * matches a prefix
+    --no-cache             Skip the local frame cache. Requires FFmpeg for both modes.
   neoblender relight <capture.exr> --out <out.png> [--gains <json>] [--look <view>] [--exposure <stops>]
   neoblender relight <capture.exr> --out <directory> --batch <edits.jsonl>
   neoblender relight <capture.exr> --out <new.exr> --exr-compression zip|none
