@@ -581,10 +581,17 @@ fn to_rgbe(c: [f32; 3]) -> [u8; 4] {
     if !(m > 1e-32) || !m.is_finite() {
         return [0, 0, 0, 0];
     }
-    let e = m.log2().floor() as i32 + 1;
-    let scale = (2.0f32).powi(-e) * 256.0;
-    let q = |v: f32| ((v.max(0.0) * scale) as i32).clamp(0, 255) as u8;
-    [q(c[0]), q(c[1]), q(c[2]), (e + 128).clamp(0, 255) as u8]
+    // The cutoff above leaves only normal floats. Take the exact binary exponent even
+    // just below powers of two. The largest RGBE exponent byte is 127 + 128.
+    let mut e = ((m.to_bits() >> 23) as i32 - 127 + 1).min(127);
+    let mut scale = 2.0f32.powi(8 - e);
+    if e < 127 && m * scale >= 255.5 {
+        // A mantissa would round to 256. Rescale all three original channels before rounding.
+        e += 1;
+        scale *= 0.5;
+    }
+    let q = |v: f32| (v.max(0.0) * scale).round().min(255.0) as u8;
+    [q(c[0]), q(c[1]), q(c[2]), (e + 128) as u8]
 }
 
 pub fn write_hdr(path: &Path, w: usize, h: usize, px: &[[f32; 3]]) -> Result<(), String> {
@@ -1003,6 +1010,27 @@ mod tests {
         assert_eq!(decode_rgbe([128, 0, 64, 130]), [2., 0., 1.]);
         assert_eq!(decode_rgbe([128, 128, 128, 129]), [1.; 3]);
         assert_eq!(decode_rgbe([255, 255, 255, 0]), [0.; 3]);
+    }
+
+    #[test]
+    fn rgbe_round_trip_preserves_mean_black_and_highlights() {
+        // Midpoint samples over multiple exponent bins expose systematic truncation.
+        let mut error = 0.0f64;
+        for i in 0..4096 {
+            let x = (i as f32 + 0.5) / 4096.0;
+            let [r, g, b] = decode_rgbe(to_rgbe([x, 0.25, 0.0]));
+            error += f64::from(r - x);
+            assert_eq!([g, b], [0.25, 0.0]);
+        }
+        assert!((error / 4096.0).abs() < 1e-6);
+        assert_eq!(to_rgbe([0.; 3]), [0; 4]);
+        assert_eq!(decode_rgbe(to_rgbe([0.; 3])), [0.; 3]);
+
+        // Carry into the shared exponent, without rounding the smaller channel twice.
+        assert_eq!(to_rgbe([64.75 / 256., 255.5 / 256., 0.]), [32, 128, 0, 129]);
+        let brightest = to_rgbe([f32::MAX, 2.0f32.powi(126), 0.]);
+        assert_eq!(brightest, [255, 128, 0, 255]);
+        assert_eq!(decode_rgbe(brightest), [255. * 2.0f32.powi(119), 2.0f32.powi(126), 0.]);
     }
 
     #[test]

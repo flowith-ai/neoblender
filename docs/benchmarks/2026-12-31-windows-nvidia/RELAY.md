@@ -1,5 +1,7 @@
 # Relay meter ticks and paired Windows retest
 
+> For preset worlds, the original quality matches used slightly darker Cycles references. [See the retest with identical lighting and five additional seeds](EXR.md).
+
 [中文](RELAY.zh-CN.md) · [Original d7b5a302 results](README.md)
 
 **All 24 meter ticks are visible again.** This run compares [main 6ffa9a9a](https://github.com/flowith-ai/neoblender/commit/6ffa9a9a2a849344be906df348932e2f0e7ef94d), [fix 5d858a4f](https://github.com/flowith-ai/neoblender/pull/82) and Cycles 5.3.0. The geometry, exposure, sampler and quality thresholds are unchanged. Every measurement below comes from the new run.

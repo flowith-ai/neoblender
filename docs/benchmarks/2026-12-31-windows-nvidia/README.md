@@ -1,5 +1,7 @@
 # NeoBlender and Cycles 5.3.0 on a Windows laptop
 
+> For preset worlds, the original quality matches used slightly darker Cycles references. [See the retest with identical lighting and five additional seeds](EXR.md).
+
 [中文](README.zh-CN.md) · [Build on Windows](../../NVIDIA.md#windows) · [Blackwell protocol](../2026-12-28-nvidia/README.md)
 
 > **Historical baseline d7b5a302.** All numbers on this page predate the fix for false self-shadowing on the Relay deck and meter. See the [root cause, new paired measurements and remaining differences](RELAY.md).

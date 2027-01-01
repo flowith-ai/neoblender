@@ -1,5 +1,7 @@
 # Windows 笔记本上的 NeoBlender 与 Cycles 5.3.0
 
+> 使用预设环境光的场景，旧等画质成绩以偏暗的 Cycles 图为参考。[同光照复测与五种子结果](EXR.zh-CN.md)
+
 [English](README.md) · [Windows 构建](../../NVIDIA.md#windows) · [原测试方法](../2026-12-28-nvidia/README.zh-CN.md)
 
 > **历史基线 d7b5a302。** 本页原始结果全部来自修复前的版本。Relay 台面和刻度存在自遮挡误差。另见[根因、修复版同机复测及残留差异](RELAY.zh-CN.md)。

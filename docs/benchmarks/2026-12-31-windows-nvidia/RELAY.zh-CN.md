@@ -1,5 +1,7 @@
 # Relay 刻度修复与 Windows 同机复测
 
+> 使用预设环境光的场景，旧等画质成绩以偏暗的 Cycles 图为参考。[同光照复测与五种子结果](EXR.zh-CN.md)
+
 [English](RELAY.md) · [原始 d7b5a302 报告](README.zh-CN.md)
 
 **全部 24 根刻度恢复。** 这次比较 [main 6ffa9a9a](https://github.com/flowith-ai/neoblender/commit/6ffa9a9a2a849344be906df348932e2f0e7ef94d)、[修复版 5d858a4f](https://github.com/flowith-ai/neoblender/pull/82) 和 Cycles 5.3.0。未改场景、曝光、采样器或画质门槛。以下数字均来自这次重新渲染。
