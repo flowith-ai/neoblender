@@ -15,6 +15,68 @@ fn quality_preserves_the_default_sampler_and_transmitted_light() {
     check_transmitted_light();
     std::env::set_var("NB_OPTIX_QUALITY", "0");
     check_spot_scattering();
+    check_smooth_terminator();
+}
+
+fn check_smooth_terminator() {
+    // Remove fog, fill and denoising. The shadow edge through the middle
+    // of the ball should survive a change of tessellation on both paths.
+    let render = |segments: u32| {
+        let source = format!(
+            r#"
+                env("dark_studio", strength=0)
+                ball = sphere(1,segs={segments},rings={}) | mat("ceramic",color=#a8abbd,roughness=0.7)
+                light_spot("shaft",pos=(-3,0.7,4),target=(0,0,0),spot=42,energy=3200)
+                cam("test",pos=(0,-5,0),target=(0,0,0),lens=48)
+            "#,
+            segments / 2
+        );
+        let mut session = neoblender_dsl::SceneSession::new();
+        session.eval_script(&source, true).unwrap();
+        let scene = &session.scene;
+        let frame = neoblender_kernel::evaluate_frame(scene, 0.0);
+        let opts = PathTraceOptions {
+            width: 384,
+            height: 384,
+            samples: 16,
+            seed: 42,
+            denoise: false,
+            device: RenderDevice::Gpu,
+            ..Default::default()
+        };
+        let (still, _) = render_pathtrace_gpu_only(scene, &frame, &opts).unwrap();
+        let mut movie = neoblender_render::AnimSequenceRenderer::new(scene, &frame, 384, 384, 16, false, false);
+        let first = movie.render_frame(scene, &frame, None, &[], 0);
+        assert_eq!(movie.stats.optix_frames, 1);
+        [still.rgba, first.rgba]
+    };
+    let fine = render(192);
+    let coarse = render(48);
+    for (path, (reference, actual)) in ["still", "movie"].into_iter().zip(fine.iter().zip(&coarse)) {
+        // Ignore the silhouette. Count only abrupt losses of illumination
+        // on pixels that are clearly lit in the fine mesh.
+        let mut lit = 0;
+        let mut missing = 0;
+        let mut dark = 0;
+        let mut leaked = 0;
+        for y in -75i32..75 {
+            for x in -75i32..75 {
+                if x * x + y * y >= 75 * 75 {
+                    continue;
+                }
+                let g = 4 * ((y + 192) * 384 + x + 192) as usize + 1;
+                if reference[g] >= 28 {
+                    lit += 1;
+                    missing += usize::from(actual[g] <= 5);
+                } else if reference[g] <= 5 {
+                    dark += 1;
+                    leaked += usize::from(actual[g] >= 28);
+                }
+            }
+        }
+        assert!(lit > 1000 && missing < 10, "{path} lost {missing} of {lit} lit pixels");
+        assert!(dark > 1000 && leaked < 10, "{path} lit {leaked} of {dark} dark pixels");
+    }
 }
 
 fn check_spot_scattering() {

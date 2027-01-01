@@ -2190,12 +2190,14 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
         LightSample ls;
         if (sample_light(p, u_light, ls, P.quality ? decode_receiver(st.receiver) : f3(0.0f))) {
             if (ls.pdf > 0.0f && !is_zero(ls.le)) {
-                // Only lights sampled exclusively by NEE. Leave the two MIS
-                // techniques, transmission and exact contact surfaces alone.
+                // The shading normal can face the light even when the flat
+                // triangle does not. This visibility correction applies to
+                // stills and movies regardless of the sampling strategy.
+                // Keep both MIS techniques, transmission and contacts intact.
                 float side = dot(ng, ls.dir);
                 float lift = 0.0f;
-                if (P.quality && !ls.mis && !backfacing && !cflag && m.p1[2] <= WEIGHT_CUTOFF &&
-                    side < 0.0f && dot(n, ls.dir) > 0.0f) {
+                if (!ls.mis && side < 0.0f && dot(n, ls.dir) > 0.0f &&
+                    !backfacing && !cflag && m.p1[2] <= WEIGHT_CUTOFF) {
                     lift = convex_lift(h, tri, ng, ls.dir);
                 }
                 float4 fe = eval_closure(cl, wi, ls.dir, lift > 0.0f);
