@@ -3,6 +3,7 @@ No camera-space shading, irradiance, shadow or beauty pass enters this conversio
 """
 
 import math
+import sys
 import time
 
 import bpy
@@ -1203,7 +1204,8 @@ class Materials:
         # lookup over a large weave aliases individual threads into blotches.
         sc_source = source_scene
         integrate = sc_source.render.use_simplify and sc_source.cycles.texture_limit_render != "OFF"
-        if integrate:
+        use_metal = False
+        if integrate and sys.platform == "darwin":
             prefs = bpy.context.preferences.addons["cycles"].preferences
             prefs.compute_device_type = "METAL"
             prefs.get_devices()
