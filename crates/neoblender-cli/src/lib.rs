@@ -24,6 +24,8 @@ pub mod fetch;
 mod http;
 mod live;
 mod mcp;
+#[cfg(target_os = "macos")]
+mod metal_exit;
 #[cfg(feature = "portable-math")]
 mod portable_math;
 mod readback;
@@ -238,11 +240,18 @@ pub fn main() {
     if let Some(code) = daemon::forward(&args) {
         std::process::exit(code);
     }
+    #[cfg(target_os = "macos")]
+    if let Err(e) = metal_exit::install() {
+        eprintln!("nb: cannot install Metal shutdown handler: {e}");
+        std::process::exit(1);
+    }
     let code = if single_output(&args) {
         neoblender_render::bvh::with_single_output(|| run_main(args))
     } else {
         run_main(args)
     };
+    #[cfg(target_os = "macos")]
+    metal_exit::shutdown();
     if code != 0 {
         std::process::exit(code);
     }

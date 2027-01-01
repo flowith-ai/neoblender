@@ -680,6 +680,8 @@ mod imp {
                 let _ = std::fs::remove_file(&self.sock);
             }
             self.log(&format!("exit: {why}"));
+            #[cfg(target_os = "macos")]
+            crate::metal_exit::shutdown();
             std::process::exit(0)
         }
     }
@@ -777,6 +779,8 @@ mod imp {
 
         let t = Instant::now();
         warm_up();
+        #[cfg(target_os = "macos")]
+        neoblender_render::metal_work::drain();
         let gpu = neoblender_render::gpu_device_name();
         {
             let mut st = shared.state.lock().unwrap();
@@ -1077,7 +1081,10 @@ mod imp {
                         let _ = std::fs::remove_file(&shared.sock);
                     }
                     shared.log("exit: the caller went away during its command");
-                    // Immediately, without unwinding into the running render or flushing the caller's output.
+                    // _exit skips atexit. Fence our queues before abandoning
+                    // the worker, without flushing the caller's output.
+                    #[cfg(target_os = "macos")]
+                    crate::metal_exit::shutdown();
                     unsafe { libc::_exit(1) };
                 }
                 if n > 0 {
@@ -1162,6 +1169,8 @@ mod imp {
         // Exactly what a fresh process does, minus process start-up.
         neoblender_render::leave_persistent();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::run_main(argv)));
+        #[cfg(target_os = "macos")]
+        neoblender_render::metal_work::drain();
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         let flushed = std::io::stdout().flush().is_ok() && std::io::stderr().flush().is_ok();
         unsafe { libc::fflush(std::ptr::null_mut()) };

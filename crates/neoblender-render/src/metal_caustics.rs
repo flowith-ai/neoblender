@@ -627,7 +627,7 @@ impl Map {
                 }
             }
             enc.endEncoding();
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             gpu_ms += wait_auxiliary(&cb, &format!("caustic block {block}"), &mut pressure)?;
         }
         // CPU reads the two counters only after the final command has completed.
@@ -1182,7 +1182,7 @@ mod tests {
                     );
                 }
                 enc.endEncoding();
-                cb.commit();
+                crate::metal_work::commit(&cb).unwrap();
                 cb.waitUntilCompleted();
                 assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
                 let result = unsafe { std::slice::from_raw_parts(data.contents().as_ptr().cast::<f32>(), v.len()) };

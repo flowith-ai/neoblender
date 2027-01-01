@@ -7300,7 +7300,11 @@ pub fn prewarm_gpu_for_still(denoise: bool, samples: u32, pixels: usize) {
     }
     #[cfg(target_os = "macos")]
     if RenderDevice::Auto.resolve() != RenderDevice::Cpu && !crate::metal_pt::disabled() {
+        let Ok(worker) = crate::metal_work::worker() else {
+            return;
+        };
         std::thread::spawn(move || {
+            let _worker = worker;
             let _ = crate::metal_pt::device_name();
             if denoise && !denoise_disabled_by_env() && pick_denoiser(true, samples, pixels, false) == Denoiser::MetalNn
             {
@@ -9745,6 +9749,9 @@ impl AnimSequenceRenderer {
             let Some(gpu) = gpu.filter(|_| !self.metal_failed) else {
                 break 'incremental;
             };
+            // Refitting a pose and tracing it are one operation. Keep the
+            // whole shutter together, even when a prior band has retired.
+            let _trace = crate::metal_pt::trace_lease()?;
             let (cam_main, ap_main, foc_main) = resolve_gpu_camera(scene, frame, aspect);
             let to_pt_cam = |cf: &crate::temporal::CameraFrame, ap: f32, foc: f32| crate::metal_pt::Camera {
                 eye: cf.eye,

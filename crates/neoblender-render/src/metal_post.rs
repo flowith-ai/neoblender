@@ -224,6 +224,7 @@ impl MetalPost {
     }
 
     fn submit_frame(&mut self, cam: CameraFrame, temporal: bool, vignette: f32) -> Result<ImageBuffer, String> {
+        let epoch = crate::metal_work::Epoch::current();
         let npx = self.width as usize * self.height as usize;
         let prev = self.prev_cam.unwrap_or(cam);
         let mut display = self.display;
@@ -269,11 +270,12 @@ impl MetalPost {
             },
         );
         enc.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         cb.waitUntilCompleted();
         if cb.status() != MTLCommandBufferStatus::Completed {
             return Err("Metal animation postprocess failed".into());
         }
+        epoch.check()?;
         let mut image = ImageBuffer::new(self.width, self.height, [0, 0, 0, 255]);
         unsafe {
             std::ptr::copy_nonoverlapping(
