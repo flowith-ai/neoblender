@@ -76,6 +76,18 @@ fn load(out: &Path, spec: &Value) -> Scene {
         value.as_object_mut().unwrap().extend(desc.as_object().unwrap().clone());
         let mut mat: Material = serde_json::from_value(value).unwrap();
         mat.name = id.clone();
+        #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+        if let Some(mix) = desc.get("fixed_gloss") {
+            // Approximate a neutral constant glossy layer with a dielectric
+            // matching its normal-incidence reflectance. Grazing angles and
+            // tinted layers cannot be represented exactly by the default BSDF.
+            let [r, g, b, weight]: [f32; 4] = serde_json::from_value(mix.clone()).unwrap();
+            let f0 = weight * r;
+            if r == g && g == b && (0.0..1.0).contains(&f0) {
+                let root = f0.sqrt();
+                mat.ior = (1.0 + root) / (1.0 - root);
+            }
+        }
         let mut maps = MaterialMaps {
             transparent: desc["alpha_gloss"] == true,
             base_color: tile(out, &desc["base_tile"]).map(|mut map| {
