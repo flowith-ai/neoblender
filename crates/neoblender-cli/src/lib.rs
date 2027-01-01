@@ -1128,9 +1128,10 @@ fn eval_with_sheet(
         pathtrace_out.is_some() && lightmix_out.is_none() && !revert,
         &mut device,
     )?;
-    let film_details = |mut details: serde_json::Value| {
-        if optix_quality {
-            details["optix_quality"] = serde_json::json!(true);
+    let film_details = |opts: &PathTraceOptions, passes: u32, mut details: serde_json::Value| {
+        if details["device"] == "optix" {
+            details["optix_quality"] = serde_json::json!(opts.use_optix_quality());
+            details["optix_passes"] = serde_json::json!(passes);
         }
         if let Some(shadow) = background.contact_shadow() {
             details["contact_shadow"] = serde_json::json!(shadow);
@@ -1661,6 +1662,8 @@ fn eval_with_sheet(
             Path::new(p),
             "pathtrace",
             film_details(
+                &opts,
+                st.optix_passes,
                 serde_json::json!({"width":width,"height":height,"requested_spp":pt_samples,"transparent":transparent,"device":st.device,"trace_ms":st.trace_ms,"denoise_ms":st.denoise_ms,"denoiser":st.denoiser,"ms":t.elapsed().as_secs_f64()*1000.0,
                 "region":[region.x, region.y, region.w, region.h],"traced":[win.x, win.y, win.w, win.h],"margin":r.margin,"changed_pixels":r.changed,"over":r.base,"prev":r.prev,"denoise_scale_reused":r.recorded,"warnings":r.warnings}),
             ),
@@ -1739,6 +1742,8 @@ fn eval_with_sheet(
             Path::new(p),
             "pathtrace",
             film_details(
+                &opts,
+                st.optix_passes,
                 serde_json::json!({"width":width,"height":height,"requested_spp":samples,"transparent":transparent,"device":st.device,"trace_ms":st.trace_ms,"denoise_ms":st.denoise_ms,"denoiser":st.denoiser,"ms":t.elapsed().as_secs_f64()*1000.0}),
             ),
             glass_samples,
@@ -2186,7 +2191,7 @@ USAGE:
       --contact-shadow <z,radius,opacity>  Add ambient contact to --transparent on a horizontal plane
       --glass-samples N      CPU total spp on glass, at least --samples (pathtrace, LightMix or traced video)
       --device auto|cpu|gpu  Path-tracer device (default auto: GPU when available; env HB_DEVICE)
-      --optix-quality        NVIDIA stills (CUDA build). Improve sampling and average two OptiX denoiser passes.
+      --optix-quality        Force NVIDIA still quality (CUDA build, default on OptiX). NB_OPTIX_QUALITY=0 restores legacy sampling.
                              Try -s 64 for noisy edges or reflections. Low-sample glass can be slower.
     --draw <out.svg>       Dimensioned 4-view technical SVG blueprint
     --mp4 <out.mp4>        Render animation video (--mp4-pathtrace for path-traced video)

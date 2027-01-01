@@ -1264,7 +1264,7 @@ NB_INLINE bool env_sample(float u1, float u2, float extra, float3 &d, float3 &le
     uint32_t i, j;
     float fx;
     float row_y = u2;
-    if (PP().quality) {
+    if (PP().quality & NB_ORDERED_ENV) {
         const double *cdf = (const double *)params.env_alias;
         const uint2 *guide = (const uint2 *)(cdf + h + h * w);
         uint32_t ny = (h + 3u) / 4u, nx = (w + 3u) / 4u;
