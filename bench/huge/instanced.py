@@ -29,6 +29,15 @@ if req.get("parallel_post"):
         clock.write(repr(start))
 if workers or req.get("staged"):
     (Path(req["out"]) / "begin").touch(exist_ok=False)
+if req.get("project"):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from preflight import check_file
+
+    try:
+        check_file(req)
+    except Exception as error:
+        (Path(req["out"]) / "error.txt").write_text(str(error))
+        raise
 if (
     bpy.ops.wm.open_mainfile(filepath=req["blend"], load_ui=False, use_scripts=False)
     != {"FINISHED"}
@@ -41,8 +50,8 @@ if req.get("project"):
     # The CLI supplies these modules in its private, embedded bridge.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import project_capture as project
-    from surfaces import ProjectSurface
     from generated_coords import texture_bounds
+    from surfaces import ProjectSurface
 
     try:
         project.configure(req)
@@ -326,6 +335,11 @@ def bind(mat, lo, hi, o):
 
 
 def channel(mesh, kind, name, corners, ix, material):
+    if project and kind == "island":
+        from generated_coords import island_colors
+
+        values = island_colors(len(mesh.vertices), data(mesh.edges, "vertices", 2, np.int32))
+        return np.repeat(values[corners[ix], None], 3, axis=1)
     if kind == "uv":
         layer = mesh.uv_layers.get(name)
         if layer:
@@ -513,6 +527,8 @@ def mesh_object(o, mesh):
                 with project.context(o.name_full, m["name"]):
                     project.displace(o, mat, p, loops, cn, normals, vertices, mesh, data, stats)
             vertices.tofile(geom)
+        if project:
+            project.register_domain(len(assets), m)
         ids.append(len(assets))
         assets.append(
             {
@@ -711,8 +727,12 @@ def place(ids, matrix, o, rnd):
     # block of transforms in column-major order in flush().
     cols = np.array(matrix, dtype=np.float32, copy=True)[:3]
     mask = visibility(o)
+    if project and project.receivers.groups:
+        mask |= project.receivers.mask(o) << 6
     placement = stats["placements"] + len(records) + 1 if project else 0
     for i in ids:
+        if project and i in project.domains:
+            project.place_domain(i, stats["placements"] + len(records), o, matrix)
         records.append((cols, (i, mask, rnd, placement)))
         if not assets[i]["stride"]:
             stats["expanded"] += assets[i]["count"]
@@ -738,7 +758,7 @@ def lamp(o, m):
     em = active(light.node_tree, "OUTPUT_LIGHT")
     rgb = np.array(light.color) * light.energy * 2**light.exposure
     if project:
-        rgb, profile = project.lamp_power(o, em, rgb)
+        rgb, profile = project.lamp_power(o, em, rgb, out)
     elif em:
         if em.type != "EMISSION" or em.inputs[1].is_linked:
             raise ValueError("linked light " + o.name)
@@ -771,7 +791,7 @@ def lamp(o, m):
                 [*other.normalized(), y],
                 [*-m.col[2].xyz.normalized(), float(light.use_shadow)],
                 [*rgb.tolist(), mask],
-                [
+                project.lamp_weights(o) if project else [
                     light.diffuse_factor,
                     light.specular_factor,
                     light.transmission_factor,
@@ -792,14 +812,16 @@ def camera(o):
         else dof.focus_distance
     )
     frame = c.view_frame(scene=sc)
-    x = [v.x / -v.z for v in frame]
-    y = [v.y / -v.z for v in frame]
-    aperture = (
-        0.0005 * c.lens / max(0.00001, dof.aperture_fstop) if dof.use_dof else 0.0
-    )
+    ortho = project and c.type == "ORTHO"
+    x = [v.x if ortho else v.x / -v.z for v in frame]
+    y = [v.y if ortho else v.y / -v.z for v in frame]
+    if project and c.type == "PANO":
+        x = y = [-c.fisheye_fov / 2, c.fisheye_fov / 2]
+    radius = 0.5 if ortho else 0.0005 * c.lens
+    aperture = radius / max(0.00001, dof.aperture_fstop) if dof.use_dof else 0.0
     if project:
         bounds = np.array([min(x), min(y), max(x), max(y)], np.float32)
-        sky = project.background(sc.world, out, (np.array(m.to_3x3(), np.float32), bounds))
+        sky = project.background(sc.world, out, (np.array(m.to_3x3(), np.float32), bounds), ortho)
     else:
         bg = active(sc.world.node_tree, "OUTPUT_WORLD")
         if bg.type != "BACKGROUND" or bg.inputs[1].is_linked:
@@ -924,8 +946,9 @@ class Export(bpy.types.RenderEngine):
                             paths(o, ps, emitter_start)
                     if not i.show_self:
                         continue
+                    matrix = project.transform(i) if project else i.matrix_world
                     if o.type == "LIGHT":
-                        lamp(o, i.matrix_world)
+                        lamp(o, matrix)
                     elif o.type in ("CURVE", "FONT", "SURFACE"):
                         # Blender 5.3 enumerates evaluated mesh components separately
                         # from legacy curve containers. Converting those containers a
@@ -935,6 +958,16 @@ class Export(bpy.types.RenderEngine):
                             stats.get("legacy_containers", 0) + 1
                         )
                         continue
+                    elif project and o.type == "META":
+                        # Only the basis of a metaball family has a surface.
+                        key = (o.original.as_pointer(), o.data.as_pointer())
+                        if key not in seen:
+                            mesh = o.to_mesh()
+                            try:
+                                seen[key] = mesh_object(o, mesh) if mesh else []
+                            finally:
+                                o.to_mesh_clear()
+                        place(seen[key], matrix, o, project.random_id(i))
                     elif o.type == "MESH":
                         stats["mesh_records"] = stats.get("mesh_records", 0) + 1
                         key = (o.original.as_pointer(), o.data.as_pointer())
@@ -942,9 +975,9 @@ class Export(bpy.types.RenderEngine):
                             seen[key] = mesh_object(o, o.data)
                         place(
                             seen[key],
-                            i.matrix_world,
+                            matrix,
                             o,
-                            (i.random_id & 0xFFFFFFFF) / 4294967296.0,
+                            project.random_id(i) if project else (i.random_id & 0xFFFFFFFF) / 4294967296.0,
                         )
                     elif o.type in ("VOLUME", "POINTCLOUD", "CURVES", "META"):
                         raise ValueError(f"{o.name_full}: unsupported {o.type} geometry")

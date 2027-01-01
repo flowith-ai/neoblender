@@ -189,8 +189,8 @@ class Compiler:
         key = (op, mode, tuple(args), tuple(map(tuple, rows)))
         if key in self.emitted:
             return self.emitted[key]
-        limit = 384 if self.instanced else 64
-        require(len(self.ops) < limit, f"over {limit} registers")
+        limit = 1024 if self.project else 384 if self.instanced else 64
+        require(len(self.ops) < limit, f"over {limit} node instructions")
         self.emitted[key] = len(self.ops)
         self.ops.append([op, mode, list(args), list(rows)])
         return len(self.ops) - 1
@@ -482,6 +482,8 @@ class Compiler:
             return self.coord("ObjectNormal" if out.name == "Normal" else out.name, shift)
         if t == "VERTEX_COLOR":
             name = n.layer_name or "__ACTIVE_COLOR__"
+            if self.project and self.attribute not in (None, name):
+                return self.channel("attr", name, 3 if out.name == "Alpha" else 0)
             require(self.attribute in (None, name), "multiple attributes")
             self.attribute = name
             return self.emit("attribute", mode=3 if out.name == "Alpha" else 0)
@@ -493,14 +495,20 @@ class Compiler:
                 self.uv_names.add(n.uv_map)
             return self.coord("UV", shift)
         if t == "NEW_GEOMETRY":
+            if self.project and out.name == "Random Per Island":
+                self.issues.append("Random Per Island: native island numbering can change random colors")
+                return self.channel("island", "", 0)
             if out.name == "Pointiness":
                 require(self.attribute in (None, "__POINTINESS__"), "multiple attributes")
                 self.attribute = "__POINTINESS__"
                 self.issues.append("pointiness welds exactly coincident vertices")
                 return self.emit("attribute", mode=2)
             return self.coord(out.name.replace(" ", ""), shift)
+        if self.project and t == "PARTICLE_INFO" and out.name == "Random":
+            self.issues.append("Particle Info.Random: using the evaluated instance ID, particle colors can vary")
+            return self.coord("Random", shift)
         if t == "OBJECT_INFO":
-            if out.name == "Random":
+            if out.name == "Random" and not self.project:
                 self.issues.append("random uses depsgraph instance ID")
             return self.coord(
                 {"Object Index": "Index", "Material Index": "Material"}.get(out.name, out.name),
@@ -573,6 +581,15 @@ class Compiler:
             mode += 64 * int(n.use_clamp if t == "MIX_RGB" else n.clamp_result)
             return self.emit("mix", sockets, mode)
         if t in ("SEPXYZ", "SEPARATE_COLOR", "COMBXYZ", "COMBINE_COLOR"):
+            if self.project and getattr(n, "mode", "RGB") in {"HSV", "HSL"}:
+                hsl = int(n.mode == "HSL")
+                if t == "COMBINE_COLOR":
+                    return self.emit("from_hue", [get(i) for i in range(3)], hsl)
+                channel = list(n.outputs).index(out)
+                value = get(0)
+                if channel < 3:
+                    value = self.emit("to_hue", [value], hsl)
+                return self.emit("channel", [value], channel)
             require(getattr(n, "mode", "RGB") == "RGB", "non-RGB separate/combine")
             if t.startswith("COM"):
                 return self.emit("combine", [get(i) for i in range(3)])
@@ -606,6 +623,13 @@ class Compiler:
         if self.instanced and t == "TEX_WHITE_NOISE" and n.noise_dimensions == "1D":
             # In 5.3 the 1D node exposes only W, with no Vector socket.
             return self.emit("white", [get("W")], 2 + int(out.name == "Color"))
+        if self.project and t == "TEX_NOISE" and n.noise_dimensions == "1D":
+            require(n.noise_type == "FBM", f"unsupported 1D {n.noise_type} noise")
+            return self.emit(
+                "noise",
+                [get("W"), get("Scale"), get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion")],
+                8 + int(out.name == "Color") + 2 * int(not n.normalize),
+            )
         if t.startswith("TEX_"):
             require(n.inputs.get("Vector") is not None, f"{t} has no Vector input")
             uv = (
@@ -629,6 +653,8 @@ class Compiler:
                 )
             color = int(out.name == "Color")
             if t == "TEX_WHITE_NOISE":
+                if self.project and n.noise_dimensions == "4D":
+                    return self.emit("white4", [uv, get("W")], color)
                 require(n.noise_dimensions == "3D", "white noise dimension")
                 return self.emit("white", [uv], color)
             # A sky texture, for example, needs a directional evaluation.
@@ -642,32 +668,48 @@ class Compiler:
                 if self.project and n.noise_dimensions == "3D" and n.noise_type == "RIDGED_MULTIFRACTAL":
                     return self.emit("ridged", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
                                                 get("Distortion"), get("Offset"), get("Gain")], color)
-                require(n.noise_dimensions == "3D" and n.noise_type == "FBM", "non-3D fBM")
+                if self.project and not color and n.noise_dimensions == "4D" and n.noise_type == "FBM":
+                    return self.emit(
+                        "noise4_factor",
+                        [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion"), get("W")],
+                        int(not n.normalize),
+                    )
+                two = self.project and n.noise_dimensions == "2D"
+                require((two or n.noise_dimensions == "3D") and n.noise_type == "FBM",
+                        f"unsupported {n.noise_dimensions} {n.noise_type} noise")
                 return self.emit(
                     "noise",
                     [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion")],
-                    color + 2 * int(not n.normalize),
+                    color + 2 * int(not n.normalize) + 4 * int(two),
                 )
             if t == "TEX_VORONOI":
+                edge = self.project and n.feature == "DISTANCE_TO_EDGE" and out.name == "Distance"
                 smooth = self.project and n.feature == "SMOOTH_F1"
+                if self.project and n.voronoi_dimensions == "3D" and n.feature == "N_SPHERE_RADIUS":
+                    return self.emit("voronoi", [uv, scale, get("Randomness")], 9)
+                planar = self.project and n.voronoi_dimensions == "2D" and n.feature in ("F1", "SMOOTH_F1")
+                l1 = (self.project and n.distance == "MANHATTAN" and n.voronoi_dimensions == "3D"
+                      and n.feature in ("F1", "F2"))
                 require(
-                    n.voronoi_dimensions == "3D"
-                    and (n.feature in ("F1", "F2") or smooth)
-                    and n.distance == "EUCLIDEAN"
+                    (n.voronoi_dimensions == "3D" or planar)
+                    and (n.feature in ("F1", "F2") or smooth or edge)
+                    and (n.distance == "EUCLIDEAN" or l1)
                     and not n.inputs["Detail"].is_linked
                     and not n.inputs["Detail"].default_value
                     and not n.normalize,
                     "unsupported Voronoi feature",
                 )
-                if smooth:
+                if edge:
+                    return self.emit("voronoi", [uv, scale, get("Randomness")], 8)
+                if smooth or planar:
                     return self.emit(
-                        "smooth_voronoi", [uv, scale, get("Randomness"), get("Smoothness")],
-                        enum(out.name, "Distance Color Position"),
+                        "smooth_voronoi", [uv, scale, get("Randomness"), get("Smoothness") if smooth else self.zero],
+                        enum(out.name, "Distance Color Position") + 4 * int(planar),
                     )
                 return self.emit(
                     "voronoi",
                     [uv, scale, get("Randomness")],
-                    enum(out.name, "Distance Color Position") + 4 * int(n.feature == "F2"),
+                    enum(out.name, "Distance Color Position") + 4 * int(n.feature == "F2") + 16 * int(l1),
                 )
             if t == "TEX_WAVE":
                 direction = (
@@ -828,7 +870,7 @@ class Compiler:
             require(not n.inputs["Thin Wall"].is_linked, "linked thin wall toggle")
             thin = bool(fixed("Thin Wall"))
             if used("Subsurface Weight") or thin:
-                require(thin or not depth, "mixed subsurface")
+                require(thin or not depth or self.project, "mixed subsurface")
                 method = n.subsurface_method
                 mode = (
                     4
@@ -933,6 +975,8 @@ class Compiler:
                     and not fixed("Color Attribute", ""),
                     "volume grid attribute",
                 )
+            if self.project and kind == 13 and used("Emission Strength"):
+                self.meta["integrate_emission"] = True
             args[3:6] = [val("Density"), val("Anisotropy"), val("Absorption Color")]
             self.meta["node_transparent"] = True
         # The distribution tag is local to each leaf. Keep legacy 0/1 graphs intact.
@@ -986,13 +1030,13 @@ class Compiler:
                 # The same Emission closure connected to Volume radiates
                 # along the segment, not on the boundary. Keep camera-ray
                 # modulation, e.g. the fog in the official barbershop file.
-                require(
-                    all(
-                        code in ("constant", "math", "scalar") or (code == "path" and mode == 0)
-                        for code, mode, _, _ in self.ops
-                    ),
-                    "nonuniform volume emission",
+                uniform = all(
+                    code in ("constant", "math", "scalar") or (code == "path" and mode == 0)
+                    for code, mode, _, _ in self.ops
                 )
+                require(uniform or self.project, "nonuniform volume emission")
+                if not uniform:
+                    self.meta["integrate_emission"] = True
                 self.leaves[0][0] = 13
                 args[23] = args[1]
                 args[1] = args[3] = args[4] = args[5] = self.zero
@@ -1014,7 +1058,17 @@ class Compiler:
             if fixed is not None:
                 return fixed
         bump_reference = None
-        if disp and mat.displacement_method != "DISPLACEMENT":
+        if self.project and disp and disp.type != "DISPLACEMENT" and mat.displacement_method == "BUMP":
+            # Blender converts a scalar or color wired directly to the
+            # displacement socket to a vector before auto-bump. Use its
+            # scalar height and keep any authored shading normal.
+            socket = output.inputs["Displacement"]
+            self.issues.append(f"{disp.name}: implicit displacement vector approximated by a scalar bump")
+            heights = [self.input(socket, shift) for shift in range(3)]
+            for _, _, args in self.leaves:
+                normal = self.coord("Normal") if args[2] == self.zero else args[2]
+                args[2] = self.emit("bump", [*heights, normal, self.one, self.one], 0)
+        elif disp and mat.displacement_method != "DISPLACEMENT":
             require(
                 disp.type == "DISPLACEMENT"
                 and not disp.inputs["Normal"].is_linked

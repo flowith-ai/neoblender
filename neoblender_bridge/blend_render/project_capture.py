@@ -10,11 +10,14 @@ from compositor import usable
 from generated_coords import (
     bind_generated,
     from_rest,
+    object_random,
     request_rest_positions,
     volume_coordinates,
 )
-from light_range import emission_profile, lamp_flags, light_strength
+from light_links import Receivers
+from light_range import area_spread, emission_profile, lamp_flags, light_strength
 from node_graph import require
+from preflight import check_camera
 from world import constant, radiance
 
 current_object = ""
@@ -47,15 +50,39 @@ def configure(req):
     if bpy.app.autoexec_fail:
         reason = bpy.app.autoexec_fail_message
         texts = [t.name for t in bpy.data.texts if t.use_module]
-        owners = [*bpy.data.objects, *bpy.data.node_groups, *bpy.data.materials, *bpy.data.worlds, *bpy.data.scenes]
+        owners = [
+            *bpy.data.objects,
+            *bpy.data.node_groups,
+            *bpy.data.materials,
+            *bpy.data.worlds,
+            *bpy.data.scenes,
+        ]
+        harmless = set()
         for data in owners:
             animation = data.animation_data
             if animation:
                 for curve in animation.drivers:
                     d = curve.driver
                     if d.type == "SCRIPTED" and not d.is_simple_expression:
-                        raise ValueError(f"{data.name_full} / {curve.data_path}: disabled script driver {d.expression}")
-        require(reason in {f"Text '{name}'" for name in texts}, f"embedded scripts are disabled: {reason}")
+                        # A comment makes an otherwise constant driver
+                        # non-simple. Never run it. Verify the saved boolean
+                        # already has the requested value, even in a library.
+                        literal = d.expression.partition("#")[0].strip()
+                        if literal in {"True", "False"} and "\n" not in d.expression:
+                            saved = data.path_resolve(curve.data_path, True)
+                            if saved is (literal == "True"):
+                                harmless.add(f"Driver '{d.expression}'")
+                                notes.add(
+                                    f"{data.name_full} / {curve.data_path}: disabled constant driver, using saved {literal}"
+                                )
+                                continue
+                        raise ValueError(
+                            f"{data.name_full} / {curve.data_path}: disabled script driver {d.expression}"
+                        )
+        require(
+            reason in harmless or reason in {f"Text '{name}'" for name in texts},
+            f"embedded scripts are disabled: {reason}",
+        )
         for name in texts:
             notes.add(f"{bpy.context.scene.name} / {name}: registered text script disabled, using saved data")
     for library in bpy.data.libraries:
@@ -67,11 +94,24 @@ def configure(req):
     require(scene.camera, f"scene {scene.name}: no active camera")
     current_object = scene.camera.name_full
     require(not r.use_multiview, f"{current_object}: multiview is unsupported")
-    require(not r.use_motion_blur, f"{current_object}: motion blur is unsupported")
+    check_camera(scene.camera)
+    post["saved_engine"] = r.engine
+    post["film_exposure"] = scene.cycles.film_exposure
+    if r.engine.startswith("BLENDER_EEVEE"):
+        notes.add(
+            f"{scene.name}: saved with EEVEE, rendering with NeoBlender ray tracing, lighting and effects may differ"
+        )
     layers = [v for v in scene.view_layers if v.use]
     name = req.get("layer")
     if name:
         layers = [v for v in layers if v.name == name]
+    if not name and len(layers) > 1:
+        selected = bpy.context.view_layer if bpy.context.view_layer in layers else layers[0]
+        notes.add(
+            f"{scene.name}: rendering only {selected.name} from enabled layers "
+            f"{[v.name for v in layers]}, use --layer to select another"
+        )
+        layers = [selected]
     require(
         len(layers) == 1, f"select one enabled --layer from {[v.name for v in scene.view_layers if v.use]}"
     )
@@ -80,9 +120,7 @@ def configure(req):
     if getattr(layer, "world_override", None):
         scene.world = layer.world_override
     post["compositing"] = req.get("compositor", True) and usable(scene, layer, notes)
-    post["denoising"] = (
-        req.get("denoise", True) and scene.cycles.use_denoising and layer.cycles.use_denoising
-    )
+    post["denoising"] = req.get("denoise", True) and scene.cycles.use_denoising and layer.cycles.use_denoising
     if post["denoising"]:
         cy = scene.cycles
         if cy.denoiser != "OPENIMAGEDENOISE" or cy.denoising_input_passes != "RGB_ALBEDO_NORMAL":
@@ -94,17 +132,81 @@ def configure(req):
         notes.add(f"{scene.name}: rendering the camera, skipping the video sequencer")
     if r.use_border and (r.border_min_x, r.border_min_y, r.border_max_x, r.border_max_y) != (0, 0, 1, 1):
         notes.add(f"{current_object}: rendering the full camera frame, skipping the render border")
+    # A custom RenderEngine callback can run once for every enabled
+    # layer even with render(layer=...). Keep only the selected one live.
+    for other in scene.view_layers:
+        other.use = other == layer
+    if scene.world:
+        with context("World", scene.world.name_full):
+            from world import preflight
+
+            preflight(scene.world)
     default = bpy.data.materials.new("Default surface")
     default.use_nodes = True
     request_rest_positions(bpy.data.objects)
+    from shutter import apply
+
+    global fixed
+    fixed = apply(scene, req, notes, post)
+
+
+def transform(instance):
+    if fixed and not instance.is_instance:
+        return fixed.get(instance.object.name_full, instance.matrix_world)
+    return instance.matrix_world
+
+
+def random_id(instance):
+    if instance.is_instance:
+        return (instance.random_id & 0xFFFFFFFF) / 4294967296.0
+    return object_random(instance.object.name)
 
 
 def check_view(dg):
-    global current_object
-    camera = dg.scene_eval.camera
+    global current_object, receivers, render_camera
+    receivers = Receivers(dg.objects, notes)
+    render_camera = camera = dg.scene_eval.camera
     current_object = camera.name_full
-    require(camera.data.type == "PERSP", f"{current_object}: unsupported {camera.data.type} camera")
+    check_camera(camera)
     require(dg.view_layer.name == layer.name, f"expected layer {layer.name}, got {dg.view_layer.name}")
+
+
+# Only an actual inward domain can cover the first camera segment. The
+# bounds are a cheap rejection test. Check outward crossings on the evaluated
+# surface too, so empty space in a concave mesh remains empty.
+domains = {}
+initial_domain = None
+
+
+def register_domain(index, material):
+    medium = material.get("medium_index") is not None or any(
+        kind in (11, 12, 13) for kind, *_ in material["node_graph"]["leaves"]
+    )
+    if medium:
+        domains[index] = (material.get("project_object", current_object), material["name"])
+
+
+def place_domain(index, placement, o, matrix):
+    global initial_domain
+    if index not in domains or o.type != "MESH" or not o.visible_camera:
+        return
+    label = f"{o.name_full} / {domains[index][1]} / Volume"
+    p = matrix.inverted_safe() @ render_camera.matrix_world.translation
+    if any(x < lo or x > hi for x, lo, hi in zip(p, o.bound_box[0], o.bound_box[6])):
+        return
+    from mathutils import Vector
+
+    for direction in ((1, 0.21, 0.17), (-0.23, 1, 0.39), (0.11, -0.29, -1)):
+        d = Vector(direction)
+        found, _, normal, _ = o.ray_cast(p, d)
+        if not found or normal.dot(d) <= 0:
+            return
+    if initial_domain is not None:
+        notes.add(f"{label}: multiple camera volumes, keeping {initial_domain[1]}")
+        return
+    initial_domain = (placement, label)
+    if render_camera.data.type == "ORTHO":
+        notes.add(f"{label}: using the camera center for orthographic volume membership")
 
 
 def check_object(obj):
@@ -179,8 +281,34 @@ def displace(o, mat, points, loops, corners, normals, vertices, mesh, data, stat
         return
     node = socket.links[0].from_node
     require(getattr(node, "space", "") == "OBJECT", f"{node.name}: require object-space displacement")
+
+    def displacement_input(source, output, get, generated):
+        if source.type == "OBJECT_INFO" and output.name == "Random":
+            if o.is_instancer:
+                notes.add(
+                    f"{o.name_full} / {source.name}: shared displacement uses the emitter's random value"
+                )
+            return np.full((len(generated), 1), object_random(o.name), np.float32)
+        if source.type == "UVMAP" and source.uv_map and not source.from_instancer:
+            layer = mesh.uv_layers.get(source.uv_map)
+            require(layer, f"{source.name}: missing displacement UV map {source.uv_map}")
+            uv = data(layer.data, "uv", 2)[loops.ravel()]
+            return np.column_stack([uv, np.zeros(len(uv), np.float32)])
+        return texture(source, output, get, generated)
+
     with context(mat.name_full, node.name):
-        moved = apply(mat, points, loops, corners, normals, np.eye(4), vertices.reshape(-1, 3, 8), mesh, data, texture)
+        moved = apply(
+            mat,
+            points,
+            loops,
+            corners,
+            normals,
+            np.eye(4),
+            vertices.reshape(-1, 3, 8),
+            mesh,
+            data,
+            displacement_input,
+        )
     stats["displaced_vertices"] = stats.get("displaced_vertices", 0) + moved["vertices"]
 
 
@@ -194,13 +322,54 @@ def portal(o):
     return True
 
 
-def lamp_power(o, em, rgb):
+def lamp_power(o, em, rgb, folder):
     with context(o.name_full, em.name if em else o.data.name):
         emission, profile = emission_profile(em)
         if emission:
-            strength, profile = light_strength(emission.inputs[1], profile, o.data.type == "SUN")
-            rgb *= constant(emission.inputs[0]) * strength
+            from pathlib import Path
+
+            power = emission.inputs[1]
+            ies = power.links[0].from_node if power.is_linked else None
+            if (
+                ies
+                and ies.type == "TEX_IES"
+                and ies.mode == "EXTERNAL"
+                and not ies.mute
+                and not ies.inputs["Strength"].is_linked
+                and not Path(bpy.path.abspath(ies.filepath, library=o.data.library)).is_file()
+            ):
+                # An unreadable IES slot has a defined constant in Cycles.
+                strength = 100 * ies.inputs["Strength"].default_value
+                notes.add(
+                    f"{o.name_full} / {ies.name}: missing {ies.filepath}, using Cycles' empty IES factor 100"
+                )
+            else:
+                strength, profile = light_strength(power, profile, o.data.type == "SUN")
+            color = emission.inputs[0]
+            node = color.links[0].from_node if color.is_linked else None
+            if node and node.type not in {"RGB", "BLACKBODY"} and o.data.type in {"POINT", "SPOT"}:
+                from lamp_texture import write_profile
+
+                require(not profile[1], f"{node.name}: combined range and directional light texture")
+                with context(o.name_full, node.name):
+                    rgb *= write_profile(color, folder / f"lamp-{len(ranges)}.rgb") * strength
+                profile = [0.0, -4.0, 0.0, 0.0]
+                notes.add(f"{o.name_full} / {node.name}: light texture sampled to 128 x 64 local directions")
+            else:
+                rgb *= constant(color) * strength
         return rgb, profile
+
+
+def lamp_weights(o):
+    light = o.data
+    # Cycles ignores the EEVEE gains. Reuse this row for receiver sets
+    # and the angular transmission of an area light's grid.
+    receiver = receivers.lamp(o) if receivers.groups else 0
+    if light.type == "AREA":
+        if 0 < light.spread < 0.1:
+            notes.add(f"{o.name_full} / {light.name_full} / Spread: narrow cone may need more light samples")
+        return [receiver, *area_spread(light.spread)]
+    return [receiver, 0, 0, 0]
 
 
 def record_light(o, mask, profile):
@@ -213,10 +382,10 @@ def spot_cone(light):
     return cutoff, (1 - cutoff) * light.spot_blend, 0.0
 
 
-def background(world, out, camera):
+def background(world, out, camera, ortho):
     global environment
     with context("World", world.name_full if world else "None"):
-        sky, environment = radiance(world, out, camera, notes)
+        sky, environment = radiance(world, out, camera, notes, post, ortho)
         return sky
 
 
@@ -225,11 +394,41 @@ def finish(scene, dg, out):
     scene.update(
         project=True,
         project_denoise=post["denoising"],
+        light_links=bool(receivers.groups),
         pixel_filter=cy.pixel_filter_type,
         environment=environment,
+        camera_environment=post.get("camera_environment"),
+        orthographic=dg.scene_eval.camera.data.type == "ORTHO",
+        equidistant=dg.scene_eval.camera.data.type == "PANO",
+        round_strands=dg.scene_eval.render.hair_type == "STRAND",
         view_layer=layer.name,
         lamp_ranges=ranges if any(r[1] for r in ranges) else [],
     )
+    if initial_domain is not None:
+        scene["camera_medium"] = initial_domain[0]
+    if len(domains) > 1:
+        for obj, material in domains.values():
+            notes.add(f"{obj} / {material} / Volume: overlapping media use a single active interval")
+    if not scene["lamps"]:
+        seen = set()
+        for material in scene["materials"]:
+            if not material.get("emission") or material["name"] in seen:
+                continue
+            seen.add(material["name"])
+            node = material.get("surface_node", "Material Output")
+            notes.add(
+                f"{material.get('project_object', 'Mesh')} / {material['name']} / {node}: "
+                "mesh lighting may appear dark or noisy at low sample counts"
+            )
+    if cy.use_fast_gi and dg.scene_eval.world:
+        ao = dg.scene_eval.world.light_settings
+        if cy.fast_gi_method == "REPLACE" and cy.ao_bounces_render > 0:
+            scene["fast_gi"] = [cy.ao_bounces_render, ao.distance, ao.ao_factor]
+            for obj in dg.scene_eval.objects:
+                if getattr(obj.cycles, "ao_distance", 0):
+                    notes.add(f"{obj.name_full} / Fast GI: using the world AO distance")
+        else:
+            notes.add(f"{dg.scene_eval.name} / Fast GI {cy.fast_gi_method}: using full indirect lighting")
     if environment and dg.scene_eval.world.cycles.sampling_method == "NONE":
         scene["environment_bsdf_only"] = True
     scene["notes"].extend(sorted(notes))

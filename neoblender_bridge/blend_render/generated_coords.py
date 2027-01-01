@@ -97,3 +97,39 @@ def bind_generated(material):
 
     material["node_graph"] = dict(graph, ops=[remap(op) for op in graph["ops"]])
     material["channels"] = [*material["channels"], ("generated", "rest_position")]
+
+
+def island_colors(vertices, edges):
+    """Connected components over original mesh edges, shared across material slots."""
+    parent = np.arange(vertices, dtype=np.int32)
+    a, b = edges.T
+    while True:
+        left, right = parent[a], parent[b]
+        if np.array_equal(left, right):
+            break
+        np.minimum.at(parent, np.maximum(left, right), np.minimum(left, right))
+        while not np.array_equal(parent, parent[parent]):
+            parent = parent[parent]
+    # Deterministic per-island decorrelation, independent of camera and frame.
+    v = parent.astype(np.uint32)
+    v = (v ^ (v >> 16)) * np.uint32(0x7FEB352D)
+    v = (v ^ (v >> 15)) * np.uint32(0x846CA68B)
+    return ((v ^ (v >> 16)) / 4294967295.0).astype(np.float32)
+
+
+def object_random(name):
+    """Cycles Object Info.Random for non-instanced objects.
+
+    The evaluated instance ID is zero for every ordinary object. Hash the
+    UTF-8 name, then use the same two-key finalizer as the strand attribute.
+    """
+    mask = 0xFFFFFFFF
+    key = 0
+    for byte in name.encode("utf-8"):
+        key = (key * 37 + byte) & mask
+    b = c = 0xDEADBEEF + 8 + 13
+    a = (b + key) & mask
+    for rotate in (14, 11, 25, 16, 4, 14, 24):
+        c = ((c ^ b) - ((b << rotate) | (b >> (32 - rotate)))) & mask
+        a, b, c = b, c, a
+    return b / 4294967296.0

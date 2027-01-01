@@ -14,6 +14,7 @@ pub(super) struct Features {
     pub(super) bump: bool,
     pub(super) hosek: bool,
     pub(super) legacy_walk: bool,
+    pub(super) mixed_profiles: bool,
     pub(super) beckmann: bool,
     pub(super) lobes: usize,
 }
@@ -40,10 +41,16 @@ impl Features {
                 .flatten()
         };
         let mut bound = 0;
-        for leaf in graph["leaves"].as_array().unwrap() {
+        let leaves = graph["leaves"].as_array().unwrap();
+        for leaf in leaves {
             let sockets = &leaf[2];
             let enabled = |i: usize| literal(&sockets[i]) != Some(0.);
             let kind = leaf[0].as_u64().unwrap();
+            if self.project && matches!(kind, 0 | 1) && enabled(27) {
+                // Even a single scattering profile needs its own frame
+                // if the next leaf can replace normal, roughness or IOR.
+                self.mixed_profiles |= leaves.len() > 1;
+            }
             self.beckmann |= kind == 2 && leaf[1] == 2;
             // This is a proposal hint. A linked color may be black at some
             // samples, but that must never cull a light or change its power.
@@ -54,6 +61,7 @@ impl Features {
             }
             match kind {
                 1 | 5 | 14 => {
+                    self.legacy_walk |= self.project && kind == 1 && enabled(27);
                     bound += 1;
                 }
                 6 | 7 | 10..=13 => (),
@@ -96,7 +104,12 @@ impl Features {
 
     pub(super) fn defines(&self) -> String {
         format!(
-            "{}{}{}#define NB_BUMP_FOOTPRINT {}\n#define NB_COMPACT {}\n#define NB_LOBES {}\n",
+            "{}{}{}{}#define NB_BUMP_FOOTPRINT {}\n#define NB_COMPACT {}\n#define NB_LOBES {}\n",
+            if self.mixed_profiles {
+                "#define NB_MIXED_PROFILES 1\n"
+            } else {
+                ""
+            },
             if self.beckmann { "#define NB_BECKMANN 1\n" } else { "" },
             if self.hosek { "#define NB_HOSEK 1\n" } else { "" },
             if self.legacy_walk {
@@ -148,6 +161,27 @@ mod tests {
             .push(json!(["bump", 0, [0, 1, 2, 1, 2, 2], []]));
         f.observe(&m);
         assert!(f.bump && !f.mixed);
+    }
+
+    #[test]
+    fn a_single_walk_profile_next_to_other_lobes_preserves_its_entry_frame() {
+        let mut m = program();
+        m["node_graph"]["ops"][2][3][0][0] = json!(1);
+        for project in [false, true] {
+            let mut f = Features {
+                project,
+                ..Default::default()
+            };
+            f.observe(&m);
+            assert_eq!(f.mixed_profiles, project);
+        }
+        m["node_graph"]["leaves"].as_array_mut().unwrap().truncate(1);
+        let mut f = Features {
+            project: true,
+            ..Default::default()
+        };
+        f.observe(&m);
+        assert!(!f.mixed_profiles);
     }
 
     #[test]

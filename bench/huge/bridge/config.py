@@ -19,7 +19,7 @@ r.resolution_percentage = 100
 r.use_border = r.use_sequencer = r.use_compositing = r.film_transparent = False
 r.dither_intensity = 0
 r.threads_mode = "FIXED"
-r.threads = 5
+r.threads = 3 if job.get("project") else 5
 sc.view_settings.view_transform = "AgX"
 sc.view_settings.look = "None"
 sc.view_settings.gamma = 1

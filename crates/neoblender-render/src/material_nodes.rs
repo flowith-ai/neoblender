@@ -351,7 +351,7 @@ impl Program {
         let ops = list(&graph["ops"])?;
         let leaves = list(&graph["leaves"])?;
         if (graph["version"] != 1 && graph["version"] != 2)
-            || !(1..=if instanced { 384 } else { 64 }).contains(&ops.len())
+            || !(1..=if instanced { 1024 } else { 64 }).contains(&ops.len())
             || !(1..=8).contains(&leaves.len())
         {
             return Err("invalid node program size or version".into());
@@ -418,6 +418,10 @@ impl Program {
                 Some("smooth_voronoi") if instanced => (45, 4),
                 Some("rotate") if instanced => (46, 4),
                 Some("sphere_uv") if instanced => (47, 1),
+                Some("noise4_factor") if instanced => (48, 7),
+                Some("to_hue") if instanced => (49, 1),
+                Some("from_hue") if instanced => (50, 3),
+                Some("white4") if instanced => (51, 2),
                 _ => return Err("unknown node operation".into()),
             };
             let packed = op[0] == "image8";
@@ -451,8 +455,8 @@ impl Program {
                     .is_some_and(|width| width >= 0.0 && (width as f32).is_finite()),
                 24 | 31 | 39 => payload == 257,
                 43 => mode == 0 && payload == 11,
-                44 => mode <= 1 && payload == 0,
-                45 => mode <= 2 && payload == 0,
+                44 | 48..=51 => mode <= 1 && payload == 0,
+                45 => matches!(mode, 0..=2 | 4..=6) && payload == 0,
                 46 => mode <= 3 && payload == 0,
                 47 => mode == 0 && payload == 0,
                 10 => (2..=64).contains(&payload) && payload % 2 == 0,

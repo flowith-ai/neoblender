@@ -227,9 +227,9 @@ inline float3 node_hash(float3 p) {
     return float3(hash_uint3(k.x, k.y, k.z), cell_hash4(k, as_type<uint>(1.f)), cell_hash4(k, as_type<uint>(2.f))) /
            4294967295.f;
 }
-inline float3 node_offset(float seed) {
-    uint3 a = uint3(0xdeadbeefu + 21u + as_type<uint>(seed));
-    uint3 b = uint3(0xdeadbeefu + 21u) + as_type<uint3>(float3(0, 1, 2)), c = uint3(0xdeadbeefu + 21u);
+inline float4 node_offset4(float seed) {
+    uint4 a = uint4(0xdeadbeefu + 21u + as_type<uint>(seed));
+    uint4 b = uint4(0xdeadbeefu + 21u) + as_type<uint4>(float4(0, 1, 2, 3)), c = uint4(0xdeadbeefu + 21u);
 #define NODE_STEP(x, y, k)                                                                                             \
     x ^= y;                                                                                                            \
     x -= (y << k) | (y >> (32 - k))
@@ -241,8 +241,84 @@ inline float3 node_offset(float seed) {
     NODE_STEP(b, a, 14);
     NODE_STEP(c, b, 24);
 #undef NODE_STEP
-    return 100.f + float3(c) * (100.f / 4294967295.f);
+    return 100.f + float4(c) * (100.f / 4294967295.f);
 }
+inline float3 node_offset(float seed) { return node_offset4(seed).xyz; }
+#ifdef NB_PROJECT_CAPTURE
+// 4D gradient noise for animated scalar fields. Evaluate all sixteen
+// corners using the same integer lattice as cell_hash4, including W.
+__attribute__((noinline)) float node_noise4(float4 p) {
+    p=fmod(p,100000.f)+select(float4(0),float4(.5f),abs(p)>=1000000.f);
+    int4 cell=int4(floor(p));
+    float4 d=fract(p), t=d*d*d*(d*(6.f*d-15.f)+10.f);
+    float result=0.f;
+    for (int i=0; i<16; ++i) {
+        int4 corner=(int4(i)>>int4(0,1,2,3))&1;
+        uint4 site=as_type<uint4>(cell+corner);
+        uint h=cell_hash4(site.xyz,site.w)&31u;
+        float4 v=d-float4(corner);
+        float3 axis=float3(h<24u?v.x:v.y, h<16u?v.y:v.z, h<8u?v.z:v.w);
+        float3 signs=select(float3(1),float3(-1),(uint3(h)&uint3(1,2,4))!=0u);
+        float4 w=mix(1.f-t,t,float4(corner));
+        result+=dot(axis,signs)*w.x*w.y*w.z*w.w;
+    }
+    return .8344f*result;
+}
+inline float node_grad2(int2 p, float2 offset) {
+    uint a = 0xdeadbeefu + 21u + uint(p.x);
+    uint b = 0xdeadbeefu + 21u + uint(p.y);
+    uint c = 0xdeadbeefu + 21u;
+    c ^= b; c -= rotl(b, 14);
+    a ^= c; a -= rotl(c, 11);
+    b ^= a; b -= rotl(a, 25);
+    c ^= b; c -= rotl(b, 16);
+    a ^= c; a -= rotl(c, 4);
+    b ^= a; b -= rotl(a, 14);
+    c ^= b; c -= rotl(b, 24);
+    float2 v = (c & 4u) ? offset.yx : offset;
+    return ((c & 1u) ? -v.x : v.x) + ((c & 2u) ? -2.f : 2.f) * v.y;
+}
+inline float node_noise2(float2 p) {
+    p = fmod(p, 100000.f) + select(float2(0), float2(.5f), abs(p) >= 1000000.f);
+    int2 cell = int2(floor(p));
+    float2 d = fract(p);
+    float x = fade(d.x);
+    float lo = mix(node_grad2(cell, d), node_grad2(cell + int2(1,0), d - float2(1,0)), x);
+    float hi = mix(node_grad2(cell + int2(0,1), d - float2(0,1)), node_grad2(cell + 1, d - 1.f), x);
+    return .6616f * mix(lo, hi, fade(d.y));
+}
+inline uint node_hash1(uint value) {
+    // lookup3 initializes each lane with eight fewer bytes than uint3.
+    return hash_uint3(value-8u, 0u-8u, 0u-8u);
+}
+inline float node_offset1(float seed) {
+    return 100.f+float(node_hash1(as_type<uint>(seed)))*(100.f/4294967295.f);
+}
+inline float node_grad1(int i, float d) {
+    uint h=node_hash1(uint(i));
+    return d * (1.f + float(h & 7u)) * ((h & 8u) ? -1.f : 1.f);
+}
+inline float node_noise1(float x) {
+    x=fmod(x,100000.f)+(abs(x)>=1000000.f ? .5f : 0.f);
+    int cell=int(floor(x));
+    float f=fract(x);
+    return .25f*mix(node_grad1(cell,f),node_grad1(cell+1,f-1.f),fade(f));
+}
+template<bool scalar>
+inline float node_fbm12(float2 p, float detail, float rough, float lac, bool normalized) {
+    float sum=0.f, amplitude=1.f, total=0.f;
+    for (int i=0; i<=int(detail); ++i) {
+        sum+=amplitude*(scalar ? node_noise1(p.x) : node_noise2(p));
+        total+=amplitude;
+        amplitude*=rough;
+        p*=lac;
+    }
+    float next=sum+amplitude*(scalar ? node_noise1(p.x) : node_noise2(p));
+    if (normalized) return .5f+.5f*mix(sum/total,next/(total+amplitude),fract(detail));
+    return mix(sum,next,fract(detail));
+}
+#endif
+
 // Integer PCG3D (Cycles Voronoi). The signed shift matters for negative cells.
 inline float3 node_cell_jitter(float3 cell) {
     uint3 v = as_type<uint3>(int3(cell)) * 1664525u + 1013904223u;
@@ -262,6 +338,9 @@ inline float3 node_cells(float3 p, float scale, float randomness, uint mode) {
         float3 d = float3(k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1);
         float3 v = d + node_cell_jitter(origin + d) * saturate(randomness);
         float r = length(delta - v);
+#ifdef NB_PROJECT_CAPTURE
+        if (mode & 16u) r = dot(abs(delta-v),float3(1));
+#endif
         if (r < a) {
             b = a;
             second = first;
@@ -272,6 +351,33 @@ inline float3 node_cells(float3 p, float scale, float randomness, uint mode) {
             second = d;
         }
     }
+#ifdef NB_INSTANCED
+    if (mode == 9u) {
+        float3 site = origin + first;
+        float3 center = node_cell_jitter(site)*saturate(randomness);
+        float nearest = INFINITY;
+        for (int k=0; k<27; ++k) {
+            if (k==13) continue;
+            float3 d = float3(k%3-1, k/3%3-1, k/9-1);
+            float3 neighbor = d + node_cell_jitter(site+d)*saturate(randomness);
+            nearest = min(nearest,length(neighbor-center));
+        }
+        return float3(.5f*nearest);
+    }
+    if (mode == 8u) {
+        // Nearest bisecting plane among the neighbours of the closest site.
+        float3 nearest = first + node_cell_jitter(origin + first) * saturate(randomness) - delta;
+        float edge = INFINITY;
+        for (int k = 0; k < 27; k++) {
+            float3 d = float3(k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1);
+            float3 v = d + node_cell_jitter(origin + d) * saturate(randomness) - delta;
+            float3 axis = v - nearest;
+            if (dot(axis, axis) > 1.e-4f)
+                edge = min(edge, dot(.5f * (nearest + v), normalize(axis)));
+        }
+        return float3(edge);
+    }
+#endif
     float3 cell = origin + ((mode & 4u) ? second : first);
     if ((mode & 3u) == 1u)
         return node_cell_jitter(cell);
@@ -280,24 +386,40 @@ inline float3 node_cells(float3 p, float scale, float randomness, uint mode) {
     return float3(mode & 4u ? b : a);
 }
 #ifdef NB_INSTANCED
+// Planar sites use PCG2D. Their colors still use PCG3D at z = 0.
+inline float2 node_cell_jitter2(float2 cell) {
+    const uint multiplier = 1664525u;
+    uint2 state = as_type<uint2>(int2(cell))*multiplier+1013904223u;
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        if (pass) state ^= as_type<uint2>(as_type<int2>(state) >> 16);
+        state.x += multiplier * state.y;
+        state.y += multiplier * state.x;
+    }
+    return float2(state & 0x7fffffffu)/2147483647.f;
+}
 // Smooth F1 uses a wider neighbourhood than nearest/second-nearest.
 // Accumulate the attribute along with the polynomial smooth minimum.
 __attribute__((noinline)) float3 node_smooth_cells(float3 p,float scale,float jitter,float smoothness,uint mode){
     float radius=.5f*saturate(smoothness);
-    if(radius==0.f)return node_cells(p,scale,jitter,mode);
+    bool planar=(mode&4u)!=0u;
+    mode &= 3u;
+    if(radius==0.f && !planar)return node_cells(p,scale,jitter,mode);
+    if(planar)p.z=0.f;
     float3 base=floor(p*scale),f=p*scale-base,attribute=0.f;
     float distance=0.f;
-    for(int i=0;i<125;++i){
-        float3 offset=float3(i%5,i/5%5,i/25)-2.f;
+    for(int i=0;i<(planar?25:125);++i){
+        float3 offset=float3(i%5,i/5%5,planar?2:i/25)-2.f;
         float3 random=node_cell_jitter(base+offset);
-        float3 cell=offset+saturate(jitter)*random;
+        float3 shift=planar?float3(node_cell_jitter2(base.xy+offset.xy),0.f):random;
+        float3 cell=offset+saturate(jitter)*shift;
         float next=length(f-cell);
-        float w=i==0 ? 1.f:smoothstep(-radius,radius,distance-next);
+        float w=i==0 ? 1.f : radius>0.f ? smoothstep(-radius,radius,distance-next) : float(next<distance);
         float bias=w*(1.f-w)*radius;
         distance=mix(distance,next,w)-bias;
         attribute=mix(attribute,mode==1u?random:cell,w)-bias/(1.f+3.f*radius);
     }
     if(mode==0u)return float3(distance);
+    if(planar && mode==2u)attribute.z=0.f;
     return mode==1u?attribute:(base+attribute)*node_div(1.f,scale);
 }
 
@@ -467,6 +589,9 @@ struct NodePoint {
 #ifdef NB_INSTANCED
     float3 localPosition, fiberTangent, emitter;
     float ribbonHeight;
+#ifdef NB_MIXED_PROFILES
+    float profileDraw;
+#endif
     float2 window,allowCaustics;
     float4 strand, strandColor;
     float random;
@@ -798,6 +923,28 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
         case 18: {
             float3 p = a * b.x;
             float lac = r[k.x].x, dist = r[k.y].x, detail = clamp(c.x, 0.f, 15.f), rough = max(d.x, 0.f);
+#ifdef NB_PROJECT_CAPTURE
+            if (mode & 8u) {
+                float x=p.x;
+                if(dist!=0.f)x+=dist*node_noise1(x+node_offset1(0));
+                val=float3(node_fbm12<true>(float2(x,0),detail,rough,lac,!(mode & 2u)));
+                if (mode & 1u) {
+                    val.y=node_fbm12<true>(float2(x+node_offset1(1),0),detail,rough,lac,!(mode & 2u));
+                    val.z=node_fbm12<true>(float2(x+node_offset1(2),0),detail,rough,lac,!(mode & 2u));
+                }
+                break;
+            }
+            if (mode & 4u) {
+                float2 q2=p.xy;
+                if(dist!=0.f) q2+=dist*float2(node_noise2(q2+node_offset(0).xy),node_noise2(q2+node_offset(1).xy));
+                val=float3(node_fbm12<false>(q2,detail,rough,lac,!(mode & 2u)));
+                if (mode & 1u) {
+                    val.y=node_fbm12<false>(q2+node_offset(2).xy,detail,rough,lac,!(mode & 2u));
+                    val.z=node_fbm12<false>(q2+node_offset(3).xy,detail,rough,lac,!(mode & 2u));
+                }
+                break;
+            }
+#endif
             if (dist != 0.f)
                 p += dist * float3(snoise_3d(p + node_offset(0)), snoise_3d(p + node_offset(1)),
                                    snoise_3d(p + node_offset(2)));
@@ -982,6 +1129,35 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val=is_zero(v)?float3(0):float3(u,.5f+asin(clamp(v.z,-1.f,1.f))*INV_PI_F,0);
             break;
         }
+#ifdef NB_PROJECT_CAPTURE
+        case 51: {
+            uint4 key=as_type<uint4>(float4(a,b.x));
+            val=float3(cell_hash4(key.xyz,key.w),cell_hash4(key.zxw,key.y),cell_hash4(key.wzy,key.x))
+                * (1.f/4294967295.f);
+            if(!mode) val=val.xxx;
+            break;
+        }
+        case 48: {
+            float4 p=float4(a,r[k.z].x)*b.x;
+            float amount=r[k.y].x;
+            if(amount!=0.f){
+                float4 warp;
+                for(int j=0;j<4;++j)warp[j]=node_noise4(p+node_offset4(float(j)));
+                p+=amount*warp;
+            }
+            float sum=0.f,total=0.f,amp=1.f,detail=clamp(c.x,0.f,15.f);
+            for(int j=0;j<=int(detail);++j){
+                sum+=amp*node_noise4(p);
+                total+=amp;
+                p*=r[k.x].x;
+                amp*=max(d.x,0.f);
+            }
+            float next=fract(detail)>0.f?sum+amp*node_noise4(p):sum;
+            float f=mode?mix(sum,next,fract(detail)):.5f+.5f*mix(sum/total,next/(total+amp),fract(detail));
+            val=float3(f);
+            break;
+        }
+#endif
         case 44: {
             float3 p=a*b.x;
             float lac=r[k.x].x,dist=r[k.y].x,offset=r[k.z].x,gain=r[k.w].x;
@@ -1053,6 +1229,23 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
         case 26:
             r[i] = float4(max(a * b.x, 0.f), saturate(c.x));
             return;
+#ifdef NB_INSTANCED
+        case 49: {
+            float hi=maxc(a),lo=min(a.x,min(a.y,a.z)),span=hi-lo;
+            float angle=hi==a.x ? node_div(a.y-a.z,span) :
+                        hi==a.y ? 2.f+node_div(a.z-a.x,span) : 4.f+node_div(a.x-a.y,span);
+            float level=mode==0u ? hi : .5f*(hi+lo);
+            float denom=mode==0u ? hi : 1.f-abs(2.f*level-1.f);
+            val=float3(fract(angle/6.f),node_div(span,denom),level);
+            break;
+        }
+        case 50: {
+            float3 primary=saturate(abs(fract(a.x+float3(0,2.f/3.f,1.f/3.f))*6.f-3.f)-1.f);
+            val=mode==0u ? c.x*mix(float3(1),primary,b.x) :
+                c.x+(1.f-abs(2.f*c.x-1.f))*b.x*(primary-.5f);
+            break;
+        }
+#endif
         case 25: {
             float3 rgb = r[k.x].xyz;
             float hi = maxc(rgb), lo = min(rgb.x, min(rgb.y, rgb.z)), span = hi - lo;
@@ -1260,12 +1453,36 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
 #endif
     cl.emission = 0.f;
     device const float *tab = ctx.tab;
+#ifdef NB_MIXED_PROFILES
+    // A continuation carries a single BSSRDF. Sample the contributing
+    // profiles (including their surface lobes) by the evaluated Mix and
+    // Alpha weights. Compensate the chosen branch, keep other BSDFs exact.
+    float profileSum = 0.f;
+    device const float4 *firstLeaf = leaf;
+    for (uint i = 0; i < uint(g[11].y); i++, leaf += 8) {
+        float mode = NODE_F(27);
+        if (uint(leaf[0].x) <= 1u && mode > 0.f && mode != 4.f)
+            profileSum += max(0.f, NODE_F(0)) * saturate(NODE_F(7));
+    }
+    leaf = firstLeaf;
+    float draw = q.profileDraw * profileSum;
+    float3 scatterNormal = q.n;
+    float scatterRough = 0.f, scatterIor = 1.f;
+#endif
     for (uint i = 0; i < uint(g[11].y); i++, leaf += 8) {
         uint kind = uint(leaf[0].x);
         bool multi = leaf[0].y == 1.f;
         float3 w = float3(NODE_F(0) * saturate(NODE_F(7)));
         if (kind == 6u || maxc(w) <= 0.f)
             continue;
+#ifdef NB_MIXED_PROFILES
+        if (kind <= 1u && NODE_F(27) > 0.f && NODE_F(27) != 4.f) {
+            draw -= w.x;
+            if (draw >= 0.f) continue;
+            draw = INFINITY;
+            w = float3(profileSum);
+        }
+#endif
         base = max(NODE_RGB(1), 0.f);
         rough = saturate(NODE_F(3));
         ior = max(NODE_F(4), 1.e-5f);
@@ -1328,8 +1545,22 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
         }
         if (kind == 1u || kind == 5u) {
             float3 dw = w * base;
+#ifdef NB_PROJECT_CAPTURE
+            uint slot = cl.n;
+#endif
             node_push(cl, aov, want, kind == 1u ? K_DIFFUSE : K_TRANSLUCENT, n, dw, dw, 1.f, rough, saturate(base), 0.f,
                       0.f, -1.f);
+#ifdef NB_PROJECT_CAPTURE
+            if (kind == 1u && cl.n > slot && NODE_RGB(27).x > 0.f) {
+                scatter_lobe = slot;
+                scatter = NODE_REF(26);
+                profile = NODE_RGB(27);
+                ior = NODE_F(4);
+#ifdef NB_MIXED_PROFILES
+                scatterNormal = n; scatterRough = rough; scatterIor = ior;
+#endif
+            }
+#endif
             continue;
         }
         float3 medium = NODE_RGB(27);
@@ -1507,9 +1738,17 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
             scatter_lobe = slot;
             scatter = volume;
             profile = medium;
+#ifdef NB_MIXED_PROFILES
+            scatterNormal = n; scatterRough = rough; scatterIor = ior;
+#endif
         }
 #endif
     }
+#ifdef NB_MIXED_PROFILES
+    if (scatter_lobe < cl.n) {
+        n = scatterNormal; rough = scatterRough; ior = scatterIor;
+    }
+#endif
     return cl;
 }
 // Uniform coefficients, valid inside one closed, consistently oriented shell.
