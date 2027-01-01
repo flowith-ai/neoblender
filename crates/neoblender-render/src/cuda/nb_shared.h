@@ -56,6 +56,8 @@ typedef struct NbParams {
     uint32_t n_lightw;    // analytic lights in lightw (all of them whenever local selection applies)
     float mesh_sphere[4];
     NbLightW lightw[NB_MAX_LIGHTW];
+    uint32_t bounce_limits[4];  // diffuse, glossy, transmission, use source transport
+    float transport[4];        // direct clamp, indirect clamp, inverse filter glossy, reserved
 } NbParams;
 
 // Image maps (same records as metal_pt.rs ImageDescG / TexMatG / TexTriG). info = (atlas offset, width, height,

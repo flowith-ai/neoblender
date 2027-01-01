@@ -1646,7 +1646,11 @@ NB_INLINE bool sample_light(float3 p, float4 u, LightSample &out, float3 recv) {
 
 NB_INLINE void add_clamped(float3 &L, float3 cc, int bounce_for_clamp) {
     if (!finite3(cc)) return;
-    if (bounce_for_clamp > 0) {
+    if (PP().bounce_limits[3]) {
+        float limit = PP().transport[bounce_for_clamp > 0 ? 1 : 0];
+        float s = fabsf(cc.x) + fabsf(cc.y) + fabsf(cc.z);
+        if (limit > 0.0f && s > limit) cc *= limit / s;
+    } else if (bounce_for_clamp > 0) {
         float s = fabsf(cc.x) + fabsf(cc.y) + fabsf(cc.z);
         if (s > CLAMP_INDIRECT) cc *= CLAMP_INDIRECT / s;
     }
@@ -2056,7 +2060,8 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
         if (th.w >= 0.0f && !backfacing) glass_entry = xyz(th);
     }
 
-    float blur_pdf = FILTER_GLOSSY * st.min_ray_pdf;
+    float inv_blur = P.bounce_limits[3] ? P.transport[2] : FILTER_GLOSSY;
+    float blur_pdf = inv_blur > 0.f ? inv_blur * st.min_ray_pdf : 1.f;
     float blur = blur_pdf < 1.0f ? sqrtf(1.0f - blur_pdf) * 0.5f : 0.0f;
 
     Aov aov;
@@ -2147,9 +2152,13 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
     if (maxc(st.tp) <= 0.0f || !isfinite(st.tp.x)) return false;
     st.bounce += 1;
     if (st.bounce > P.max_bounce) st.terminate_next = true;
-    if (label == L_DIFFUSE) { st.n_diff += 1; if (st.n_diff > MAX_DIFFUSE) st.terminate_next = true; }
-    else if (label == L_GLOSSY) { st.n_gloss += 1; if (st.n_gloss > MAX_GLOSSY) st.terminate_next = true; }
-    else { st.n_trans += 1; if (st.n_trans > MAX_TRANSMISSION) st.terminate_next = true; }
+    if (label == L_DIFFUSE) {
+        if (++st.n_diff > (P.bounce_limits[3] ? P.bounce_limits[0] : MAX_DIFFUSE)) st.terminate_next = true;
+    } else if (label == L_GLOSSY) {
+        if (++st.n_gloss > (P.bounce_limits[3] ? P.bounce_limits[1] : MAX_GLOSSY)) st.terminate_next = true;
+    } else {
+        if (++st.n_trans > (P.bounce_limits[3] ? P.bounce_limits[2] : MAX_TRANSMISSION)) st.terminate_next = true;
+    }
     st.mis_pdf = pdf;
     st.min_ray_pdf = fminf(st.min_ray_pdf, pdf);
     st.camera_ray = false;

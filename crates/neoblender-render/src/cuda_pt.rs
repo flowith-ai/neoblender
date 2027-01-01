@@ -173,6 +173,8 @@ pub(crate) struct Params {
     n_lightw: u32,
     mesh_sphere: [f32; 4],
     lightw: [LightW; MAX_LIGHTW],
+    bounce_limits: [u32; 4],
+    transport: [f32; 4],
 }
 
 /// Local light-selection record of an analytic light (nb_shared.h NbLightW), kept in the launch parameters.
@@ -493,11 +495,11 @@ struct MeshL {
     le: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<Params>() == 1152);
+const _: () = assert!(std::mem::size_of::<Params>() == 1184);
 const _: () = assert!(std::mem::size_of::<ImageDescG>() == 48);
 const _: () = assert!(std::mem::size_of::<TexMatG>() == 48);
 const _: () = assert!(std::mem::size_of::<TexTriG>() == 48);
-const _: () = assert!(std::mem::size_of::<RenderDesc>() == 1296);
+const _: () = assert!(std::mem::size_of::<RenderDesc>() == 1328);
 const _: () = assert!(std::mem::size_of::<RenderOut>() == 112);
 const _: () = assert!(std::mem::size_of::<TriG>() == 48);
 const _: () = assert!(std::mem::size_of::<TriV>() == 48);
@@ -1677,6 +1679,12 @@ pub(crate) fn render(
         sc.has_transparent,
     );
     p.quality = quality as u32;
+    let t = ctx.transport;
+    if quality && t.directional != 0 {
+        // The fourth word marks explicit values, including zero-bounce settings.
+        p.bounce_limits = [t.diffuse, t.glossy, t.transmission, 1];
+        p.transport = [t.direct, t.indirect, t.inv_blur, 0.0];
+    }
     p.tex_bg = sc.tex_bg;
     if windowed {
         p.win_xy = win.x | (win.y << 16);
@@ -2166,6 +2174,8 @@ impl GpuAnimSession {
             n_lightw: self.n_lightw,
             mesh_sphere: self.mesh_sphere,
             lightw: self.lightw,
+            bounce_limits: [0; 4],
+            transport: [0.0; 4],
         };
         let max_b = ((paths_per_launch() / npx.max(1)) as u32).clamp(1, sample_count.max(1));
         let dn = finalize && denoise && w >= 4 && h >= 4;

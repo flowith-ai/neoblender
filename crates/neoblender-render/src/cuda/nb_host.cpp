@@ -40,9 +40,9 @@
 #include "nb_host.h"
 
 // Same sizes as the Rust records in cuda_pt.rs (checked there too).
-static_assert(sizeof(NbParams) == 1152, "NbParams layout");
+static_assert(sizeof(NbParams) == 1184, "NbParams layout");
 static_assert(sizeof(NbImageDesc) == 48 && sizeof(NbTexMat) == 48 && sizeof(NbTexTri) == 48, "texture records");
-static_assert(sizeof(NbcRenderDesc) == 1296, "NbcRenderDesc layout");
+static_assert(sizeof(NbcRenderDesc) == 1328, "NbcRenderDesc layout");
 static_assert(sizeof(NbcRenderOut) == 112, "NbcRenderOut layout");
 
 namespace {
@@ -290,7 +290,7 @@ struct Globals {
     struct KMod {
         CUmodule mod = nullptr;
         CUfunction resolve = nullptr, pack3 = nullptr, rotate_guides = nullptr, average_rotated = nullptr,
-                    wf_shade = nullptr, wf_resolve = nullptr,
+                   wf_shade = nullptr, wf_resolve = nullptr,
                    display = nullptr, temporal = nullptr, temporal_keep = nullptr, adapt_check = nullptr,
                    adapt_dilate = nullptr;
         CUdeviceptr params = 0;  // the module's `params` constant

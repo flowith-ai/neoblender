@@ -387,27 +387,9 @@ def main():
                 if rows[0].get("seeds") != seeds or len(rows[0]["ms"]) != len(seeds):
                     raise RuntimeError(f"wrong seeds or sample count: {log}")
             if args.mode == "capture":
-                from concurrent.futures import ThreadPoolExecutor
+                from height_fields import finish_capture
 
-                from PIL import Image
-
-                side = rows[0]["atlas_side"]
-                count = rows[0]["tiles"]
-
-                def split(i, base=base, side=side, count=count):
-                    with Image.open(base / f"tiles{i}.tga") as atlas:
-                        assert atlas.width == atlas.height == 384 * side
-                        for k in range(min(side * side, count - i * side * side)):
-                            x, y = k % side * 384, (side - 1 - k // side) * 384
-                            atlas.crop((x, y, x + 384, y + 384)).save(
-                                base / f"map{i * side * side + k}.png", compress_level=1
-                            )
-
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    list(pool.map(split, range((count + side * side - 1) // (side * side))))
-                from height_fields import finish
-
-                finish(base, json.loads((base / "scene.json").read_text())["materials"])
+                finish_capture(base, rows[0]["atlas_side"], rows[0]["tiles"])
                 start = rows[0].pop("launch_ns")
                 cached_ok = snapshot.save(base, rows[0])
                 rows[0].update(

@@ -1,5 +1,5 @@
 //! Read bench/production's evaluated snapshot. Binary blocks are f32 xyz, normal, uv per corner.
-//! Metal only: elsewhere `main` says so and exits, and the loaders below go unused.
+//! Full Metal benchmark on macOS, expanded triangle preview with CUDA elsewhere.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 #[cfg(target_os = "macos")]
 #[path = "production/audit.rs"]
@@ -79,7 +79,9 @@ fn load(out: &Path, spec: &Value) -> Scene {
         let mut maps = MaterialMaps {
             transparent: desc["alpha_gloss"] == true,
             base_color: tile(out, &desc["base_tile"]).map(|mut map| {
-                map.srgb = desc["encoded_base"] != true;
+                // Metal explicitly decodes native bytes after interpolation.
+                // CUDA needs its regular sRGB sampler for these textures too.
+                map.srgb = !cfg!(target_os = "macos") || desc["encoded_base"] != true;
                 if let Some(repeat) = desc["base_repeat"].as_u64() {
                     map.transform[0] = repeat as f32;
                     map.transform[4] = repeat as f32;
@@ -123,6 +125,7 @@ fn load(out: &Path, spec: &Value) -> Scene {
             normal_scale: [desc["normal_strength"].as_f64().unwrap_or(1.) as f32; 2],
             ..Default::default()
         };
+        #[cfg(target_os = "macos")]
         if let Some(detail) = desc["detail_mix"].as_object() {
             // Mode 4 shares the three existing color, AO and normal
             // bindings. Its two scalar controls replace AO and XY gain.
@@ -134,6 +137,13 @@ fn load(out: &Path, spec: &Value) -> Scene {
             });
             maps.ao_strength = detail["factor"].as_f64().unwrap() as f32;
             maps.normal_scale = [detail["saturation"].as_f64().unwrap() as f32; 2];
+        }
+        // Height fields use a packed pair of scalar channels in this slot.
+        // The Metal shader decodes their derivatives at the hit. Feeding that
+        // payload to the ordinary RGB normal decoder can black out an entire wall.
+        #[cfg(not(target_os = "macos"))]
+        if desc["height_field"].is_array() {
+            maps.normal = None;
         }
         if maps != MaterialMaps::default() {
             mat.maps = Some(maps);
@@ -217,9 +227,64 @@ fn load(out: &Path, spec: &Value) -> Scene {
     scene
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Preview the evaluated triangle snapshot with the regular CUDA still
+/// renderer. This path expands placements and does not use Metal's separate
+/// instance, material, compositor or per-light profile implementations.
+#[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+fn main() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    let usage = "production <snapshot directory> <new output.png> <samples> <seed>";
+    let dir = std::path::PathBuf::from(args.next().ok_or(usage)?);
+    let output = std::path::PathBuf::from(args.next().ok_or(usage)?);
+    let samples = args.next().and_then(|x| x.to_str()?.parse::<u32>().ok()).ok_or(usage)?;
+    let seed = args.next().and_then(|x| x.to_str()?.parse::<u64>().ok()).ok_or(usage)?;
+    if args.next().is_some() || samples == 0 || output.exists() {
+        return Err(usage.into());
+    }
+    let spec = read_json(&dir.join("scene.json"));
+    if spec["curves"].as_u64().unwrap_or(0) != 0 {
+        return Err("OptiX snapshot preview cannot render curve assets".into());
+    }
+    if spec["environment"]["hdri_path"].is_string() && !dir.join("world.hdr").is_file() {
+        return Err("missing captured world.hdr".into());
+    }
+    let scene = load(&dir, &spec);
+    let triangles: usize = scene.meshes.values().map(|mesh| mesh.indices.len()).sum();
+    if triangles == 0 || Some(triangles as u64) != spec["triangles"].as_u64() {
+        return Err("incomplete triangle snapshot".into());
+    }
+    let opts = PathTraceOptions {
+        width: serde_json::from_value(spec["width"].clone()).map_err(|e| e.to_string())?,
+        height: serde_json::from_value(spec["height"].clone()).map_err(|e| e.to_string())?,
+        max_bounces: serde_json::from_value(spec["bounces"].clone()).map_err(|e| e.to_string())?,
+        exposure: serde_json::from_value(spec["exposure"].clone()).map_err(|e| e.to_string())?,
+        samples,
+        seed,
+        denoise: true,
+        device: RenderDevice::Gpu,
+        ..Default::default()
+    };
+    eprintln!("Expanded triangle preview. Approximations include height fields, glossy layers, sky cards and light profiles. See audit.json and scene.json.");
+    let (image, stats) = neoblender_render::render_pathtrace_gpu_only(&scene, &EvaluatedFrame::default(), &opts)?;
+    if stats.device != "optix" || stats.denoiser != "optix" {
+        return Err(format!(
+            "expected OptiX tracing and denoising, got {} / {}",
+            stats.device, stats.denoiser
+        ));
+    }
+    image.save_png(&output).map_err(|e| e.to_string())?;
+    let result = json!({
+        "triangles": triangles, "materials": scene.materials.len(), "lights": scene.lights.len(),
+        "width": opts.width, "height": opts.height, "seed": seed, "samples": samples,
+        "device": stats.device, "denoiser": stats.denoiser, "png": output
+    });
+    println!("RESULT {result}");
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", feature = "cuda")))]
 fn main() {
-    panic!("production benchmark requires Metal");
+    panic!("production requires Metal or a CUDA build");
 }
 #[cfg(target_os = "macos")]
 fn main() {
