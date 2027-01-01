@@ -1,6 +1,6 @@
-//! Estimate a translation that clears two solids after the interior probe
-//! confirms a hit. Use separating axes for small convex parts. For large
-//! or concave meshes the projection is an upper bound on the required move.
+//! Test small closed convex parts on separating axes. For large or
+//! concave parts, estimate a clearing translation only after finding
+//! a common interior point.
 use neoblender_ir::{Mat4, TriMesh, Vec3};
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -28,7 +28,11 @@ pub(super) struct Solid {
     vertices: Vec<Vec3>,
     axes: Vec<Vec3>,
     edges: Vec<Edge>,
-    convex: bool,
+    pub convex: bool,
+}
+
+pub(super) fn small(mesh: &TriMesh) -> bool {
+    mesh.indices.len() <= 256 && mesh.positions.len() <= 512
 }
 
 fn extent(points: &[Vec3], n: Vec3) -> (f64, f64) {
@@ -52,7 +56,7 @@ impl Solid {
         let mut edges = Vec::new();
         // Cap the quadratic edge search. Object axes always give a useful
         // conservative answer for a dense shell or a non-convex solid.
-        let mut convex = mesh.indices.len() <= 256 && vertices.len() <= 512;
+        let mut convex = small(mesh) && mesh.is_watertight();
         if convex {
             let tolerance = mesh.aabb().transform(&world).diagonal() * 1e-7;
             for indices in &mesh.indices {
@@ -83,6 +87,27 @@ impl Solid {
             axes,
             edges,
             convex,
+        }
+    }
+
+    pub fn transformed(&self, world: Mat4) -> Self {
+        let normal = world.normal_matrix();
+        Self {
+            vertices: self.vertices.iter().map(|&p| world.transform_point(p)).collect(),
+            axes: self
+                .axes
+                .iter()
+                .map(|&n| normal.transform_vector(n).normalized())
+                .collect(),
+            edges: self
+                .edges
+                .iter()
+                .map(|e| Edge {
+                    point: world.transform_point(e.point),
+                    tangent: world.transform_vector(e.tangent).normalized(),
+                })
+                .collect(),
+            convex: self.convex,
         }
     }
 
@@ -125,6 +150,10 @@ impl Solid {
             let (a, b) = extent(&self.vertices, n);
             let (c, d) = extent(&other.vertices, n);
             best.thickness = best.thickness.min((b - a).min(d - c));
+            if b <= c || d <= a {
+                best.distance = 0.;
+                return best;
+            }
             for (distance, direction) in [(b - c, -n), (d - a, n)] {
                 if distance < best.distance {
                     best.distance = distance;
@@ -132,7 +161,10 @@ impl Solid {
                 }
             }
         }
-        if best.method == Method::SeparatingAxes {
+        // Every additional axis can only shorten the exit. If the
+        // face test already falls inside the contact band, no edge
+        // test can turn this pair into a reportable penetration.
+        if best.method == Method::SeparatingAxes && best.distance > 2. * super::contacts::CLEARANCE * best.thickness {
             for a in &self.edges {
                 for b in &other.edges {
                     let n = a.tangent.cross(b.tangent).normalized();
@@ -164,6 +196,9 @@ impl Solid {
                         }
                         if far - near < best.distance {
                             best.distance = far - near;
+                            if best.distance <= 0. {
+                                return best;
+                            }
                             best.direction = -sign;
                         }
                     }

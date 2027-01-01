@@ -12,9 +12,29 @@ use std::collections::{HashMap, HashSet};
 struct Shape<'a> {
     mesh: Cow<'a, TriMesh>,
     tree: OnceCell<MeshBvh>,
+    hull: OnceCell<Option<Solid>>,
+    bounds: OnceCell<Aabb>,
 }
 
 impl Shape<'_> {
+    // Validate once per unique mesh. Rigid instances share the same
+    // face normals and edge directions before the world transform.
+    fn hull(&self) -> Option<&Solid> {
+        self.hull
+            .get_or_init(|| {
+                if !super::depth::small(&self.mesh) {
+                    return None;
+                }
+                let solid = Solid::new(&self.mesh, Mat4::IDENTITY);
+                solid.convex.then_some(solid)
+            })
+            .as_ref()
+    }
+
+    fn bounds(&self) -> Aabb {
+        *self.bounds.get_or_init(|| self.mesh.aabb())
+    }
+
     fn tree(&self) -> &MeshBvh {
         self.tree.get_or_init(|| MeshBvh::build(&self.mesh))
     }
@@ -61,7 +81,20 @@ impl Body<'_> {
     }
 
     fn solid(&self) -> &Solid {
-        self.solid.get_or_init(|| Solid::new(&self.shape.mesh, self.world))
+        self.solid.get_or_init(|| {
+            self.shape.hull().map_or_else(
+                || Solid::new(&self.shape.mesh, self.world),
+                |h| h.transformed(self.world),
+            )
+        })
+    }
+
+    fn separated(&self, other: &Body) -> bool {
+        let Some(inv) = self.inverse() else {
+            return true;
+        };
+        let b = other.shape.bounds().transform(&inv.mul(&other.world));
+        !self.shape.bounds().intersects(&b)
     }
 
     // For an oblique impact the overlap can sit entirely outside the
@@ -252,12 +285,29 @@ fn collisions(
             {
                 continue;
             }
-            if penetration(a, b) {
-                let (x, y) = if oa.id < ob.id { (a, b) } else { (b, a) };
-                issues
-                    .contacts
-                    .record(frame, x.part(lens, height), y.part(lens, height), x.depth(y));
+            let (x, y) = if oa.id < ob.id { (a, b) } else { (b, a) };
+            // Only closed convex polyhedra can establish a collision by
+            // projection alone. A convex hull around a gap is not evidence.
+            // Rotated arrays can have many overlapping world boxes.
+            // Reject them in both object frames before constructing hulls.
+            if x.separated(y) || y.separated(x) {
+                continue;
             }
+            let exact = x.shape.hull().is_some() && y.shape.hull().is_some();
+            let (depth, sampled) = if exact {
+                let d = x.depth(y);
+                if d.distance <= 2. * super::contacts::CLEARANCE * d.thickness {
+                    continue;
+                }
+                (d, penetration(x, y))
+            } else if penetration(x, y) {
+                (x.depth(y), true)
+            } else {
+                continue;
+            };
+            issues
+                .contacts
+                .record(frame, x.part(lens, height), y.part(lens, height), depth, sampled);
         }
     }
 }
@@ -459,6 +509,8 @@ impl<'a> Geometry<'a> {
                     shapes.push(Shape {
                         mesh: Cow::Borrowed(mesh),
                         tree: OnceCell::new(),
+                        hull: OnceCell::new(),
+                        bounds: OnceCell::new(),
                     });
                     shapes.len() - 1
                 }),
@@ -507,6 +559,8 @@ impl<'a> Geometry<'a> {
                 Shape {
                     mesh: Cow::Owned(mesh),
                     tree: OnceCell::new(),
+                    hull: OnceCell::new(),
+                    bounds: OnceCell::new(),
                 },
             );
         }

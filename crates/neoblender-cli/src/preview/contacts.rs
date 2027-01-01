@@ -123,6 +123,7 @@ pub(super) struct Pair {
     pub other: String,
     pub ranges: Vec<[u32; 2]>,
     pub initial_depth: f64,
+    pub sampled: bool,
     pub deepened_frame: Option<u32>,
     #[serde(skip)]
     subpixel: bool,
@@ -137,6 +138,7 @@ pub(super) struct Pair {
 #[derive(serde::Serialize)]
 pub(super) struct Group {
     pub pair_count: usize,
+    pub additional_sat_pairs: usize,
     pub across_groups: bool,
     pub staggered: bool,
     pub tied_peaks: usize,
@@ -153,6 +155,8 @@ impl Group {
         let distance = self.peak.distance(zh);
         let movement = self.peak.movement();
         let ties = self.tied_peaks;
+        let extra = self.additional_sat_pairs;
+        let sampled = n - extra;
         let bound = self.peak.method != Method::SeparatingAxes;
         if zh {
             let scope = if self.staggered {
@@ -162,6 +166,11 @@ impl Group {
             } else {
                 ""
             };
+            let supplement = if extra > 0 {
+                format!("（内部采样 {sampled} 对，分离轴补检 {extra} 对）")
+            } else {
+                String::new()
+            };
             let measure = if bound { "估算上限" } else { "约" };
             let tie = if ties > 1 {
                 format!("（{ties} 对并列）")
@@ -169,7 +178,7 @@ impl Group {
                 String::new()
             };
             format!(
-                "{scope}{n} 对，所列一对在 F{f} 最深{tie}，{measure} {distance}。建议 {id} 按世界轴移动 {movement}。"
+                "{scope}{n} 对{supplement}，所列一对在 F{f} 最深{tie}，{measure} {distance}。建议 {id} 按世界轴移动 {movement}。"
             )
         } else {
             let label = if self.staggered {
@@ -179,6 +188,11 @@ impl Group {
             } else {
                 ""
             };
+            let supplement = if extra > 0 {
+                format!(" ({sampled} sampled, {extra} more by separating axes)")
+            } else {
+                String::new()
+            };
             let measure = if bound { "at most " } else { "~" };
             let tie = if ties > 1 {
                 format!(" ({ties} tied)")
@@ -186,7 +200,7 @@ impl Group {
                 String::new()
             };
             format!(
-                "{n} pair{}{label}. Peak{tie} {measure}{distance} at F{f}. Try moving {id} by {movement} in world space.",
+                "{n} pair{}{label}{supplement}. Peak{tie} {measure}{distance} at F{f}. Try moving {id} by {movement} in world space.",
                 if n == 1 { "" } else { "s" }
             )
         }
@@ -199,7 +213,7 @@ pub(super) struct Contacts {
 }
 
 impl Contacts {
-    pub fn record(&mut self, frame: u32, a: Part, b: Part, value: Depth) {
+    pub fn record(&mut self, frame: u32, a: Part, b: Part, value: Depth, sampled: bool) {
         if !(value.distance > 0. && value.thickness > 0.) {
             return;
         }
@@ -209,12 +223,14 @@ impl Contacts {
             other: b.id.into(),
             ranges: vec![],
             initial_depth: value.distance,
+            sampled,
             deepened_frame: None,
             subpixel: true,
             peak: Peak::new(frame, value, a, b),
             thickness: value.thickness,
             family: family(a, b),
         });
+        pair.sampled |= sampled;
         pair.subpixel &= a.subpixel || b.subpixel;
         if value.distance - pair.initial_depth > 4. * CLEARANCE * pair.thickness {
             pair.deepened_frame.get_or_insert(frame);
@@ -251,12 +267,19 @@ impl Findings {
         }
         for (family, mut pairs) in groups {
             pairs.sort_by(|a, b| b.peak.depth.total_cmp(&a.peak.depth));
+            // Sub-nanometric rounding from transforms must not move
+            // the representative of a tied set around the timeline.
+            let tied_peaks = pairs
+                .iter()
+                .take_while(|p| pairs[0].peak.depth - p.peak.depth <= 1e-9 * pairs[0].peak.depth)
+                .count();
+            pairs[..tied_peaks].sort_by(|a, b| {
+                (a.peak.peak_frame, &a.object, &a.other).cmp(&(b.peak.peak_frame, &b.object, &b.other))
+            });
             let group = Group {
                 pair_count: pairs.len(),
-                tied_peaks: pairs
-                    .iter()
-                    .take_while(|p| pairs[0].peak.depth - p.peak.depth <= 1e-9 * pairs[0].peak.depth)
-                    .count(),
+                additional_sat_pairs: pairs.iter().filter(|p| !p.sampled).count(),
+                tied_peaks,
                 across_groups: family.across,
                 staggered: family.staggered,
                 peak: pairs[0].peak.clone(),

@@ -224,6 +224,7 @@ fn record(book: &mut Findings, frame: u32, a: &str, b: &str, distance: f64) {
             direction: -neoblender_ir::Vec3::X,
             method: depth::Method::SeparatingAxes,
         },
+        true,
     );
 }
 
@@ -416,4 +417,32 @@ fn suggest_moving_the_animated_part_in_converted_units() {
     assert_eq!(g.peak.move_object, "tile");
     assert_eq!(g.peak.direction, [1., 0., 0.]);
     assert_eq!(g.peak.thickness_percent, 25.);
+}
+
+#[test]
+fn corner_of_a_rotated_closed_solid_does_not_need_a_lucky_probe() {
+    // At 45 degrees the active separating plane has normal (1,1,0)/sqrt(2).
+    // Reflect the offset to exercise both facing vertices and probe gaps.
+    let expected = 0.5 + (1. - 0.96 - 0.60) / 2_f64.sqrt();
+    let mut extra = 0;
+    for y in [-0.60, 0.60] {
+        let mut s = fixture();
+        s.objects.get_mut("tile").unwrap().transform.rotation_deg = [0., 0., 45.];
+        animate(&mut s, "tile", AnimChannel::Translation, [0.96, y, 0.]);
+        let f = check(&s, "penetration", "hero", 12);
+        let group = f.list[0].contact.as_ref().unwrap();
+        assert!((group.peak.depth - expected).abs() < 1e-9);
+        extra += group.additional_sat_pairs;
+        s.animations[0].keyframes[2].value[0] = 1.16;
+        assert!(inspect(&s, &[]).list.iter().all(|i| i.kind != "penetration"));
+    }
+    assert!(extra > 0);
+}
+
+#[test]
+fn an_open_shell_is_not_a_closed_hull() {
+    let mut s = fixture();
+    s.meshes.get_mut("cube").unwrap().indices.pop();
+    let solid = depth::Solid::new(&s.meshes["cube"], neoblender_ir::Mat4::IDENTITY);
+    assert!(!solid.convex);
 }

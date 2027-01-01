@@ -55,7 +55,8 @@ same report is available in `preview` and the files in `artifacts`.
   gaps. A jump's return speed or a simultaneous flash can appear in `related`.
 - A penetration group names the deepest pair. `pair_count`, `peak_frame`,
   `tied_peaks`, `depth_mm` and `thickness_percent` describe its scale and
-  timing. Each entry in `pairs` has its own ranges, starting depth and peak.
+  timing. `additional_sat_pairs` counts pairs confirmed only by separating
+  axes. Each entry in `pairs` has its own ranges, starting depth and peak.
   To try a correction at the peak, translate `move_object` by `depth` times
   `direction` in world space. Check the surrounding frames again. Moving a
   parent can affect other contacts.
@@ -89,11 +90,13 @@ must win for two frames to take over. A fixed aim and focus retain the
 subject even during an exit or occlusion. Use `--subject ID` to pin an object
 and its children, especially for an entrance or an ensemble shot.
 
-- **penetration** tests up to 21 points inside the intersecting bounds of
-  independently moving camera-visible meshes. Probes cover the center, axes,
-  inset edges and facing extremal vertices. A sample must clear both
-  surfaces by more than 1.5% of the smaller minimum bounding-box extent.
-  Exact touches, rigid assemblies and static pairs are skipped. An opening fit
+- **penetration** checks independently moving camera-visible meshes. For
+  small closed convex pairs, separating axes confirm overlaps deeper than
+  3% of the estimated thinner dimension, even when interior probes miss.
+  For other pairs, up to 21 probes cover the center, axes, inset edges and
+  facing extremal vertices. A sample must clear both surfaces by more than
+  1.5% of the smaller minimum bounding-box extent. Exact touches, rigid
+  assemblies and static pairs are skipped. An opening fit
   stays in `assemblies` unless its depth increases by more than two full contact
   bands (6% of the initial estimated thickness). A new contact after the first
   frame is actionable. A reseated opening fit retains its initial baseline.
