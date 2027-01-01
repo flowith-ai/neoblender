@@ -22,7 +22,7 @@ target/release/examples/gpu_bench.exe still examples/03_robot_arm_ik.nb 1920 108
 cargo test --release -p neoblender-render --features cuda --test optix_quality -- --ignored
 ```
 
-The opt-in mode changes the CUDA still sampler. The default sampler and the resident animation session keep the existing alias table. The quality mode orders environment draws by row and column, uses a separate scrambled Sobol projection for the lens, and weights rectangular lights by a quantized receiver normal. Both directions of MIS use that same normal. For explicit scene transport settings, the mode also applies the diffuse, glossy and transmission limits, sample clamps and glossy filter.
+The opt-in mode changes the CUDA still sampler. The default sampler and the resident animation session keep the existing alias table. The quality mode orders environment draws by row and column, uses a separate scrambled Sobol projection for the lens, and weights rectangular lights by a quantized receiver normal. Both directions of MIS use that same normal. Surfaces with transmission keep the two-sided light proposal so clamping does not suppress backlit caustics. For explicit scene transport settings, the mode also applies the diffuse, glossy and transmission limits, sample clamps and glossy filter.
 
 With OptiX denoising, the renderer reuses the same noisy image and guides in two orientations and averages in linear light. The extra output takes 12 bytes per pixel, about 95 MiB at 3840 × 2160. The ordered environment proposal uses about 10 bytes per texel for wide maps, versus 8 in the alias sampler. Expect more work at equal sample counts. Compare the time to reach a quality target.
 

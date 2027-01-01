@@ -6,6 +6,15 @@ use neoblender_render::{render_pathtrace_gpu_only, PathTraceOptions, RenderDevic
 
 #[test]
 #[ignore = "needs an OptiX device and the CUDA build, including the denoiser"]
+fn quality_preserves_the_default_sampler_and_transmitted_light() {
+    neoblender_render::prepare_persistent();
+    std::env::set_var("NB_DENOISER", "optix");
+    std::env::set_var("NB_ADAPTIVE", "0.01");
+    std::env::set_var("NB_ADAPTIVE_MIN", "0");
+    switch_quality_and_restore_the_alias_table();
+    check_transmitted_light();
+}
+
 fn switch_quality_and_restore_the_alias_table() {
     let mut session = neoblender_dsl::SceneSession::new();
     session
@@ -23,8 +32,6 @@ fn switch_quality_and_restore_the_alias_table() {
         device: RenderDevice::Gpu,
         ..Default::default()
     };
-    neoblender_render::prepare_persistent();
-    std::env::set_var("NB_DENOISER", "optix");
     let render = |enabled: &str| {
         std::env::set_var("NB_OPTIX_QUALITY", enabled);
         let (image, stats) = render_pathtrace_gpu_only(scene, &frame, &opts).unwrap();
@@ -38,4 +45,38 @@ fn switch_quality_and_restore_the_alias_table() {
     assert!(quality != baseline);
     assert!(render("1") == quality);
     assert!(render("0") == baseline);
+}
+
+fn check_transmitted_light() {
+    let mut session = neoblender_dsl::SceneSession::new();
+    session
+        .eval_script(include_str!("../../../bench/scenes/q02_caustics.nb"), true)
+        .unwrap();
+    let frame = neoblender_kernel::evaluate_frame(&session.scene, 0.0);
+    let opts = PathTraceOptions {
+        width: 640,
+        height: 360,
+        samples: 32,
+        seed: 211,
+        denoise: true,
+        device: RenderDevice::Gpu,
+        ..Default::default()
+    };
+    let render = |enabled: &str| {
+        std::env::set_var("NB_OPTIX_QUALITY", enabled);
+        let (image, stats) = render_pathtrace_gpu_only(&session.scene, &frame, &opts).unwrap();
+        assert_eq!((stats.device, stats.denoiser), ("optix", "optix"));
+        image.rgba
+    };
+    let a = render("0");
+    let b = render("1");
+    // A one-sided light proposal on glass darkens the caustic. Allow two
+    // 8-bit levels RMS for the normal variation between sampling patterns.
+    let squared: f64 = a
+        .chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .map(|(x, y)| (0..3).map(|i| (f64::from(x[i]) - f64::from(y[i])).powi(2)).sum::<f64>())
+        .sum();
+    let rms = (squared / (640. * 360. * 3.)).sqrt();
+    assert!(rms < 2., "caustic shifted by {rms} RGB levels RMS");
 }

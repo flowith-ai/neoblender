@@ -1371,8 +1371,6 @@ struct LightSample { float3 dir; float dist; float3 le; float pdf; bool mis; };
 #define MAX_LOCAL_LIGHTS 16u
 #define LIGHT_MIX_FLOOR 0.02f
 
-// Local irradiance estimate [W/m^2] of selection entry `idx` at `p`; 0 only where its contribution is certainly 0
-// (behind a one-sided rect light, strictly outside a spot cone).
 // Store the receiver's shading normal in the 11 free bits of WfState::meta.
 // Quantize before BOTH the direct draw and the reverse MIS lookup. This is
 // only a proposal distribution, never the normal used for shading.
@@ -1382,10 +1380,15 @@ NB_INLINE uint32_t encode_receiver(float3 n) {
            (n.z < 0.0f ? 1024u : 0u);
 }
 NB_INLINE float3 decode_receiver(uint32_t bits) {
+    // A projected unit normal cannot encode x = y = -1. Zero therefore
+    // represents a two-sided receiver without needing an extra state bit.
+    if (!bits) return f3(0.0f);
     float x = (float)(bits & 31u) - 15.5f, y = (float)((bits >> 5) & 31u) - 15.5f;
     float z = fmaxf(0.0f, 15.5f - fabsf(x) - fabsf(y));
     return safe_normalize(f3(x, y, (bits & 1024u) ? -z : z));
 }
+// Local irradiance estimate [W/m^2] of selection entry `idx` at `p`; 0 only where its contribution is certainly 0
+// (behind a one-sided rect light, strictly outside a spot cone).
 NB_INLINE float light_local_weight(float3 p, uint32_t idx, float3 recv) {
     const NbParams &P = PP();
     if ((int)idx == P.env_entry) return P.env_irrad;
@@ -1409,7 +1412,7 @@ NB_INLINE float light_local_weight(float3 p, uint32_t idx, float3 recv) {
         float cos_e = fmaxf(dot_front / sqrtf(dist2 + 1e-12f), 0.05f);
         float weight = le * area * cos_e / d2;
         if (!P.quality || is_zero(recv)) return weight;
-        // Retain support for transmission and rectangles crossing the horizon.
+        // Keep rectangles crossing the horizon in the proposal.
         float cos_r = dot(recv, to) * rsqrtf(dist2 + 1e-12f);
         return weight * (0.03f + 0.97f * fmaxf(cos_r, 0.0f));
     }
@@ -2123,7 +2126,10 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
     const bool direct_only = (rflags & 2u) != 0u && rough > 0.075f && m.p1[2] <= WEIGHT_CUTOFF;
     float4 u_light = next4(s);
     float4 u_bsdf = next4(s);
-    st.receiver = P.quality ? encode_receiver(n) : 0u;
+    // A transmissive lobe receives light from the opposite hemisphere.
+    // A small selection probability there creates rare high-energy samples
+    // that the indirect clamp can suppress, especially in caustics.
+    st.receiver = P.quality && m.p1[2] <= WEIGHT_CUTOFF ? encode_receiver(n) : 0u;
 
     {
         LightSample ls;
