@@ -347,7 +347,8 @@ pub struct PathTraceStats {
 const MAX_TRANSPARENT: u32 = 8;
 const COAT_IOR: f32 = 1.5;
 const WEIGHT_CUTOFF: f32 = 1e-5;
-/// Above this sample count a GPU-traced frame keeps OIDN on the CPU even when its Metal device is ready.
+/// Upper bound for opportunistic OIDN assist. Dedicated Metal plans (including
+/// persistent Cycles stills) select their device separately.
 const GPU_DENOISE_MAX_SPP: u32 = 16;
 /// The Metal UNet runs OIDN's "fast" network, which `oidn::quality_for` uses up to this sample count; above
 /// it the default stays OIDN's "high" network.
@@ -5940,6 +5941,32 @@ fn try_trace(
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut pre_denoised: Option<PreDenoised> = None;
     #[cfg(target_os = "macos")]
+    let resident_still = device != RenderDevice::Cpu
+        && denoise
+        && resident_metal_still(
+            pass.is_none(),
+            scene.cycles.is_some() || source().is_some(),
+            spp,
+            win.film_npx(),
+            || {
+                !crate::renderer_core_enabled()
+                    && !physics_reference()
+                    && [
+                        "DENOISER",
+                        "OIDN_DEVICE",
+                        "OIDN_QUALITY",
+                        "OIDN_PREFILTER",
+                        "OIDN_VERIFY_GUIDES",
+                        "STILL_EXACT_GUIDES",
+                    ]
+                    .iter()
+                    .all(|key| neoblender_ir::envvar::var_os(key).is_none())
+                    && crate::oidn::resident_metal_available()
+            },
+        );
+    #[cfg(not(target_os = "macos"))]
+    let resident_still = false;
+    #[cfg(target_os = "macos")]
     if device != RenderDevice::Cpu && !crate::metal_pt::disabled() {
         let cam = crate::metal_pt::Camera {
             eye: eye_f,
@@ -5951,7 +5978,8 @@ fn try_trace(
             aperture,
             focus,
         };
-        let nn = denoise && pick_denoiser(true, spp, win.film_npx(), transmissive) == Denoiser::MetalNn;
+        let nn =
+            denoise && !resident_still && pick_denoiser(true, spp, win.film_npx(), transmissive) == Denoiser::MetalNn;
         // Limit overlap to the same full-frame, balanced quality plan
         // that denoise_scaled will request. Never reuse prior frame guides.
         let early_plan = (denoise
@@ -6179,6 +6207,8 @@ fn try_trace(
             shutter: Vec::new(),
             output: if single_frame && used_device == "cpu" {
                 Output::CpuStill
+            } else if resident_still && used_device == "metal" {
+                Output::MetalCyclesStill
             } else {
                 Output::for_film(movie, used_device, aperture == 0.)
             },
@@ -7440,6 +7470,7 @@ enum Output {
     // Only standalone CPU renders. A temporal observation or a thin-lens
     // movie can otherwise look exactly like a still to the output filter.
     CpuStill,
+    MetalCyclesStill,
     PinholeMovie,
     // Sparse temporal observations share the still colour network.
     TemporalKey,
@@ -7451,7 +7482,7 @@ enum Output {
 
 impl Output {
     fn is_still(self) -> bool {
-        matches!(self, Self::Still | Self::CpuStill)
+        matches!(self, Self::Still | Self::CpuStill | Self::MetalCyclesStill)
     }
 
     // Prefiltering both guides protects thin reflections at modest sample
@@ -7496,6 +7527,9 @@ impl Output {
     }
 
     fn filter(self, metal: bool, spp: u32, pixels: usize, transmissive: bool) -> Denoiser {
+        if self == Self::MetalCyclesStill {
+            return Denoiser::OidnQuality;
+        }
         if matches!(self, Self::Interactive | Self::Quality)
             && metal
             && ["DENOISER", "OIDN_DEVICE", "OIDN_QUALITY", "OIDN_PREFILTER"]
@@ -7528,6 +7562,34 @@ pub(crate) enum OidnDevice {
     // Keep the normal input, skip its RT prefilter, and prefilter albedo.
     PreferMetalAlbedo,
     Edit,
+}
+
+// A persistent Metal session amortizes the cost of the OIDN plan. When
+// matching an explicit Cycles setup, prefilter both guides and use the high
+// colour network. Preserve previews, large films and all explicit controls.
+// Use film area here so a region and its parent choose the same network.
+#[cfg(any(target_os = "macos", test))]
+fn resident_metal_still(single: bool, cycles: bool, spp: u32, pixels: usize, automatic: impl FnOnce() -> bool) -> bool {
+    single && cycles && spp >= 64 && (1_048_576..=2_097_152).contains(&pixels) && automatic()
+}
+
+#[test]
+fn resident_oidn_is_limited_to_explicit_cycles_stills() {
+    let pixels = 1920 * 1080;
+    assert!(resident_metal_still(true, true, 64, pixels, || true));
+    assert!(!resident_metal_still(false, true, 128, pixels, || true));
+    assert!(!resident_metal_still(true, false, 128, pixels, || true));
+    assert!(!resident_metal_still(true, true, 128, pixels, || false));
+    assert!(!resident_metal_still(true, true, 32, pixels, || true));
+    assert!(!resident_metal_still(true, true, 128, 800 * 600, || true));
+    assert!(!resident_metal_still(true, true, 128, 3840 * 2160, || true));
+    for glass in [false, true] {
+        assert!(Output::MetalCyclesStill.is_still());
+        assert_eq!(
+            Output::MetalCyclesStill.filter(true, 64, pixels, glass),
+            Denoiser::OidnQuality
+        );
+    }
 }
 
 #[test]
@@ -8017,10 +8079,11 @@ fn finish_hdr<E>(
             }
         }
         if out.is_none() && !matches!(choice, Denoiser::Atrous | Denoiser::Guided) {
-            // OIDN on Metal saves ~50 ms per 640x480 frame, but measured on Apple M6 it also slows the next
-            // GPU trace (up to 1.5x, GPU clock governor), so it only pays off for preview sample counts. A
-            // fixed per-request rule (not a timing threshold, which flip-flops between devices).
-            let policy = if !matches!(output, Output::Still | Output::TemporalKey) && device == "metal" {
+            // OIDN on Metal can slow the next trace on an M6. Use a fixed policy per
+            // request and keep the existing preview threshold outside dedicated plans.
+            let policy = if output == Output::MetalCyclesStill {
+                OidnDevice::PreferMetalBalancedGuides
+            } else if !matches!(output, Output::Still | Output::TemporalKey) && device == "metal" {
                 OidnDevice::Edit
             } else if device == "metal" && choice == Denoiser::OidnQuality && crate::renderer_core_enabled() {
                 // The temporal queue has already sampled the primary
