@@ -996,11 +996,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             // `--out x.glb` stands for bpy.ops.export_scene.gltf with default options.
             (Some(reason), _) if default_glb_out => Err(format!("Unsupported: {reason}")),
             (_, Some(reason)) if render_out => Err(format!("Unsupported: {reason}")),
-            // Native .blend compilation keeps the camera's eye/target, not a sampled roll,
-            // and rebuilds plain Principled materials (no captured node graphs).
-            _ if blend_out && scene.cameras.iter().any(|c| !c.up_keys.is_empty()) => {
-                Err("Unsupported: .blend export of a rolling camera".into())
-            }
             _ if blend_out && scene.materials.values().any(|m| m.graph.is_some()) => {
                 Err("Unsupported: .blend export of a node-graph material".into())
             }
@@ -1620,10 +1615,12 @@ bpy.ops.export_scene.gltf(filepath='o.glb', export_format='GLB'EXTRA)
         assert!((up[0] + 1.0).abs() < 1e-6 && up[1].abs() < 1e-6, "{up:?}");
         let ev = evaluate_frame(&scene, 24.0);
         assert!((ev.camera_pos[1] - 4.0).abs() < 1e-6 && (ev.camera_target[2] - 0.5).abs() < 1e-6);
-        // glTF camera export and .blend compile have no sampled-roll representation.
-        assert!(capture(&source.replace("EXTRA", ", export_cameras=True"))
-            .unwrap_err()
-            .contains("rolling camera"));
+        let both =
+            source.replace("EXTRA", ", export_cameras=True") + "bpy.ops.wm.save_as_mainfile(filepath='o.blend')\n";
+        let (exported, args) = capture(&both).unwrap();
+        assert_eq!(exported.active_camera().up_keys, cam.up_keys);
+        assert!(args.iter().any(|a| a == "--include-cameras-glb"));
+        assert!(args.iter().any(|a| a == "--blend"));
     }
 
     #[test]

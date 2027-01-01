@@ -2239,8 +2239,6 @@ def capture(src):
         include_cameras=bool(kwargs.get('export_cameras',False))
         if include_cameras and kwargs.get('use_selection',False) and any(not o.selected for o in data.objects if o.linked and o.type=='CAMERA'):
             raise Unsupported('selection-only export of partial camera set')
-        if include_cameras and any(x['rolled'] for o in data.objects if o.linked and o.type=='CAMERA' for x in camera_samples(o)):
-            raise Unsupported('glTF camera export of a rolling camera')
         if any(e[0]=='--out' and ('--include-cameras-glb' in e[2:])!=include_cameras for e in exports):raise Unsupported('mixed GLB camera export options')
         result=defer('--out',filepath)
         if include_cameras:exports[-1].append('--include-cameras-glb')
@@ -2288,7 +2286,6 @@ def capture(src):
     def save(filepath):
         if any(o.__dict__.get('_auto_smooth') is not None for o in data.objects if o.linked):raise Unsupported('Smooth by Angle modifier in .blend')
         if any_pose_keyed():raise Unsupported('.blend export of pose bone keyframes')
-        if any(x['rolled'] for o in data.objects if o.linked and o.type=='CAMERA' for x in camera_samples(o)):raise Unsupported('.blend export of a rolling camera')
         # The native .blend compiler rebuilds plain Principled materials only.
         if any(o.linked and o.type=='MESH' and o.data.materials and o.data.materials[0] is not None and len(o.data.materials[0].node_tree.links)>1 for o in data.objects):raise Unsupported('.blend export of a node-graph material')
         return defer('--blend',filepath)

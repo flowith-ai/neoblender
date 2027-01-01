@@ -1695,6 +1695,79 @@ def _apply_easing_to_fcurves(
         fc.update()
 
 
+def _track_camera_up(cam, target, constraint, spec):
+    """Aim local Z along Camera.up_at, including fractional shutter samples."""
+    keys = spec.get("up_keys") or []
+    up = tuple(spec.get("up", (0., 0., 1.)))
+    if not keys and up == (0., 0., 1.):
+        # Keep ordinary world-up location actions untouched if their bounds
+        # exclude the renderer's pole cone (abs(dot) > .999).
+        def bounds(obj):
+            values = [[v] for v in obj.location]
+            for fc in _get_fcurves(obj.animation_data):
+                if fc.data_path == "location":
+                    for pt in fc.keyframe_points:
+                        if pt.interpolation in ("ELASTIC", "BACK"):
+                            return [(-math.inf, math.inf)] * 3
+                        values[fc.array_index].extend((pt.co.y, pt.handle_left.y, pt.handle_right.y))
+            return [(min(v), max(v)) for v in values]
+
+        diff = [(a - d, b - c) for (a, b), (c, d) in zip(bounds(cam), bounds(target))]
+        if max(max(lo, -hi) for lo, hi in diff[:2]) > .045 * max(map(abs, diff[2])):
+            return
+
+    # Only simple drivers: no Python frame handler or auto-run permission.
+    def drive(obj, prop, index, expression, inputs):
+        curve = obj.driver_add(prop, index)
+        # Default identity keys snap inputs near 0 and 1 on macro shots.
+        curve.keyframe_points.clear()
+        for name, source, path in inputs:
+            var = curve.driver.variables.new()
+            var.type = "SINGLE_PROP"
+            var.name = name
+            var.targets[0].id = source
+            var.targets[0].data_path = path
+        curve.driver.expression = expression
+
+    # Reading either final transform would form a dependency cycle. Move
+    # existing location curves (including their handles) to editable inputs.
+    inputs = []
+    for obj, names in ((cam, "xyz"), (target, "abc")):
+        obj["nb_location"] = list(obj.location)
+        for fc in _get_fcurves(obj.animation_data):
+            if fc.data_path == "location":
+                fc.data_path = '["nb_location"]'
+        for i, name in enumerate(names):
+            var = (name, obj, f'["nb_location"][{i}]')
+            inputs.append(var)
+            drive(obj, "location", i, name, [var])
+
+    target["nb_up"] = list(map(float, up))
+    for key in keys:
+        target["nb_up"] = list(map(float, key["value"]))
+        target.keyframe_insert(data_path='["nb_up"]', frame=float(key["frame"]))
+    for fc in _get_fcurves(target.animation_data):
+        if fc.data_path == '["nb_up"]':
+            for pt in fc.keyframe_points:
+                pt.interpolation = "LINEAR"
+
+    # Opposing keys can cancel. Camera.up_at then returns the static up.
+    raw = [(name, target, f'["nb_up"][{i}]') for i, name in enumerate("ijk")]
+    target["nb_reference"] = list(map(float, up))
+    for i, name in enumerate("uvw"):
+        drive(target, '["nb_reference"]', i, f"{'ijk'[i]} if i*i+j*j+k*k>1e-24 else {float(up[i])}", raw)
+        inputs.append((name, target, f'["nb_reference"][{i}]'))
+
+    # Rz * Rx maps Z onto the normalized vector. At a pole project world
+    # Y (X close to Y) instead, matching project_camera in the CPU tracer.
+    distance2 = "(pow(a-x,2)+pow(b-y,2)+pow(c-z,2))"
+    pole = f"pow((a-x)*u+(b-y)*v+(c-z)*w,2)>0.998001*{distance2}*(u*u+v*v+w*w)"
+    drive(target, "rotation_euler", 0, f"-pi/2 if {pole} else -atan2(sqrt(u*u+v*v),w)", inputs)
+    yaw = f"(-pi/2 if pow(b-y,2)>=0.81*{distance2} else 0)"
+    drive(target, "rotation_euler", 2, f"{yaw} if {pole} else atan2(-u,v)", inputs)
+    constraint.use_target_z = True
+
+
 def _ensure_camera_target_empty(
     scene: bpy.types.Scene,
     cam_obj: bpy.types.Object,
@@ -1709,7 +1782,7 @@ def _ensure_camera_target_empty(
     empty.empty_display_type = "PLAIN_AXES"
     empty.empty_display_size = 0.2
     spec = cam_specs.get(cam_obj.name) or {}
-    tgt = spec.get("target", [0.0, 0.0, 0.0])
+    tgt = spec.get("target", [0.0, 0.0, 0.5])
     empty.location = (float(tgt[0]), float(tgt[1]), float(tgt[2]))
     col = _get_or_create_collection(scene, "Cameras")
     col.objects.link(empty)
@@ -1891,6 +1964,12 @@ def _build_animations(
                 ik_empty.keyframe_insert(data_path="location", frame=float(kf["frame"]))
             _apply_easing_to_fcurves(ik_empty.animation_data, "location", keyframes)
 
+    # A camera can roll in place without any ordinary animation track.
+    for cam in cameras_by_id.values():
+        spec = camera_specs.get(cam.name, {})
+        if cam.name in cam_targets or spec.get("up_keys"):
+            target = _ensure_camera_target_empty(scene, cam, camera_specs, cam_targets)
+            _track_camera_up(cam, target, cam.constraints[-1], spec)
 
 
 def _bake_native_rig_poses(
@@ -2137,7 +2216,7 @@ def compile_scene(
     _lap("rigs_lights_world_cameras")
     # 10. Animations (Keyframes + Easing + IK Constraints)
     animations_spec: List[Dict[str, Any]] = scene_dict.get("animations") or []
-    if animations_spec:
+    if animations_spec or any(c.get("up_keys") for c in cameras_spec):
         _build_animations(
             scene=scene,
             animations=animations_spec,

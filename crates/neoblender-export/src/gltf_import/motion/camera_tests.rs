@@ -239,8 +239,16 @@ fn zoom_keeps_auto_framed_pose_and_roll_uses_animated_up() {
     {
         assert!((v.as_f64().unwrap() - expected).abs() < 1e-9);
     }
-    let (_, rotations) = samples(&doc, 2);
-    assert_ne!(rotations[..4], rotations[16..20]);
+    let (times, rotations) = samples(&doc, 2);
+    assert!(times.len() > 5, "a pose per integer frame loses roll between keys");
+    assert_ne!(rotations[..4], rotations[rotations.len() - 4..]);
+    for (time, q) in times.iter().zip(rotations.chunks_exact(4)) {
+        // Local +Y in glTF world = (t, 0, t - 1), normalized.
+        let t = time / 2.;
+        let len = t.hypot(1. - t);
+        assert!((2. * (q[0] * q[1] - q[2] * q[3]) - t / len).abs() < 1e-6);
+        assert!((2. * (q[1] * q[2] + q[0] * q[3]) - (t - 1.) / len).abs() < 1e-6);
+    }
     for pair in rotations.chunks_exact(4).collect::<Vec<_>>().windows(2) {
         let dot: f64 = pair[0].iter().zip(pair[1]).map(|(a, b)| a * b).sum();
         assert!(dot >= 0.);
