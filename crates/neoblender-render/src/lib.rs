@@ -1110,7 +1110,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn gpu_matches_cpu_interrupted_movie_keeps_verified_samples() {
-        use crate::metal_pt::movie::{FAULTS, VISITS};
+        use crate::metal_pt::movie::{CORRUPT, FAULTS, VISITS};
         if crate::metal_pt::device_name().is_none() {
             return;
         }
@@ -1160,6 +1160,13 @@ mod tests {
             let reference = draw(&[]);
             for faults in [&[3][..], &[2, 2, 5], &[0, 4], &[6], &[1, 5]] {
                 assert!(draw(faults) == reference, "glass={glass} faults={faults:?}");
+            }
+            if !glass && neoblender_ir::envvar::var("WAVEFRONT").as_deref() != Ok("1") {
+                // A successful command with a corrupt independent ray must
+                // replay only its band, even after a preceding split.
+                CORRUPT.set(Some(5));
+                assert!(draw(&[2]) == reference);
+                assert_eq!(CORRUPT.get(), None);
             }
         }
     }

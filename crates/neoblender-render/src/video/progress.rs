@@ -134,6 +134,53 @@ impl Estimate {
         a + (self.costs[x.ceil() as usize] - a) * x.fract()
     }
 
+    // The pilot predicts relative cost, while delivered frames measure the
+    // current backend speed. A sharp transition can start between probes:
+    // avoid applying a drop twice, once in the measured rate and again in
+    // the future cost curve. Ignore CPU substitutions without shifting time.
+    fn forecast(&self, times: &[f64]) -> f64 {
+        let done = times.len();
+        if done >= self.count {
+            return 0.;
+        }
+        let remaining = self.remaining(done);
+        let mut elapsed = Vec::with_capacity(60);
+        let mut scales = Vec::with_capacity(60);
+        let from = done.saturating_sub(60).max(usize::from(done > 3));
+        for (k, &seconds) in times[from..].iter().enumerate() {
+            if seconds > 0. {
+                elapsed.push(seconds);
+                scales.push(seconds / self.cost(from + k));
+            }
+        }
+        if scales.is_empty() {
+            return remaining;
+        }
+        if self.costs.len() == 1 {
+            return remaining * rate(&scales).unwrap_or(1.);
+        }
+        let i = scales.len().saturating_sub(5);
+        let recent = median(&scales[i..]);
+        let typical = median(&scales);
+        let projected = recent * remaining;
+        let shifted = scales[i..]
+            .iter()
+            .filter(|&&r| r < 0.85 * typical || r > 1.15 * typical)
+            .count();
+        if shifted < 3 {
+            return projected;
+        }
+        let flat = median(&elapsed[i..]) * (self.count - done) as f64;
+        if recent < typical {
+            // A newly cheaper pose has already arrived.
+            flat
+        } else {
+            // A slowdown may be transient. Limit its projection to the two
+            // measured rates rather than extrapolating an isolated peak.
+            flat.clamp(typical * remaining, projected)
+        }
+    }
+
     // Integrate the remaining piecewise-linear segments. Bounded by the
     // number of probes even for very long, lazily evaluated CPU timelines.
     fn remaining(&self, done: usize) -> f64 {
@@ -166,12 +213,6 @@ impl Progress {
     pub fn new(json: bool, first: u32, count: usize, times: Vec<f64>, estimate: Estimate) -> Self {
         let resumed = times.len();
         let seconds = estimate.remaining(resumed);
-        let times = times
-            .into_iter()
-            .enumerate()
-            .filter(|(_, t)| *t > 0.)
-            .map(|(i, t)| t / estimate.cost(i))
-            .collect();
         if json {
             eprintln!(
                 "{}",
@@ -202,10 +243,8 @@ impl Progress {
     pub fn record(&mut self, done: usize, fallback: bool) {
         let seconds = self.seconds();
         self.reset_clock();
-        if !fallback {
-            self.times.push(seconds / self.estimate.cost(done - 1));
-        }
-        let eta = self.estimate.remaining(done) * rate(&self.times).unwrap_or(1.);
+        self.times.push(if fallback { 0. } else { seconds });
+        let eta = self.estimate.forecast(&self.times);
         let frame = self.first + (done - 1) as u32;
         if self.json {
             eprintln!(
@@ -221,6 +260,12 @@ impl Progress {
             );
         }
     }
+}
+
+fn median(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    (sorted[(sorted.len() - 1) / 2] + sorted[sorted.len() / 2]) / 2.
 }
 
 // Discard cold start once warm. Limit the effect of a single long OS stall,
@@ -252,4 +297,22 @@ fn eta_tracks_cost_changes_without_charging_a_stall_to_every_frame() {
     }
     let costs = [9., 1., 1., 1., 1., 6., 1., 1.];
     assert!((rate(&costs).unwrap() - 1.).abs() < 0.15);
+}
+
+#[test]
+fn forecast_handles_a_cost_drop_between_pilot_locations() {
+    let profile = Estimate {
+        count: 41,
+        costs: vec![4., 4., 4., 4., 2., 2., 2., 2., 2.],
+    };
+    let mut elapsed = vec![4.; 11];
+    elapsed.extend([2., 2., 2., 2., 2.]);
+    // The cut happened several frames ahead of the interpolated probe.
+    // A zero duration is the marker for a one-off CPU substitution.
+    for i in 16..41 {
+        let expected = 2. * (41 - i) as f64;
+        assert!((profile.forecast(&elapsed) / expected - 1.).abs() < 0.15);
+        elapsed.push(if i == 22 { 0. } else { 2. });
+    }
+    assert_eq!(profile.forecast(&elapsed), 0.);
 }

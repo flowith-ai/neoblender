@@ -11195,7 +11195,10 @@ impl GpuAnimSession {
                 );
                 enc.endEncoding();
                 if recover {
-                    if !self.movie_film.submit(&mut cbs, cb, acc_ref, &params, rows, true, 0)? {
+                    if !self
+                        .movie_film
+                        .submit(&mut cbs, cb, acc_ref, &params, rows, true, None)?
+                    {
                         continue;
                     }
                 } else {
@@ -11271,7 +11274,13 @@ impl GpuAnimSession {
                 if recover {
                     params.sample_group = row as u32;
                 }
-                let replay = check_grid && row + rows == h as usize;
+                let replay = if !check_grid {
+                    None
+                } else if recover {
+                    grid.probes(params, row, rows)
+                } else {
+                    Some(grid.params(params))
+                };
                 let cb = g.queue.commandBuffer().ok_or("command buffer")?;
                 if paced {
                     cb.setLabel(Some(&NSString::from_str("nb.anim.trace")));
@@ -11335,11 +11344,7 @@ impl GpuAnimSession {
                         depth: 1,
                     },
                 );
-                if replay {
-                    let mut check = grid.params(params);
-                    if recover {
-                        check.sample_group = 0;
-                    }
+                if let Some(check) = replay {
                     unsafe {
                         enc.setBytes_length_atIndex(NonNull::from(&check).cast(), std::mem::size_of::<Params>(), 1);
                     }
@@ -11358,10 +11363,9 @@ impl GpuAnimSession {
                 }
                 enc.endEncoding();
                 if recover {
-                    let tail = if replay { grid.len() } else { 0 };
                     if !self
                         .movie_film
-                        .submit(&mut cbs, cb, acc_ref, &params, rows, false, tail)?
+                        .submit(&mut cbs, cb, acc_ref, &params, rows, false, replay.as_ref())?
                     {
                         continue;
                     }

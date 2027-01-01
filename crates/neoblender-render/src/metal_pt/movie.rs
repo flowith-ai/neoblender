@@ -3,6 +3,22 @@
 //! Only split the image, so this works down to one sample per command.
 use super::*;
 
+impl ShutterGrid {
+    // Use the same global probe lattice across retries. A strip can split a
+    // tile, so the first probe never moves to the new strip's local origin.
+    pub(super) fn probes(self, p: Params, row: usize, rows: usize) -> Option<Params> {
+        let mut probes = self.params(p);
+        let first = (self.height - 1) % Self::STRIDE;
+        let before = |y: usize| (y as u32).saturating_sub(first).div_ceil(Self::STRIDE);
+        let begin = before(row);
+        probes.height = before(row + rows) - begin;
+        probes.win_y += begin * Self::STRIDE;
+        probes.replay_offset += begin * probes.width;
+        probes.sample_group = 0;
+        (probes.height > 0).then_some(probes)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Film {
     saved: Vec<u8>,
@@ -51,12 +67,17 @@ impl Film {
         params: &Params,
         rows: usize,
         wave: bool,
-        tail: usize,
+        replay: Option<&Params>,
     ) -> Result<bool, TraceFailure> {
         let width = params.width as usize;
         let height = params.height as usize;
         let first = self.row * width;
-        let len = rows * width + tail;
+        let pixels = rows * width;
+        let (offset, count) = replay.map_or((0, 0), |p| {
+            (p.replay_offset as usize, p.width as usize * p.height as usize)
+        });
+        let ranges = [(first, pixels), (offset, count)];
+        let len = pixels + count;
         let planes = [&acc.acc_c, &acc.acc_a, &acc.acc_n];
         let start = params.sample_start;
         if start > 0 {
@@ -64,8 +85,12 @@ impl Film {
             for (buf, dst) in planes.iter().zip(self.saved.chunks_exact_mut(len * 16)) {
                 // SAFETY: the previous submission completed. This lease owns
                 // the three shared planes and the optional sparse replay tail.
-                let src = unsafe { bytes(buf, first, len) };
-                dst.copy_from_slice(src);
+                let mut at = 0;
+                for (index, n) in ranges {
+                    let src = unsafe { bytes(buf, index, n) };
+                    dst[at..at + src.len()].copy_from_slice(src);
+                    at += src.len();
+                }
             }
         }
         cb.commit();
@@ -77,8 +102,43 @@ impl Film {
         let expected = start + params.sample_count;
         let check = status.and_then(|_| {
             // SAFETY: completed command, checked lease extent, float4 storage.
-            let counts = unsafe { bytes(&acc.acc_a, first, len) };
-            check_shutter_counts(bytemuck::cast_slice(counts), expected)
+            for (index, n) in ranges {
+                let counts = unsafe { bytes(&acc.acc_a, index, n) };
+                check_shutter_counts(bytemuck::cast_slice(counts), expected)?;
+            }
+            if let Some(probes) = replay {
+                // A lost intersection can still advance the count. Certify its
+                // radiance and guides before throwing away this rollback point.
+                #[cfg(test)]
+                if CORRUPT.get() == Some(start) {
+                    CORRUPT.set(None);
+                    // SAFETY: completed, exclusively owned replay buffer.
+                    unsafe {
+                        acc.acc_c
+                            .contents()
+                            .as_ptr()
+                            .cast::<f32>()
+                            .add(offset * 4)
+                            .write(f32::NAN)
+                    };
+                }
+                let stride = ShutterGrid::STRIDE as usize;
+                let x0 = (probes.win_x - params.win_x) as usize;
+                let y0 = (probes.win_y - params.win_y) as usize - self.row;
+                for buf in planes {
+                    // SAFETY: the film and this band's probe rows are now complete.
+                    let film: &[[f32; 4]] = bytemuck::cast_slice(unsafe { bytes(buf, first, pixels) });
+                    let refs: &[[f32; 4]] = bytemuck::cast_slice(unsafe { bytes(buf, offset, count) });
+                    for (i, sample) in refs.iter().enumerate() {
+                        let x = x0 + i % probes.width as usize * stride;
+                        let y = y0 + i / probes.width as usize * stride;
+                        if film[y * width + x] != *sample {
+                            return Err(format!("shutter replay mismatch at ({x}, {})", self.row + y));
+                        }
+                    }
+                }
+            }
+            Ok(())
         });
         #[cfg(test)]
         let (check, interrupted) = inject(check, interrupted, start, self.row, rows);
@@ -94,12 +154,16 @@ impl Film {
                 for (buf, src) in planes.iter().zip(self.saved.chunks_exact(len * 16)) {
                     // SAFETY: same exclusive ranges as above, even a failed
                     // command has stopped writing before rollback.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src.as_ptr(),
-                            buf.contents().as_ptr().cast::<u8>().add(first * 16),
-                            src.len(),
-                        );
+                    let mut at = 0;
+                    for (index, n) in ranges {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.as_ptr().add(at),
+                                buf.contents().as_ptr().cast::<u8>().add(index * 16),
+                                n * 16,
+                            );
+                        }
+                        at += n * 16;
                     }
                 }
             }
@@ -138,6 +202,7 @@ unsafe fn bytes(buf: &Buffer, first: usize, len: usize) -> &[u8] {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static CORRUPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static FAULTS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static VISITS: std::cell::RefCell<Vec<(u32, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
