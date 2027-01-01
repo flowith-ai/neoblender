@@ -1236,15 +1236,17 @@ NB_INLINE float env_pdf(float3 d) {
 }
 // Invert an inclusive CDF. Keep the residual within each bin so the same two
 // Sobol coordinates select both the texel and the solid angle inside it.
-NB_INLINE uint32_t env_invert(const double *cdf, uint32_t n, float u, float &f) {
-    uint32_t lo = 0, hi = n;
-    double l = 0.0, h = 1.0;
+NB_INLINE uint32_t env_invert(const double *cdf, const uint2 *guide, uint32_t bins, float u, float &f) {
+    // The lookup only brackets the exact inverse. Do the bucket multiplication
+    // in double precision so inputs adjacent to boundaries keep the right bin.
+    uint2 bounds = guide[min((uint32_t)(double(u) * bins), bins - 1u)];
+    uint32_t lo = bounds.x, hi = bounds.y;
     while (lo + 1 < hi) {
         uint32_t mid = (lo + hi) >> 1;
-        double m = cdf[mid - 1];
-        if (m <= u) { lo = mid; l = m; } else { hi = mid; h = m; }
+        if (cdf[mid - 1] <= u) lo = mid; else hi = mid;
     }
-    f = float((u - l) / (h - l));
+    double l = lo ? cdf[lo - 1] : 0.0;
+    f = float((u - l) / (cdf[lo] - l));
     return lo;
 }
 NB_INLINE bool env_sample(float u1, float u2, float extra, float3 &d, float3 &le, float &pdf) {
@@ -1264,8 +1266,10 @@ NB_INLINE bool env_sample(float u1, float u2, float extra, float3 &d, float3 &le
     float row_y = u2;
     if (PP().quality) {
         const double *cdf = (const double *)params.env_alias;
-        j = env_invert(cdf, h, u1, row_y);
-        i = env_invert(cdf + h + j * w, w, u2, fx);
+        const uint2 *guide = (const uint2 *)(cdf + h + h * w);
+        uint32_t ny = (h + 3u) / 4u, nx = (w + 3u) / 4u;
+        j = env_invert(cdf, guide, ny, u1, row_y);
+        i = env_invert(cdf + h + j * w, guide + ny + j * nx, nx, u2, fx);
     } else {
         // Match EnvMap::sample_refined, including the random dimensions. Use both
         // 24-bit draws before scaling so large maps keep sub-bucket precision.
