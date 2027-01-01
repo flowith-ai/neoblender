@@ -99,6 +99,30 @@ fn load_post_library(dev: &ProtocolObject<dyn MTLDevice>) -> Result<Retained<Pro
 }
 
 impl MetalPost {
+    // Called by the ordered movie producer only after finish_image or
+    // render has waited for completion, never with a post command in flight.
+    pub(crate) fn save(&self, out: &mut Vec<u8>) {
+        if let Some(cam) = self.prev_cam {
+            self.lens.save(out, cam, true);
+            for buf in &self.previous {
+                // SAFETY: these shared planes cover one complete previous frame.
+                let bytes = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), buf.length()) };
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self, mut data: &[u8]) -> Result<(), String> {
+        let pixels = self.width as usize * self.height as usize;
+        self.prev_cam = Some(self.lens.load(&mut data, pixels, true)?);
+        for buf in &self.previous {
+            let (head, rest) = data.split_at(buf.length());
+            copy(buf, head);
+            data = rest;
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_lens(&mut self, lens: [f32; 2]) {
         if self.lens.changed(lens) {
             self.prev_cam = None;

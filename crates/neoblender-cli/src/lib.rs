@@ -700,6 +700,8 @@ fn eval_with_sheet(
     let mut svg_out: Option<String> = None;
     let mut mp4_out: Option<String> = None;
     let mut mp4_pathtrace = false;
+    let mut estimate = false;
+    let mut allow_cpu_fallback = false;
     let mut shutter = 0.0f32;
     let mut motion_steps: Option<u32> = None;
     let mut no_temporal = false;
@@ -806,6 +808,14 @@ fn eval_with_sheet(
                 i += 2;
             }
             "--mp4-range" => i += 2, // Checked by movie_plan against the evaluated timeline.
+            "--estimate" => {
+                estimate = true;
+                i += 1;
+            }
+            "--allow-cpu-fallback" => {
+                allow_cpu_fallback = true;
+                i += 1;
+            }
             "--mp4-pathtrace" => {
                 mp4_pathtrace = true;
                 i += 1;
@@ -1136,6 +1146,9 @@ fn eval_with_sheet(
     // Validate exactly the policy passed to the encoder, including GPU seeds and
     // unseeded explicit devices, before prewarming or writing any companion file.
     let traced_movie = mp4_out.is_some() && mp4_pathtrace;
+    if (estimate || allow_cpu_fallback) && !traced_movie {
+        return Err("--estimate and --allow-cpu-fallback require --mp4 and --mp4-pathtrace".into());
+    }
     let traced_still = pathtrace_out.is_some() || lightmix_out.is_some() || lights_out.is_some() || shots_out.is_some();
     // The Metal availability query initializes the entire device and its
     // shader library. For an ordinary file still, prewarm those on the
@@ -1252,6 +1265,31 @@ fn eval_with_sheet(
             requests::check_still_device(device)?;
         }
         neoblender_render::pathtracer::validate_gpu_visibility(&session.scene, device)?;
+    }
+    if estimate {
+        let range = movie.as_ref().ok_or("missing movie range")?;
+        let seconds = neoblender_render::video::estimate_timeline(
+            &session.scene,
+            range,
+            width,
+            height,
+            movie_mode,
+            vopts,
+            device,
+            movie_policy,
+        )?
+        .seconds();
+        let frames = u64::from(*range.frames().end() - *range.frames().start()) + 1;
+        if json_out {
+            report_field(
+                "video_estimate",
+                serde_json::json!({"seconds":seconds,"frames":frames,
+                "width":width,"height":height,"requested_spp":pt_samples}),
+            );
+        } else {
+            println!("Estimated {seconds:.1}s for {frames} frames ({width}x{height}, {pt_samples} spp)");
+        }
+        return Ok(session.scene);
     }
     write_ir(&session.scene)?;
     let eval_frame_num = frame.unwrap_or(session.scene.timeline.start_frame as f64);
@@ -1705,7 +1743,7 @@ fn eval_with_sheet(
     if let (Some(p), Some(range)) = (&mp4_out, movie) {
         let t = Instant::now();
         let bounds = [*range.frames().start(), *range.frames().end()];
-        let st = neoblender_render::video::render_timeline_mp4_with_sampling(
+        let st = neoblender_render::video::render_timeline_with_delivery(
             &session.scene,
             range,
             width,
@@ -1717,11 +1755,17 @@ fn eval_with_sheet(
             exposure,
             movie_policy,
             Path::new(p),
+            mp4_pathtrace.then_some(neoblender_render::video::Delivery {
+                json: json_out,
+                allow_cpu_fallback,
+            }),
         )?;
         let wall_ms = t.elapsed().as_secs_f64() * 1000.0;
         if json_out {
             let mut details = video_details(&st, width, height, movie_mode, wall_ms);
             details["frame_range"] = serde_json::json!(bounds);
+            details["resumed_frames"] = serde_json::json!(st.resumed_frames);
+            details["fallback_frames"] = serde_json::json!(st.fallback_frames);
             if let Some(flag) = temporal_filter {
                 let centered = flag == "--temporal-filter=centered";
                 details["temporal_filter"] = serde_json::json!(if centered { "cpu-centered" } else { "cpu-reproject" });
@@ -2008,6 +2052,8 @@ USAGE:
       --device auto|cpu|gpu  Path-tracer device (default auto: GPU when available; env HB_DEVICE)
     --draw <out.svg>       Dimensioned 4-view technical SVG blueprint
     --mp4 <out.mp4>        Render animation video (--mp4-pathtrace for path-traced video)
+      --estimate             Time a short probe only. No movie is written.
+      --allow-cpu-fallback   Permit CPU for a failed GPU frame. Retry GPU on the next frame.
       --mp4-range START:END  Inclusive scene frames for MP4 or GIF. CPU sampling stays aligned.
       --temporal-filter      Denoise CPU video with the previous frame (zero shutter)
       --temporal-filter=centered  Use both adjacent frames (one-frame delay, CPU only)

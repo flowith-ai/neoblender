@@ -9439,9 +9439,11 @@ impl From<&str> for TraceFailure {
     }
 }
 
-// A failed dispatch may have updated any subset of its pixels. Replaying
-// just that sample can count it twice. Rewind the shutter, including scene
-// updates, and let sample zero overwrite all three accumulated planes.
+pub(crate) mod movie;
+
+// Fixed-rate commands recover in movie::Film. Keep the one clean replay
+// only for an unverified film (e.g. a failed independent ray-grid check)
+// where no prefix can be trusted.
 pub(crate) fn trace_shutter<T>(
     samples: u32,
     steps: usize,
@@ -9777,6 +9779,7 @@ pub(crate) struct GpuAnimSession {
     deferred_profile: Arc<Mutex<GpuAnimProfile>>,
     deferred_accs: Arc<Mutex<Vec<AccPool>>>,
     shutter_acc: Option<AnimAcc>,
+    movie_film: movie::Film,
     stable: Option<stable::State>,
     rgba_pool: Arc<Mutex<Vec<SendBuffer>>>,
     deferred_event: Option<Retained<ProtocolObject<dyn MTLEvent>>>,
@@ -10261,6 +10264,7 @@ impl GpuAnimSession {
             deferred_profile: Arc::new(Mutex::new(GpuAnimProfile::default())),
             deferred_accs: Arc::new(Mutex::new(Vec::new())),
             shutter_acc: None,
+            movie_film: movie::Film::default(),
             stable: stable::State::requested(),
             rgba_pool: Arc::new(Mutex::new(Vec::new())),
             deferred_event: None,
@@ -10894,6 +10898,11 @@ impl GpuAnimSession {
                 eprintln!("nb: moving glass: fresh-only samples, base={pass1_spp}/{total_spp}, guarded={has_prev}");
             }
         }
+        let recover =
+            repair.is_none() && (!defer || zero_copy) && !ordered && self.stable.is_none() && anim_adaptive == 0.;
+        if recover && sample_start == 0 {
+            self.movie_film.start(h as usize);
+        }
         let mut _wf_guard_hold = None;
         let mut pending_mega_cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
         let paced = neoblender_ir::envvar::var("CORE_PACED").as_deref() == Ok("1");
@@ -10959,10 +10968,16 @@ impl GpuAnimSession {
             // Never allocate extra space or expose stale lanes from a different image.
             let available = need_paths.max(wf.cap_paths.min(npx));
             let compact_limit = if paced { batch } else { u32::MAX };
-            for step in temporal::batches(plan, npx, pass1_spp, batch, full_batch, available, compact_limit) {
+            let mut batches =
+                temporal::batches(plan, npx, pass1_spp, batch, full_batch, available, compact_limit).peekable();
+            while let Some(step) = batches.peek() {
                 params.sample_start = sample_start + step.start;
                 params.sample_count = step.samples;
-                let rows = if step.live == 0 {
+                let rows = if recover {
+                    let (row, rows) = self.movie_film.band(h as usize);
+                    params.replay_offset = row as u32;
+                    rows
+                } else if step.live == 0 {
                     h as usize
                 } else {
                     // Importance-sample the pixel filter only at silhouette
@@ -11179,9 +11194,17 @@ impl GpuAnimSession {
                     },
                 );
                 enc.endEncoding();
-                cb.commit();
-                cbs.push(cb);
+                if recover {
+                    if !self.movie_film.submit(&mut cbs, cb, acc_ref, &params, rows, true, 0)? {
+                        continue;
+                    }
+                } else {
+                    cb.commit();
+                    cbs.push(cb);
+                }
+                batches.next();
             }
+            params.replay_offset = 0;
             _wf_guard_hold = Some(wf_guard);
         } else {
             if check_grid && total_spp == 64 {
@@ -11240,7 +11263,15 @@ impl GpuAnimSession {
                 params.sample_start = sample_start + done;
                 let limit = if anim_adaptive > 0. { 4 } else { pass1_spp };
                 params.sample_count = (pass1_spp - done).min(animation_batch_limit(paced, anim_adaptive > 0., limit));
-                done += params.sample_count;
+                let (row, rows) = if recover {
+                    self.movie_film.band(h as usize)
+                } else {
+                    (0, h as usize)
+                };
+                if recover {
+                    params.sample_group = row as u32;
+                }
+                let replay = check_grid && row + rows == h as usize;
                 let cb = g.queue.commandBuffer().ok_or("command buffer")?;
                 if paced {
                     cb.setLabel(Some(&NSString::from_str("nb.anim.trace")));
@@ -11295,7 +11326,7 @@ impl GpuAnimSession {
                 enc.dispatchThreads_threadsPerThreadgroup(
                     MTLSize {
                         width: w as usize,
-                        height: h as usize,
+                        height: rows,
                         depth: 1,
                     },
                     MTLSize {
@@ -11304,8 +11335,11 @@ impl GpuAnimSession {
                         depth: 1,
                     },
                 );
-                if check_grid {
-                    let check = grid.params(params);
+                if replay {
+                    let mut check = grid.params(params);
+                    if recover {
+                        check.sample_group = 0;
+                    }
                     unsafe {
                         enc.setBytes_length_atIndex(NonNull::from(&check).cast(), std::mem::size_of::<Params>(), 1);
                     }
@@ -11323,12 +11357,24 @@ impl GpuAnimSession {
                     );
                 }
                 enc.endEncoding();
-                if history_on && done >= pass1_spp {
+                if recover {
+                    let tail = if replay { grid.len() } else { 0 };
+                    if !self
+                        .movie_film
+                        .submit(&mut cbs, cb, acc_ref, &params, rows, false, tail)?
+                    {
+                        continue;
+                    }
+                } else if history_on && done + params.sample_count >= pass1_spp {
                     pending_mega_cb = Some(cb);
                 } else {
                     cb.commit();
                     cbs.push(cb);
                 }
+                done += params.sample_count;
+            }
+            if recover {
+                params.sample_group = 0;
             }
         }
 

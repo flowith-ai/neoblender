@@ -8686,6 +8686,10 @@ pub struct AnimRenderStats {
     /// Wall time for bidirectional reconstruction including sparse tracing.
     pub reproject_host_ms: f64,
     pub frames_rendered: usize,
+    /// Complete frames recovered without tracing them again.
+    pub resumed_frames: usize,
+    /// Timeline frame numbers delivered by CPU after GPU errors.
+    pub fallback_frames: Vec<u32>,
     pub total_tris: usize,
     pub total_moved_tris: usize,
     /// Host update call, including waiting to reuse a geometry slot.
@@ -9609,6 +9613,68 @@ impl AnimSequenceRenderer {
         {
             self.alternate_slots = _enabled;
         }
+    }
+
+    pub(crate) fn save_movie_history(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        #[cfg(target_os = "macos")]
+        if let Some(post) = &self.postprocess {
+            if let Some(metal) = self.zero_copy_post.as_ref().or(post.metal_post.as_ref()) {
+                metal.save(out);
+            } else if let Some(tf) = &post.temporal {
+                tf.save(&post.lens, out);
+            }
+            if let Some(gpu) = &self.gpu {
+                gpu.save_radiance(out)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_movie_history(
+        &mut self,
+        data: &[u8],
+        _scene: &Scene,
+        _prior: Option<&EvaluatedFrame>,
+    ) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(post) = &mut self.postprocess {
+            let width = self.width;
+            let height = self.height;
+            let display_size =
+                std::mem::size_of::<crate::temporal::HistoryHeader>() + 40 * width as usize * height as usize;
+            let (data, raw) = data
+                .split_at_checked(display_size)
+                .ok_or("incomplete display history")?;
+            if !raw.is_empty() {
+                let gpu = self.gpu.as_mut().ok_or("no GPU to restore movie radiance")?;
+                let frame = _prior.ok_or("missing previous movie pose")?;
+                let upd = self.inc.update_for_refit(_scene, frame)?;
+                gpu.update_dirty(_scene, &self.inc.tris, &self.inc.obj_inv, &upd.dirty_ranges)?;
+                let (c, aperture, focus) = resolve_gpu_camera(_scene, frame, width as f64 / height as f64);
+                let cam = crate::metal_pt::Camera {
+                    eye: c.eye,
+                    fwd: c.fwd,
+                    right: c.right,
+                    up: c.up,
+                    half_w: c.half_w,
+                    half_h: c.half_h,
+                    aperture,
+                    focus,
+                };
+                gpu.restore_radiance(&cam, width, height, raw)?;
+            }
+            if let Some(metal) = self.zero_copy_post.as_mut().or(post.metal_post.as_mut()) {
+                return metal.restore(data);
+            }
+            if let Some(tf) = &mut post.temporal {
+                return tf.restore(&mut post.lens, data);
+            }
+        }
+        Err("movie history cannot be restored on the selected device".into())
     }
 
     pub(crate) fn take_postprocess(&mut self) -> AnimPostprocess {
