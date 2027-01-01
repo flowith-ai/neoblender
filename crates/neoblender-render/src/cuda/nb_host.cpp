@@ -22,8 +22,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -284,7 +286,7 @@ struct Globals {
     CUstream stream = nullptr;
     OptixDeviceContext optix = nullptr;
     std::string name;
-    std::string ptx_pt, ptx_g, ptx_mk;  // OptiX modules: wavefront trace programs, guides, megakernel (diagnostic)
+    std::string_view ptx_pt, ptx_g, ptx_mk;  // OptiX modules: wavefront trace programs, guides, megakernel (diagnostic)
     struct KMod {
         CUmodule mod = nullptr;
         CUfunction resolve = nullptr, pack3 = nullptr, wf_shade = nullptr, wf_resolve = nullptr,
@@ -292,7 +294,7 @@ struct Globals {
                    adapt_dilate = nullptr;
         CUdeviceptr params = 0;  // the module's `params` constant
     } kmods[9];
-    std::string kptx[9];
+    std::string_view kptx[9];
     int sm_count = 0;
     DBuf tab, sobol, ftab, guide_random;
     Pipeline pipes[48];  // feature variant (16) x module kind (PipeKind)
@@ -333,14 +335,46 @@ void optix_log(unsigned level, const char *tag, const char *msg, void *) {
 // Module kinds: the wavefront trace programs (default; small, compiles fast), the ideal-specular guide pass (only for
 // scenes with near-delta glass or mirrors) and the diagnostic megakernel (HB_CUDA_WAVEFRONT=0, with the guides).
 enum PipeKind { PK_WAVEFRONT = 0, PK_GUIDES = 1, PK_MEGAKERNEL = 2 };
-Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
-    Pipeline &p = g.pipes[(variant & 15) + 16u * (unsigned)kind];
-    if (p.ok) return p;
-    Lap lap;
-    const std::string &src = kind == PK_MEGAKERNEL ? g.ptx_mk : kind == PK_GUIDES ? g.ptx_g : g.ptx_pt;
+Pipeline &pipeline_slot(unsigned variant, PipeKind kind) {
+    return g.pipes[(variant & 15) + 16u * (unsigned)kind];
+}
+
+OptixPipelineCompileOptions pipeline_options() {
+    OptixPipelineCompileOptions pco = {};
+    pco.usesMotionBlur = 0;
+    pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
+    pco.numPayloadValues = 5;
+    pco.numAttributeValues = 2;
+    pco.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
+    pco.pipelineLaunchParamsVariableName = "params";
+    pco.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    return pco;
+}
+
+// Use the parallel work exposed by the OptiX compiler. A task may return a long
+// chain of continuations, so only recurse at a split and divide the worker budget.
+// With the main and guide modules compiling together this uses at most eight workers.
+OptixResult compile_tasks(OptixTask task, unsigned workers) {
+    while (task) {
+        OptixTask next[2] = {};
+        unsigned count = 0;
+        OptixResult r = optixTaskExecute(task, next, workers > 1 ? 2u : 1u, &count);
+        if (r != OPTIX_SUCCESS || count == 0) return r;
+        if (count == 2) {
+            auto sibling = std::async(compile_tasks, next[1], workers / 2);
+            const OptixResult left = compile_tasks(next[0], workers / 2);
+            const OptixResult right = sibling.get();
+            return left != OPTIX_SUCCESS ? left : right;
+        }
+        task = next[0];
+    }
+    return OPTIX_SUCCESS;
+}
+
+OptixModule compile_module(unsigned variant, PipeKind kind) {
+    const auto src = kind == PK_MEGAKERNEL ? g.ptx_mk : kind == PK_GUIDES ? g.ptx_g : g.ptx_pt;
     if (src.size() < 2) fail("OptiX module %d unavailable", (int)kind);
-    static uint32_t bound_vals[16][4];
-    uint32_t *bv = bound_vals[variant & 15];
+    uint32_t bv[4];
     bv[0] = variant & 1;
     bv[1] = (variant >> 1) & 1;
     bv[2] = (variant >> 2) & 1;
@@ -363,21 +397,37 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     mco.boundValues = bound;
     mco.numBoundValues = 4;
 
-    OptixPipelineCompileOptions pco = {};
-    pco.usesMotionBlur = 0;
-    pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
-    pco.numPayloadValues = 5;
-    pco.numAttributeValues = 2;
-    pco.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
-    pco.pipelineLaunchParamsVariableName = "params";
-    pco.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
-
-    char log[4096];
+    const auto pco = pipeline_options();
+    OptixModule module = nullptr;
+    char log[4096] = {};
     size_t log_size = sizeof log;
-    OptixResult r = optixModuleCreate(g.optix, &mco, &pco, src.data(), src.size(), log, &log_size, &p.module);
-    if (r != OPTIX_SUCCESS) fail("optixModuleCreate: %s: %s", optixGetErrorName(r), log);
+    OptixTask first = nullptr;
+    OptixResult r = optixModuleCreateWithTasks(g.optix, &mco, &pco, src.data(), src.size(), log, &log_size, &module, &first);
+    if (r != OPTIX_SUCCESS) fail("optixModuleCreateWithTasks: %s: %s", optixGetErrorName(r), log);
+    // Keep the bound values and log alive until all tasks have returned. A module
+    // cache hit can complete immediately without any tasks.
+    try {
+        r = compile_tasks(first, 4);
+    } catch (const std::exception &e) {
+        optixModuleDestroy(module);
+        fail("OptiX compilation worker: %s", e.what());
+    }
+    OptixModuleCompileState state = OPTIX_MODULE_COMPILE_STATE_NOT_STARTED;
+    if (r == OPTIX_SUCCESS) r = optixModuleGetCompilationState(module, &state);
+    if (r != OPTIX_SUCCESS || state != OPTIX_MODULE_COMPILE_STATE_COMPLETED) {
+        optixModuleDestroy(module);
+        fail("OptiX module compilation (state %u): %s: %s", (unsigned)state, optixGetErrorName(r), log);
+    }
     if (getenv("HB_CUDA_DEBUG") && log_size > 1) fprintf(stderr, "hb: optix module log (variant %u):\n%s\n", variant, log);
+    return module;
+}
 
+Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
+    Pipeline &p = pipeline_slot(variant, kind);
+    if (p.ok) return p;
+    Lap lap;
+    if (!p.module) p.module = compile_module(variant, kind);
+    const auto pco = pipeline_options();
     auto make_pg = [&](const OptixProgramGroupDesc &d) {
         OptixProgramGroupOptions o = {};
         OptixProgramGroup pg = nullptr;
@@ -405,8 +455,10 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     d.miss.module = p.module;
     d.miss.entryFunctionName = "__miss__radiance";
     p.ms_rad = make_pg(d);
-    d.miss.entryFunctionName = "__miss__shadow";
-    p.ms_shadow = make_pg(d);
+    if (kind != PK_GUIDES) {
+        d.miss.entryFunctionName = "__miss__shadow";
+        p.ms_shadow = make_pg(d);
+    }
     d = {};
     d.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
     d.hitgroup.moduleCH = p.module;
@@ -414,20 +466,24 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     d.hitgroup.moduleAH = p.module;
     d.hitgroup.entryFunctionNameAH = "__anyhit__radiance";
     p.hg_rad = make_pg(d);
-    d = {};
-    d.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    d.hitgroup.moduleAH = p.module;
-    d.hitgroup.entryFunctionNameAH = "__anyhit__shadow";
-    p.hg_shadow = make_pg(d);
+    if (kind != PK_GUIDES) {
+        d = {};
+        d.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+        d.hitgroup.moduleAH = p.module;
+        d.hitgroup.entryFunctionNameAH = "__anyhit__shadow";
+        p.hg_shadow = make_pg(d);
+    }
 
     std::vector<OptixProgramGroup> groups;
     for (int i = 0; i < RG_COUNT; i++)
         if (p.rg[i]) groups.push_back(p.rg[i]);
-    for (OptixProgramGroup pg : {p.ms_rad, p.ms_shadow, p.hg_rad, p.hg_shadow}) groups.push_back(pg);
+    for (OptixProgramGroup pg : {p.ms_rad, p.ms_shadow, p.hg_rad, p.hg_shadow})
+        if (pg) groups.push_back(pg);
     OptixPipelineLinkOptions plo = {};
     plo.maxTraceDepth = 1;
-    log_size = sizeof log;
-    r = optixPipelineCreate(g.optix, &pco, &plo, groups.data(), (unsigned)groups.size(), log, &log_size, &p.pipe);
+    char log[4096];
+    size_t log_size = sizeof log;
+    OptixResult r = optixPipelineCreate(g.optix, &pco, &plo, groups.data(), (unsigned)groups.size(), log, &log_size, &p.pipe);
     if (r != OPTIX_SUCCESS) fail("optixPipelineCreate: %s: %s", optixGetErrorName(r), log);
     if (getenv("HB_CUDA_DEBUG") && log_size > 1) fprintf(stderr, "hb: optix pipeline log:\n%s\n", log);
     if (getenv("HB_CUDA_DEBUG") && p.rg[RG_RENDER]) {
@@ -444,11 +500,14 @@ Pipeline &pipeline(unsigned variant, PipeKind kind = PK_WAVEFRONT) {
     }
     SbtRecord ms[2], hg[2];
     OX(optixSbtRecordPackHeader(p.ms_rad, &ms[0]));
-    OX(optixSbtRecordPackHeader(p.ms_shadow, &ms[1]));
     OX(optixSbtRecordPackHeader(p.hg_rad, &hg[0]));
-    OX(optixSbtRecordPackHeader(p.hg_shadow, &hg[1]));
-    upload(p.sbt_miss, ms, sizeof ms, g.stream);
-    upload(p.sbt_hit, hg, sizeof hg, g.stream);
+    if (p.ms_shadow) {
+        OX(optixSbtRecordPackHeader(p.ms_shadow, &ms[1]));
+        OX(optixSbtRecordPackHeader(p.hg_shadow, &hg[1]));
+    }
+    const size_t bytes = (p.ms_shadow ? 2 : 1) * sizeof(SbtRecord);
+    upload(p.sbt_miss, ms, bytes, g.stream);
+    upload(p.sbt_hit, hg, bytes, g.stream);
     CK(cu.cuStreamSynchronize(g.stream));
     p.ok = true;
     lap(kind == PK_MEGAKERNEL ? "pipeline mk" : kind == PK_GUIDES ? "pipeline guides" : "pipeline", variant & 15);
@@ -460,10 +519,10 @@ OptixShaderBindingTable sbt_for(Pipeline &p, Raygen rg) {
     sbt.raygenRecord = p.sbt_rg[rg].ptr;
     sbt.missRecordBase = p.sbt_miss.ptr;
     sbt.missRecordStrideInBytes = sizeof(SbtRecord);
-    sbt.missRecordCount = 2;
+    sbt.missRecordCount = p.ms_shadow ? 2 : 1;
     sbt.hitgroupRecordBase = p.sbt_hit.ptr;
     sbt.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
-    sbt.hitgroupRecordCount = 2;
+    sbt.hitgroupRecordCount = sbt.missRecordCount;
     return sbt;
 }
 
@@ -484,7 +543,9 @@ Globals::KMod &kmod(unsigned v) {
     const unsigned ki = (v & 8u) ? 8u : (v & 7u);
     Globals::KMod &k = g.kmods[ki];
     if (k.mod) return k;
-    const std::string &pk = g.kptx[ki];
+    // Only materialize the selected image. The driver can also accept PTX here,
+    // which needs a trailing NUL, unlike OptiX's size-delimited module input.
+    const std::string pk(g.kptx[ki]);
     if (pk.empty()) fail("no wavefront kernels for variant %u", v);
     Lap lap;
     // HB_WF_MAXREG caps the registers of the wavefront kernels at JIT time (occupancy vs. spills experiments).
@@ -546,9 +607,8 @@ void init_locked(const char *ptx_pt, size_t ptx_pt_len, const char *const *ptx_k
     OX(optixDeviceContextCreate(g.ctx, &o, &g.optix));
     lap("optix");
 
-    g.ptx_pt.assign(ptx_pt, ptx_pt_len);
-    for (int v = 0; v < 9; v++) g.kptx[v].assign(ptx_k[v], ptx_k_len[v]);
-    kmod(0);
+    g.ptx_pt = {ptx_pt, ptx_pt_len};
+    for (int v = 0; v < 9; v++) g.kptx[v] = {ptx_k[v], ptx_k_len[v]};
     CK(cu.cuDeviceGetAttribute(&g.sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, g.dev));
 
     upload(g.tab, tab, n_tab * sizeof(float), g.stream);
@@ -647,15 +707,19 @@ struct OptixWorkspace {
     }
 };
 
-void run_optix_denoiser(unsigned w, unsigned h, OptixWorkspace &work) {
+void ensure_optix_denoiser() {
     Denoiser &d = g.dn;
-    Lap lap;
     if (!d.den) {
         OptixDenoiserOptions o = {};
         o.guideAlbedo = 1;
         o.guideNormal = 1;
         OX(optixDenoiserCreate(g.optix, OPTIX_DENOISER_MODEL_KIND_AOV, &o, &d.den));
     }
+}
+
+void run_optix_denoiser(unsigned w, unsigned h, OptixWorkspace &work) {
+    Denoiser &d = g.dn;
+    Lap lap;
     if (d.w != w || d.h != h) {
         OptixDenoiserSizes sz = {};
         OX(optixDenoiserComputeMemoryResources(d.den, w, h, &sz));
@@ -843,8 +907,8 @@ int nbc_init(const char *ptx_pt, size_t ptx_pt_len, const char *const *ptx_kerne
 
 int nbc_set_extra_ptx(uint32_t kind, const char *ptx, size_t len) {
     std::lock_guard<std::mutex> lk(g.mu);
-    std::string &dst = kind == 2 ? g.ptx_mk : g.ptx_g;
-    dst.assign(ptx ? ptx : "", ptx ? len : 0);
+    auto &dst = kind == 2 ? g.ptx_mk : g.ptx_g;
+    dst = ptx ? std::string_view(ptx, len) : std::string_view{};
     return 0;
 }
 
@@ -1033,6 +1097,21 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
                            (rd->fc_ext ? 8u : 0u);
         bool wavefront = true;
         if (const char *e = getenv("HB_CUDA_WAVEFRONT")) wavefront = atoi(e) != 0;
+        // Compile just the independent OptiX module in parallel. Keep linking, SBT uploads
+        // and all CUDA stream work on this thread. Even on an early exit the future joins
+        // before g.mu is released, so another render cannot see a half-built module.
+        std::future<void> guide_task;
+        if (wavefront && rd->finalize && rd->guides && !pipeline_slot(variant, PK_GUIDES).module) {
+            try {
+                guide_task = std::async(std::launch::async, [variant] {
+                    Lap lap;
+                    pipeline_slot(variant, PK_GUIDES).module = compile_module(variant, PK_GUIDES);
+                    lap("guide module", variant);
+                });
+            } catch (const std::system_error &) {
+                // If no thread is available, pipeline() will compile it inline as usual.
+            }
+        }
         Pipeline &p = pipeline(variant, wavefront ? PK_WAVEFRONT : PK_MEGAKERNEL);
         Globals::KMod &km = kmod(variant);
 
@@ -1253,6 +1332,10 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
         }
         CK(cu.cuEventRecord(g.ev[1], st));
         CK(cu.cuEventRecord(g.ev[2], st));
+        // Create the model while the trace runs and the guide module finishes compiling.
+        // Keep setup and scratch reuse after the guide pass, in stream order.
+        const bool want_dn = rd->finalize && rd->denoiser == 1 && w >= 4 && h >= 4;
+        if (want_dn) ensure_optix_denoiser();
         if (rd->finalize && rd->guides) {
             NbLaunch G = L;
             G.P.sample_start = 0;
@@ -1262,6 +1345,7 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
             CUdeviceptr slot = g.launch.ptr + slots.size() * sizeof(NbLaunch);
             // A pageable source is staged by the driver before the call returns.
             CK(cu.cuMemcpyHtoDAsync(slot, &G, sizeof(NbLaunch), st));
+            if (guide_task.valid()) guide_task.get();
             Pipeline &pg = wavefront ? pipeline(variant, PK_GUIDES) : p;
             OptixShaderBindingTable gsbt = sbt_for(pg, RG_GUIDES);
             OX(optixLaunch(pg.pipe, st, slot, sizeof(NbLaunch), &gsbt, w, h, 1));
@@ -1272,7 +1356,6 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
         out->rgba_ok = 0;
         if (rd->finalize) {
             bool want_oidn = rd->denoiser == 2 && w >= 4 && h >= 4 && g.oidn.dev != nullptr;
-            bool want_dn = rd->denoiser == 1 && w >= 4 && h >= 4;
             unsigned disp = rd->display;
             if (disp == 2 && g.agx_n < 2) disp = 0;
             bool temporal = rd->temporal && disp && out->rgba;

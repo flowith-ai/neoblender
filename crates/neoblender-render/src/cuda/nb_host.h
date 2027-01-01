@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+// Module images (ptx_pt, each ptx_kernels[i] and the extra PTX below) must be immutable and valid
+// for the life of the process. The pointer and length arrays themselves are only read during this call.
 // Load the CUDA driver and OptiX, create the context and the static lookup tables. `ptx_pt` holds the OptiX
 // programs (nb_pt.cu), `ptx_kernels` the wavefront / resolve CUDA kernels (nb_wf.cu).
 // `ptx_kernels` / `ptx_kernels_len`: 9 modules (fatbin or PTX) of the wavefront kernels, 0..7 indexed by feature bits (1 alpha

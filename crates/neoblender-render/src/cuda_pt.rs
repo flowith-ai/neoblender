@@ -997,28 +997,15 @@ fn init() -> Result<String, String> {
                 .chain((0..32).map(move |_| path.next4()))
         })
         .collect();
-    // nvcc writes NUL-free PTX text; OptiX and the CUDA JIT want a terminating NUL in the string they parse.
-    let mut pt = PTX_PT.to_vec();
-    if !pt.is_empty() {
-        pt.push(0);
-    }
-    let pk: Vec<Vec<u8>> = PTX_KERNELS
-        .iter()
-        .map(|p| {
-            let mut v = p.to_vec();
-            if !v.is_empty() {
-                v.push(0);
-            }
-            v
-        })
-        .collect();
-    let pk_ptr: Vec<*const c_char> = pk.iter().map(|v| v.as_ptr() as *const c_char).collect();
-    let pk_len: Vec<usize> = pk.iter().map(|v| v.len().saturating_sub(1)).collect();
+    // The shim borrows the embedded images for the life of the process. Pass the
+    // static bytes directly, never pointers into temporary, growable buffers.
+    let pk_ptr = PTX_KERNELS.map(|p| p.as_ptr().cast::<c_char>());
+    let pk_len = PTX_KERNELS.map(<[u8]>::len);
     let mut err = [0u8; 2048];
     let r = unsafe {
         sys::nbc_init(
-            pt.as_ptr() as *const c_char,
-            pt.len().saturating_sub(1),
+            PTX_PT.as_ptr().cast(),
+            PTX_PT.len(),
             pk_ptr.as_ptr(),
             pk_len.as_ptr(),
             tab.as_ptr(),
@@ -1038,9 +1025,7 @@ fn init() -> Result<String, String> {
     }
     for (kind, ptx) in [(1u32, PTX_PT_G), (2, PTX_PT_MK)] {
         if !ptx.is_empty() {
-            let mut v = ptx.to_vec();
-            v.push(0);
-            unsafe { sys::nbc_set_extra_ptx(kind, v.as_ptr() as *const c_char, v.len()) };
+            unsafe { sys::nbc_set_extra_ptx(kind, ptx.as_ptr().cast(), ptx.len()) };
         }
     }
     let mut name = [0u8; 256];

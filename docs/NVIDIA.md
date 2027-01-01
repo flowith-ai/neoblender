@@ -88,8 +88,19 @@ Supported inputs include DSL, bpy and captured three.js scenes with image maps (
 roughness / metalness / emission / AO / normal / alpha, cutout and blend), camera background colour or image,
 source-light replay (ambient, camera-only emission, direct-only rough surfaces), depth fog and physical `thickness`.
 The capture features run in one extended kernel variant so the DSL kernels keep their register budget. The first
-render that needs a new OptiX pipeline variant compiles it once (about 0.25 s, plus about 1.3 s for the guide pass of
-scenes with glass or mirrors); OptiX caches the result on disk. The CUDA kernels include machine code for the available build targets.
+render of a variant loads just its CUDA kernels. OptiX caches compiled modules on disk. On a cache miss
+the wavefront renderer can compile the main and ideal-specular guide modules in parallel, with up to four
+workers per module. Only a final pass that needs these guides requests the extra module. Linking and GPU
+work stay on the render thread. A disk cache hit still requires creating the CUDA and OptiX contexts
+in a new process.
+
+To compare startup, build two CUDA-enabled CLI executables and run
+`python bench/nvidia_startup.py <reference> <candidate> --pairs 4` from the repository root. The script
+alternates launch order for five 1080p scenes at 12 samples. It primes private caches for each executable
+and uses a new temporary cache for every empty-cache launch. Each JSON line reports elapsed milliseconds
+from spawning the process through writing one PNG and exiting. The check fails on CPU fallback, missing
+OptiX denoising or any PNG byte difference across builds or cache states. This does not flush the OS file
+cache. Use `gpu_bench` for repeated renders in a single process.
 
 Local volumes and additional volume bounces require another backend. Unsupported visibility settings
 also fail the CUDA check. For moving emissive meshes the resident animation session now refreshes
