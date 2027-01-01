@@ -3,6 +3,9 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "macos", test))]
+mod diagnostics;
+
 pub(crate) fn is_blend(name: &str) -> bool {
     extension(Path::new(name), "blend")
 }
@@ -374,12 +377,11 @@ mod metal {
                 }
             }
         }
-        warnings.sort();
-        warnings.dedup();
+        diagnostics::order(&mut warnings);
         if crate::json_mode() {
             crate::report_field("warnings", json!(warnings));
         } else {
-            for note in warnings {
+            for note in diagnostics::summary(&warnings) {
                 eprintln!("render: {note}");
             }
         }
