@@ -37,6 +37,9 @@ struct Frame{
     // xyz = camera-visible background, w = filtered mist. The otherwise
     // constant emit.w stores the first camera sample's unfiltered depth.
     float4 skyMist;
+#if NB_EXTRA_PLANES
+    float4 passes[NB_EXTRA_PLANES];
+#endif
 #endif
 };
 #ifdef NB_REPLAY
@@ -587,7 +590,7 @@ __attribute__((noinline)) float3 transmit_scene(SceneAS as,thread const SceneBuf
 #endif
         if(hit.type==intersection_type::none)return vis;
         auto mesh=shape(b,hit);
-        if(!mesh.flags||(mesh.flags&4u))return 0.f;
+        if(!(mesh.flags&0xffffu)||(mesh.flags&4u))return 0.f;
         if(!(mesh.flags&8u)){
         NodeRay info={};info.flags=2u;info.transparent=j;
 #ifdef NB_REPLAY
@@ -1636,6 +1639,9 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
 #endif
 #if NB_CAMERA_PASSES
                 sum.skyMist+=weight*path.skyMist;
+#if NB_EXTRA_PLANES
+                for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=weight*path.passes[k];
+#endif
                 sum.emit.xyz+=weight*path.emit.xyz;
                 if(!batch.sample && !lane && !x && !y)sum.emit.w=path.emit.w;
 #else
@@ -1690,6 +1696,9 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
         sum.ao.w=float(batch.spp);
 #if NB_CAMERA_PASSES
         sum.skyMist*=factor;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]*=factor;
+#endif
 #else
         sum.emit.w=float(batch.spp);
 #endif
@@ -1763,6 +1772,9 @@ kernel void resolve_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[b
             sum.ao.xyz+=extra.ao.xyz;
 #if NB_CAMERA_PASSES
             sum.skyMist+=extra.skyMist;
+#if NB_EXTRA_PLANES
+            for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=extra.passes[k];
+#endif
 #endif
         }
         for(uint j=0;j<uint(extra.ao.w);j++){
@@ -1790,6 +1802,9 @@ kernel void fold_samples(device Frame *film [[buffer(0)]], constant uint &pixels
         sum.ao+=extra.ao;
 #if NB_CAMERA_PASSES
         sum.skyMist+=extra.skyMist;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=extra.passes[k];
+#endif
 #endif
     }
     film[index]=sum;
@@ -2196,6 +2211,51 @@ inline float2 instance_ao(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
     return visible/float(samples);
 }
 
+// A shader raycast asks for the nearest matching surface, independent
+// of the camera path being shaded. Map partitioned triangles back to
+// their original IDs before local filtering and smooth interpolation.
+inline float3 material_raycast(SceneAS as, thread const SceneBuffers &b, ProjectHit h,
+        thread const NodePoint &q,float3 p,float3 direction,float limit,uint mode){
+    float3 d=node_unit(direction);
+    if(is_zero(d)||!(limit>0.f))return 0.f;
+    float3 start=(mode&8u)?p:surface_offset(q.p,q.ng,d);
+    ray segment(start,d,0.f,limit);
+    intersection_params ip;
+    ip.force_opacity(forced_opacity::non_opaque);
+    intersection_query<triangle_data,instancing,curve_data> it;
+    it.reset(segment,as,63u,ip);
+    float nearest=INFINITY;
+    bool self=false;
+    float3 normal=0.f;
+    for(uint i=0;it.next();++i){
+        if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);return 0.f;}
+        if(it.get_candidate_intersection_type()!=intersection_type::triangle)continue;
+        uint2 key=source_ids(b,it.get_candidate_instance_id(),it.get_candidate_primitive_id());
+        if(!(mode&8u)&&key.x==h.instance_id&&key.y==h.primitive_id)continue;
+        if((mode&4u)&&!same_placement(b,h.instance_id,key.x))continue;
+        float t=it.get_candidate_triangle_distance();
+        if(t>=nearest)continue;
+        nearest=t;
+        if(mode&16u)self=same_placement(b,h.instance_id,key.x);
+        if((mode&3u)==2u){
+            ProjectPlacement inst=b.places[key.x];
+            uint k=b.mesh[uint(inst.mesh)].base+3u*key.y;
+            float2 uv=it.get_candidate_triangle_barycentric_coord();
+            float3 n=float3(b.corners[k].n)*(1.f-uv.x-uv.y)+float3(b.corners[k+1].n)*uv.x+float3(b.corners[k+2].n)*uv.y;
+            float3x3 model=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
+            normal=safe_normalize(covectors(model)*n);
+        }
+    }
+    if(!isfinite(nearest))return 0.f;
+    if(mode&16u)return self?1.f:0.f;
+    switch(mode&3u){
+        case 0u:return 1.f;
+        case 1u:return nearest;
+        case 2u:return normal;
+        default:return start+nearest*d;
+    }
+}
+
 // Resolve each query as its instruction executes. Reading compacted
 // registers at the end of the graph would use overwritten inputs.
 __attribute__((noinline)) device const float4 *eval_queries(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
@@ -2206,7 +2266,10 @@ __attribute__((noinline)) device const float4 *eval_queries(SceneAS as,thread co
     for(uint i=0;i<uint(g[11].x);i++){
         uint code=uint(op->x),mode=uint(op->y),len=uint(op->z),slot=uint(op->w);
         uint4 ids=uint4(op[1]);
-        if(code==37u){
+        if(code==53u){
+            float3 value=material_raycast(as,b,h,q,regs[ids.x].xyz,regs[ids.y].xyz,regs[ids.z].x,mode);
+            regs[slot]=float4(value,1);
+        }else if(code==37u){
             float radius=regs[ids.x].x;
             float3 normal=node_unit(regs[ids.y].xyz);
             if(is_zero(normal))normal=q.n;
@@ -2446,6 +2509,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #if NB_WAVE && !NB_OPTICAL_TREE
     if(stage){
         sum.skyMist=film[filmSlot].skyMist;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]=film[filmSlot].passes[k];
+#endif
         sum.emit.w=film[filmSlot].emit.w;
     }else
 #endif
@@ -2620,6 +2686,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #if NB_CAMERA_PASSES
         if(!stage){
             film[filmSlot].skyMist=sum.skyMist;
+#if NB_EXTRA_PLANES
+            for(uint k=0;k<NB_EXTRA_PLANES;k++)film[filmSlot].passes[k]=sum.passes[k];
+#endif
             film[filmSlot].emit.w=sum.emit.w;
         }
 #endif
@@ -2663,7 +2732,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 features[guideIndex]=current;
             }
 #endif
-            if(cam[5].w>0.f&&camera)alpha=1.f-avg3(tp);
+            if(cam[5].w>0.f&&camera)alpha-=avg3(tp);
             else L+=clipped(background,hitLimit);
             break;
         }
@@ -2793,6 +2862,18 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #endif
         float4 tr=0.f;
         if(mesh.flags&1u)tr=transparency(g,leaf,regs);
+#ifdef NB_HOLDOUT
+        // A Holdout closure punches through the film, even in front of
+        // an opaque world. Null transmission still reaches later layers.
+        if(camera){
+            float holdout=0.f;
+            for(uint j=0;j<uint(g[11].y);++j){
+                device const float4 *l=leaf+8*j;
+                if(uint(l[0].x)==10u)holdout+=regs[uint(l[1].x)].x;
+            }
+            alpha-=avg3(tp)*saturate(holdout);
+        }
+#endif
 #ifdef NB_CAMERA_DEPTH
         // As in film_write_data_passes(), a surface writes its depth first.
         // Below the cutoff this write is provisional. Only an actual camera
@@ -2808,7 +2889,18 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             float3 delta=p-cam[0].xyz;
             float mist=saturate((length(delta)-cam[12].x)*cam[12].y);
             mist=cam[12].z==2.f?mist*mist:cam[12].z==.5f?sqrt(mist):mist;
-            sum.skyMist.w-=avg3(tp*saturate(1.f-tr.xyz))*(1.f-mist);
+            float opacity=avg3(tp*saturate(1.f-tr.xyz));
+            sum.skyMist.w-=opacity*(1.f-mist);
+#if NB_MATTES
+            // Resolve the compositor's actual ID selections before filtering.
+            // Coverage follows null transmission through overlapping surfaces.
+            for(uint m=0;m<NB_MATTES;m++){
+                if(mesh.flags&(1u<<(16u+m)))sum.passes[m/4][m%4]+=opacity;
+            }
+#endif
+#if NB_NORMAL_PASS
+            sum.passes[NB_EXTRA_PLANES-1].xyz+=opacity*n;
+#endif
             if(!sid && sum.emit.w==1.e10f)sum.emit.w=dot(delta,cam[1].xyz);
         }
 #endif
