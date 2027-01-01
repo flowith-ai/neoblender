@@ -20,6 +20,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+mod daemon;
+
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
@@ -633,13 +636,13 @@ fn normalize_socket_path(path: PathBuf) -> PathBuf {
     path
 }
 
-fn default_socket_path() -> PathBuf {
+fn explicit_socket_path() -> Option<PathBuf> {
     if let Ok(sock) = env::var("NEOBLENDER_BLENDER_SOCKET").or_else(|_| env::var("HYPERBLEND_BLENDER_SOCKET")) {
         if !sock.is_empty() {
-            return normalize_socket_path(PathBuf::from(sock));
+            return Some(normalize_socket_path(PathBuf::from(sock)));
         }
     }
-    normalize_socket_path(env::temp_dir().join("neoblender_blender_daemon.sock"))
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -649,7 +652,9 @@ fn default_socket_path() -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct BlenderBridge {
     output: BlenderOutput,
+    /// Endpoint at discovery time. Managed requests refresh this for long-lived clients.
     pub socket_path: PathBuf,
+    managed: bool,
     pub blender_bin: PathBuf,
     pub bridge_dir: PathBuf,
     is_bpy_python: bool,
@@ -781,9 +786,20 @@ impl BlenderBridge {
     pub fn discover(bridge_dir: Option<PathBuf>) -> Result<Self, String> {
         let bridge_dir = find_bridge_dir(bridge_dir)?;
         let (blender_bin, is_bpy_python) = find_blender_runtime(&bridge_dir)?;
-        let socket_path = default_socket_path();
+        let explicit = explicit_socket_path();
+        let managed = cfg!(unix) && explicit.is_none() && bridge_mode() != "oneshot";
+        #[cfg(unix)]
+        let explicit = if managed {
+            Some(
+                daemon::socket_path(&bridge_dir, &blender_bin, is_bpy_python)
+                    .map_err(|e| format!("Cannot identify Blender worker: {e}"))?,
+            )
+        } else {
+            explicit
+        };
         Ok(Self {
-            socket_path,
+            managed,
+            socket_path: explicit.unwrap_or_else(|| env::temp_dir().join("neoblender_blender_daemon.sock")),
             blender_bin,
             bridge_dir,
             is_bpy_python,
@@ -800,7 +816,23 @@ impl BlenderBridge {
     /// Override the Unix socket path (useful for isolated daemon instances or tests).
     pub fn with_socket_path(mut self, socket_path: PathBuf) -> Self {
         self.socket_path = normalize_socket_path(socket_path);
+        self.managed = false;
         self
+    }
+
+    // MCP retains a bridge across calls. Re-resolve even if ensure_running was called only once.
+    fn current(&self) -> Result<std::borrow::Cow<'_, Self>, String> {
+        #[cfg(unix)]
+        if self.managed {
+            let path = daemon::socket_path(&self.bridge_dir, &self.blender_bin, self.is_bpy_python)
+                .map_err(|e| format!("Cannot identify Blender worker: {e}"))?;
+            if path != self.socket_path {
+                let mut bridge = self.clone();
+                bridge.socket_path = path;
+                return Ok(std::borrow::Cow::Owned(bridge));
+            }
+        }
+        Ok(std::borrow::Cow::Borrowed(self))
     }
 
     /// Returns true if using a standalone `bpy` Python interpreter rather than the Blender CLI.
@@ -818,6 +850,10 @@ impl BlenderBridge {
     /// Ensure Blender can serve requests: the persistent headless daemon on `socket_path`, or (when that
     /// cannot start and `NEOBLENDER_BLENDER_MODE` is not `daemon`) one Blender process per request.
     pub fn ensure_running(&self) -> Result<(), String> {
+        self.current()?.ensure_current()
+    }
+
+    fn ensure_current(&self) -> Result<(), String> {
         if self.is_oneshot() {
             return Ok(());
         }
@@ -866,17 +902,13 @@ impl BlenderBridge {
                 self.socket_path.display()
             ));
         }
-        if self.ping().is_ok() {
+        #[cfg(unix)]
+        let Some(_lock) = self
+            .startup_lock()
+            .map_err(|e| format!("Cannot start Blender worker on {}: {e}", self.socket_path.display()))?
+        else {
             return Ok(Ok(()));
-        }
-
-        // Remove stale socket if left behind by a crashed process
-        if self.socket_path.exists() {
-            let _ = fs::remove_file(&self.socket_path);
-        }
-        if let Some(parent) = self.socket_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        };
 
         let worker_py = self.bridge_dir.join("worker.py");
         if !worker_py.is_file() {
@@ -907,6 +939,9 @@ impl BlenderBridge {
                 .arg(&self.socket_path);
         }
 
+        if self.managed {
+            cmd.arg("--worker-id").arg(self.socket_path.file_stem().unwrap());
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
@@ -939,7 +974,14 @@ impl BlenderBridge {
                     self.blender_bin.display(), log_path.display()
                 ));
             }
-            if self.socket_path.exists() && self.ping().is_ok() {
+            // The worker can already be busy serving another caller. Waiting for
+            // ping here could time out and kill an in-flight export.
+            #[cfg(unix)]
+            if self.listening().unwrap_or(false) {
+                // Long-lived library/MCP callers must also reap an idle worker.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 return Ok(Ok(()));
             }
             std::thread::sleep(Duration::from_millis(80));
@@ -959,10 +1001,10 @@ impl BlenderBridge {
 
     /// Ping the persistent daemon and retrieve Blender/GPU/scene telemetry.
     pub fn ping(&self) -> Result<BlenderInfo, String> {
-        let val = if self.is_oneshot() {
+        let val = if self.is_oneshot() || bridge_mode() == "oneshot" {
             self.rpc_oneshot("ping", json!({}), Duration::from_secs(120))?
         } else {
-            self.rpc_once("ping", json!({}), Duration::from_secs(5))?
+            self.current()?.rpc_once("ping", json!({}), Duration::from_secs(5))?
         };
         serde_json::from_value(val).map_err(|e| format!("Failed to deserialize BlenderInfo from ping: {e}"))
     }
@@ -1102,16 +1144,20 @@ impl BlenderBridge {
 
     /// Cleanly shut down the persistent Blender daemon and wait for the socket to close.
     pub fn shutdown(&self) -> Result<(), String> {
-        if self.is_oneshot() || !self.socket_path.exists() {
+        let bridge = self.current()?;
+        if bridge.is_oneshot() || bridge_mode() == "oneshot" || !bridge.socket_path.exists() {
             return Ok(());
         }
-        let _ = self.rpc_once("shutdown", json!({}), Duration::from_secs(5));
+        bridge.rpc_once("shutdown", json!({}), Duration::from_secs(5))?;
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && self.socket_path.exists() {
+        while Instant::now() < deadline && bridge.socket_path.exists() {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if self.socket_path.exists() {
-            let _ = fs::remove_file(&self.socket_path);
+        if bridge.socket_path.exists() {
+            return Err(format!(
+                "Blender socket still present: {}",
+                bridge.socket_path.display()
+            ));
         }
         Ok(())
     }
@@ -1124,20 +1170,21 @@ impl BlenderBridge {
         if self.is_oneshot() {
             return self.rpc_oneshot(method, params, timeout);
         }
-        if self.socket_path.exists() {
-            match self.rpc_once(method, params.clone(), timeout) {
+        let bridge = self.current()?;
+        if bridge_mode() != "oneshot" && bridge.socket_path.exists() {
+            match bridge.rpc_once(method, params.clone(), timeout) {
                 Ok(v) => return Ok(v),
                 Err(err) if err.starts_with("CONNECT_ERR:") => {
-                    // Stale or stopped daemon; fall through to ensure_running
+                    // Only retry before sending the actual request.
                 }
                 Err(err) => return Err(err),
             }
         }
-        self.ensure_running()?;
-        if self.is_oneshot() {
-            return self.rpc_oneshot(method, params, timeout);
+        bridge.ensure_current()?;
+        if bridge.is_oneshot() {
+            return bridge.rpc_oneshot(method, params, timeout);
         }
-        self.rpc_once(method, params, timeout)
+        bridge.rpc_once(method, params, timeout)
     }
 
     /// Run one request in its own Blender process (`worker.py --oneshot REQ RESP`): no socket, no resident
@@ -1274,6 +1321,10 @@ impl BlenderBridge {
 
     #[cfg(unix)]
     fn rpc_once(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        if self.managed {
+            self.prepare_parent()
+                .map_err(|e| format!("Cannot access Blender worker directory: {e}"))?;
+        }
         let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
             format!(
                 "CONNECT_ERR: Failed to connect to Blender daemon socket {}: {e}",
@@ -1283,6 +1334,20 @@ impl BlenderBridge {
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
+        if self.managed {
+            // Negotiate on the very connection that will carry the job. An idle exit
+            // racing connect is retryable here, but never after the job was sent.
+            let hello = Self::exchange(&mut stream, "hello", json!({}))
+                .map_err(|e| format!("CONNECT_ERR: Blender handshake failed: {e}"))?;
+            if hello["worker_id"].as_str() != self.socket_path.file_stem().and_then(|s| s.to_str()) {
+                return Err("Blender worker identity mismatch".into());
+            }
+        }
+        Self::exchange(&mut stream, method, params)
+    }
+
+    #[cfg(unix)]
+    fn exchange(stream: &mut UnixStream, method: &str, params: Value) -> Result<Value, String> {
         let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
         let req = json!({
             "id": id,
@@ -1855,6 +1920,7 @@ mod tests {
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(dir.join("worker.py"), "").unwrap();
         let bridge = BlenderBridge {
+            managed: false,
             socket_path: dir.join("s.sock"),
             blender_bin: exe,
             bridge_dir: dir.clone(),

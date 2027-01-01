@@ -1,6 +1,7 @@
 """Optional, logged idle-listener check for Mac benchmarks."""
 from pathlib import Path
 import json
+import re
 import subprocess
 import time
 
@@ -26,7 +27,9 @@ class IdleBridge:
                 return False
             path = command.rstrip().split(signature, 1)[1]
             if Path(path).name != 'neoblender_blender_daemon.sock':
-                return False
+                path, _, identity = path.rpartition(' --worker-id ')
+                if not re.fullmatch(r'[0-9a-f]{16}', identity) or Path(path).name != identity + '.sock':
+                    return False
             entries = subprocess.check_output(
                 ['/usr/sbin/lsof', '-nP', '-a', '-p', pid, '-U', '-Fpn'],
                 stderr=subprocess.DEVNULL, text=True, timeout=2).splitlines()

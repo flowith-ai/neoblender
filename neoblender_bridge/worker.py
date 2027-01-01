@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import io
 import json
 import math
@@ -40,13 +41,27 @@ if _BRIDGE_DIR not in sys.path:
 import bpy
 import mathutils
 
-import compiler
-import inspector
+
+def _load_source(name: str):
+    # An equal-size edit within a timestamp tick can leave a valid-looking
+    # .pyc even in a fresh worker. -B alone would still read it. Compile only
+    # these two modules from source, keeping normal caching for e.g. NumPy.
+    path = os.path.join(_BRIDGE_DIR, name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    with open(path, "rb") as source:
+        exec(compile(source.read(), path, "exec"), module.__dict__)
+    return module
+
+
+compiler = _load_source("compiler")
+inspector = _load_source("inspector")
 
 
 _START_TIME = time.monotonic()
 _SHOULD_STOP = False
-_SOCKET_PATH = ""
+_WORKER_ID = None
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -70,6 +85,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Serve exactly one JSON-RPC request read from a file, write the response file and exit "
         "(no socket; used where sandboxes forbid local sockets or a resident daemon)",
     )
+    parser.add_argument("--worker-id", help="Identity of an automatically managed worker")
     return parser.parse_args(cli_args)
 
 
@@ -391,6 +407,7 @@ def _handle_shutdown(_params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 _HANDLERS = {
+    "hello": lambda _: {"worker_id": _WORKER_ID},
     "ping": _handle_ping,
     "compile_scene": _handle_compile_scene,
     "render_still": _handle_render_still,
@@ -424,81 +441,96 @@ def _dispatch(raw_line: str) -> Dict[str, Any]:
         }
 
 
-def _cleanup_socket() -> None:
-    if _SOCKET_PATH and os.path.exists(_SOCKET_PATH):
-        try:
-            os.unlink(_SOCKET_PATH)
-        except OSError:
-            pass
-
-
 def _signal_handler(_signum: int, _frame: Any) -> None:
     global _SHOULD_STOP
     _SHOULD_STOP = True
 
 
-def serve(socket_path: str) -> None:
-    global _SOCKET_PATH, _SHOULD_STOP
-    _SOCKET_PATH = os.path.abspath(socket_path)
-    parent = os.path.dirname(_SOCKET_PATH)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    _cleanup_socket()
+def _serve_connection(conn: socket.socket) -> None:
+    with conn.makefile("r", encoding="utf-8") as reader:
+        for line in reader:
+            if not line.strip():
+                continue
+            resp = _dispatch(line)
+            conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode())
+            if _SHOULD_STOP:
+                break
 
+
+def _idle_seconds() -> int:
+    try:
+        seconds = int(os.environ.get("NEOBLENDER_BLENDER_IDLE", "600"))
+        if seconds > 0:
+            return seconds
+    except ValueError:
+        pass
+    return 600
+
+
+def _runtime_stamp():
+    # A launcher script or venv interpreter can stay put across Blender/bpy
+    # upgrades. Check what this process actually loaded between requests.
+    stamp = []
+    for path in (getattr(bpy.app, "binary_path", None), getattr(bpy, "__file__", None)):
+        if path:
+            try:
+                st = os.stat(path)
+                stamp.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            except OSError:
+                stamp.append(None)
+    return stamp
+
+
+def serve(socket_path: str, worker_id: Optional[str] = None) -> None:
+    global _WORKER_ID
+    _WORKER_ID = worker_id
+    idle = _idle_seconds() if worker_id else None
+    runtime = _runtime_stamp() if worker_id else None
+    path = os.path.abspath(socket_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
 
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(_SOCKET_PATH)
-    server.listen(16)
-    server.settimeout(0.5)
-
-    sys.stderr.write(
-        f"[neoblender-blender] Blender {bpy.app.version_string} daemon listening on {_SOCKET_PATH} (pid={os.getpid()})\n"
-    )
-    sys.stderr.flush()
-
-    try:
-        while not _SHOULD_STOP:
-            try:
-                conn, _ = server.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                if _SHOULD_STOP:
-                    break
-                raise
-
-            with conn:
-                rfile = conn.makefile("r", encoding="utf-8", buffering=1024 * 1024)
-                wfile = conn.makefile("w", encoding="utf-8", buffering=1024 * 1024)
-                try:
-                    for line in rfile:
-                        stripped = line.strip()
-                        if not stripped:
-                            continue
-                        resp = _dispatch(stripped)
-                        wfile.write(json.dumps(resp, separators=(",", ":")) + "\n")
-                        wfile.flush()
-                        if _SHOULD_STOP:
-                            break
-                finally:
-                    try:
-                        wfile.close()
-                    except Exception:
-                        pass
-                    try:
-                        rfile.close()
-                    except Exception:
-                        pass
-    finally:
+    # The launcher removes refused sockets under its startup lock. Never unlink
+    # on entry: another worker may already own this name.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(path)
+        bound = os.lstat(path)
         try:
-            server.close()
-        except Exception:
-            pass
-        _cleanup_socket()
-        sys.stderr.write("[neoblender-blender] daemon exited cleanly\n")
-        sys.stderr.flush()
+            server.listen(16)
+            server.settimeout(0.5)
+            print(f"[neoblender-blender] Blender {bpy.app.version_string} daemon listening on {path} "
+                  f"(pid={os.getpid()})", file=sys.stderr, flush=True)
+            last = time.monotonic()
+            while not _SHOULD_STOP:
+                try:
+                    conn, _ = server.accept()
+                except socket.timeout:
+                    if idle and time.monotonic() - last >= idle:
+                        break
+                    continue
+
+                if idle and _runtime_stamp() != runtime:
+                    # Close the listener before dropping the handshake. The
+                    # client can safely reconnect since no job has arrived.
+                    server.close()
+                    conn.close()
+                    break
+                with conn:
+                    if idle:
+                        conn.settimeout(min(idle, 30))
+                    try:
+                        _serve_connection(conn)
+                    except (ConnectionError, socket.timeout):
+                        # A disconnected caller must not take down a busy queue.
+                        pass
+                # Count idle time from completion, never from the start of a job.
+                last = time.monotonic()
+        finally:
+            with contextlib.suppress(OSError):
+                if os.path.samestat(bound, os.lstat(path)):
+                    os.unlink(path)
+            print("[neoblender-blender] daemon exited cleanly", file=sys.stderr, flush=True)
 
 
 def serve_oneshot(request_path: str, response_path: str) -> None:
@@ -516,7 +548,7 @@ def main() -> None:
     if args.oneshot:
         serve_oneshot(args.oneshot[0], args.oneshot[1])
     else:
-        serve(args.socket)
+        serve(args.socket, args.worker_id)
 
 
 if __name__ == "__main__":
