@@ -5,6 +5,8 @@ thread_local! {
     static STOP: Cell<usize> = const { Cell::new(0) };
     #[cfg(target_os = "macos")]
     static FAIL: Cell<Option<usize>> = const { Cell::new(None) };
+    #[cfg(target_os = "macos")]
+    static INTERRUPT: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn stop_at_commit(done: usize) -> Result<(), String> {
@@ -17,6 +19,18 @@ pub fn stop_at_commit(done: usize) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub fn inject_at_frame(i: usize) {
+    if INTERRUPT.get() {
+        crate::metal_pt::movie::FAULTS.with(|f| {
+            let mut queue = f.borrow_mut();
+            assert!(queue.is_empty(), "previous timeline frame missed the injection");
+            *queue = match i {
+                1 => vec![3],
+                2 => vec![5, 2, 2],
+                3 => vec![7, 0],
+                _ => Vec::new(),
+            };
+        });
+    }
     if FAIL.get() == Some(i) {
         FAIL.set(None);
         // Exhaust the row budget on this frame alone.
@@ -89,6 +103,17 @@ look(grain=.14)"#,
     };
     render(0, true).unwrap();
     let before = decode();
+    #[cfg(target_os = "macos")]
+    if gpu && !fail && shutter > 0. {
+        // Consecutive changes of geometry, seed phase and history, with
+        // interruptions on different portions of each shutter.
+        INTERRUPT.set(true);
+        let recovered = render(0, false).unwrap();
+        INTERRUPT.set(false);
+        assert!(recovered.fallback_frames.is_empty());
+        assert_eq!(recovered.cpu_frames, 0);
+        assert!(decode() == before, "consecutive interrupted exposures changed pixels");
+    }
     let error = render(4, true).unwrap_err();
     assert!(error.contains("simulated stop"), "{error}");
     assert!(decode() == before, "incomplete film replaced published output");
@@ -100,6 +125,7 @@ look(grain=.14)"#,
         assert_eq!(stats.fallback_frames, [23]);
         assert_eq!(stats.cpu_frames, 1);
         assert!(stats.used_gpu);
+        assert_eq!(stats.denoiser, "metal-nn");
     } else {
         assert!(stats.fallback_frames.is_empty());
     }

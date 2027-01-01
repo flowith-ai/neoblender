@@ -33,7 +33,7 @@ pub fn estimate_timeline(
     let count = u64::from(*range.frames.end() - first) + 1;
     let device = sampling.device(device);
     let gpu = device.resolve() != RenderDevice::Cpu && crate::pathtracer::gpu_backend_available();
-    let scale = ((width as f64 * height as f64) / if gpu { 1_500_000. } else { 160_000. })
+    let scale = ((width as f64 * height as f64) / if gpu { 960_000. } else { 160_000. })
         .sqrt()
         .max(1.);
     let w = ((width as f64 / scale) as u32).max(1);
@@ -54,13 +54,16 @@ pub fn estimate_timeline(
             .gpu_session_error
             .unwrap_or_else(|| "no GPU for movie estimate".into()));
     }
-    let n = count.div_ceil(5).min(if gpu { 7 } else { 3 });
+    let n = count.div_ceil(4).min(if gpu { 13 } else { 3 });
+    // Spread measurements of the same pose over different passes, so a
+    // momentary clock change or a busy desktop cannot distort an entire shot.
+    let passes = if gpu && count >= 24 && samples >= 8 { 3 } else { 1 };
     let mut elapsed = Vec::new();
     // Discard a cold launch before estimating the cost profile. The measured
     // locations include both ends so that a late zoom changes the forecast.
     let warm = u64::from(n > 1);
-    for j in 0..n + warm {
-        let bin = j.saturating_sub(warm);
+    for j in 0..n * passes + warm {
+        let bin = j.saturating_sub(warm) % n;
         let t = first as f64 + (bin * (count - 1) / (n - 1).max(1)) as f64;
         let frame = eval(t);
         let timer = Instant::now();
@@ -89,9 +92,21 @@ pub fn estimate_timeline(
             elapsed.push(timer.elapsed().as_secs_f64().max(1e-6) * work);
         }
     }
+    let costs = if passes == 3 {
+        let n = n as usize;
+        (0..n)
+            .map(|i| {
+                let mut group = [elapsed[i], elapsed[n + i], elapsed[2 * n + i]];
+                group.sort_by(f64::total_cmp);
+                group[1]
+            })
+            .collect()
+    } else {
+        elapsed
+    };
     Ok(Estimate {
         count: count as usize,
-        costs: elapsed,
+        costs,
     })
 }
 
@@ -161,7 +176,7 @@ impl Progress {
             eprintln!(
                 "{}",
                 serde_json::json!({"event":"video_start","total":count,"resumed":resumed,
-                "first_frame":first,"eta_seconds":seconds})
+                "first_frame":first,"eta_seconds":seconds,"probe_seconds":estimate.costs})
             );
         } else {
             eprintln!("Movie {count} frames · {resumed} resumed · estimated {seconds:.1}s remaining");

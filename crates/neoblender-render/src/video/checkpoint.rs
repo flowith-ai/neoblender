@@ -104,15 +104,19 @@ impl Checkpoint {
         file.try_lock()
             .map_err(|e| io::Error::other(format!("lock {}: {e}", path.display())))?;
         let header = [MAGIC.as_slice(), &key.to_le_bytes()].concat();
-        if created {
-            file.write_all(&header)?;
-            file.sync_data()?;
-        } else {
-            let mut actual = [0u8; HEADER as usize];
-            file.read_exact(&mut actual)?;
-            if actual != header.as_slice() {
+        // A crash immediately after exclusive creation can leave no bytes or
+        // just a prefix. Only complete our own header, never replace another.
+        if !created {
+            let mut actual = Vec::with_capacity(HEADER as usize);
+            (&mut file).take(HEADER).read_to_end(&mut actual)?;
+            if !header.starts_with(&actual) {
                 return Err(io::Error::other("invalid movie checkpoint header"));
             }
+        }
+        let written = file.stream_position()? as usize;
+        if written < header.len() {
+            file.write_all(&header[written..])?;
+            file.sync_data()?;
         }
         // 3 RGB float planes + Z and a camera/lens header per history.
         let slot = if temporal {
@@ -145,7 +149,7 @@ impl Checkpoint {
     fn recover(&mut self, count: usize) -> io::Result<()> {
         let end = self.file.metadata()?.len();
         let mut buf = vec![0; self.bytes];
-        let mut latest = (0, 0);
+        let mut states = [(0, 0); 2];
         for i in 0..count {
             if self.offset(i + 1) > end {
                 break;
@@ -161,26 +165,35 @@ impl Checkpoint {
             if crc32fast::hash(&buf) != word(4) {
                 break;
             }
-            latest = (word(8) as usize, word(12));
+            states[i % 2] = (word(8) as usize, word(12));
             if word(16) != 0 {
                 self.fallback.push(i);
             }
             self.times.push(f64::from_le_bytes(record[20..28].try_into().unwrap()));
             self.done += 1;
         }
-        if self.done != 0 && self.done < count && latest.0 > 0 {
-            self.history.resize(latest.0, 0);
-            self.file.seek(SeekFrom::Start(self.state(self.done - 1)))?;
-            self.file.read_exact(&mut self.history)?;
-            if crc32fast::hash(&self.history) != latest.1 {
-                // Corruption older than the previous commit: never mix a
-                // valid prefix with history from a different point in time.
-                eprintln!("nb: invalid movie history, rebuilding the film");
-                self.done = 0;
-                self.history.clear();
-                self.fallback.clear();
-                self.times.clear();
+        if self.done < count {
+            // If the newest state tore, the other slot can still anchor the
+            // previous commit. Older frames no longer have their own state.
+            let latest = self.done;
+            self.done = 0;
+            for i in (0..latest).rev().take(2) {
+                let (length, checksum) = states[i % 2];
+                self.history.resize(length, 0);
+                if length != 0 {
+                    self.file.seek(SeekFrom::Start(self.state(i)))?;
+                    self.file.read_exact(&mut self.history)?;
+                    if crc32fast::hash(&self.history) != checksum {
+                        eprintln!("nb: invalid movie history at offset {i}, checking previous commit");
+                        self.history.clear();
+                        continue;
+                    }
+                }
+                self.done = i + 1;
+                break;
             }
+            self.times.truncate(self.done);
+            self.fallback.retain(|&i| i < self.done);
         }
         if self.offset(self.done) < end {
             self.file.set_len(self.offset(self.done))?;
@@ -257,6 +270,10 @@ mod tests {
         drop(log);
         let other = open(2);
         assert_eq!(other.done, 0);
+        other.file.set_len(5).unwrap();
+        drop(other);
+        let other = open(2);
+        assert_eq!(other.done, 0);
         other.finish();
         let mut log = open(1);
         assert_eq!(log.done, 2);
@@ -272,8 +289,17 @@ mod tests {
         log.file.seek(SeekFrom::End(-1)).unwrap();
         log.file.write_all(&[0]).unwrap();
         drop(log);
+        let mut log = open(1);
+        assert_eq!(log.done, 2);
+        log.history = vec![6; 23];
+        log.commit(&[4; 8], true, 5.).unwrap();
+        log.file.seek(SeekFrom::Start(log.state(2))).unwrap();
+        log.file.write_all(&[0]).unwrap();
+        drop(log);
         let log = open(1);
         assert_eq!(log.done, 2);
+        assert_eq!(log.fallback, [1]);
+        assert_eq!(log.history, [8; 23]);
         log.finish();
         fs::remove_dir(dir).unwrap();
     }

@@ -8,6 +8,7 @@ pub(super) struct Film {
     saved: Vec<u8>,
     cap: usize,
     row: usize,
+    pressure: crate::metal_budget::Pressure,
 }
 
 impl Film {
@@ -16,7 +17,16 @@ impl Film {
         self.row = 0;
     }
 
-    pub fn band(&self, height: usize) -> (usize, usize) {
+    pub fn band(&mut self, params: &Params, wave: bool) -> (usize, usize) {
+        // Keep even a first, uncalibrated command bounded. Divide into
+        // roughly equal strips instead of leaving one tiny tail per pass.
+        const PATHS: usize = 1 << 20;
+        let height = params.height as usize;
+        let per_row = params.width as usize * params.sample_count as usize;
+        let align = if wave { 8 } else { 1 };
+        let limit = ((PATHS / per_row) / align).max(1) * align;
+        let bands = height.div_ceil(limit);
+        self.cap = self.cap.min(height.div_ceil(bands).div_ceil(align) * align);
         (self.row, self.cap.min(height - self.row))
     }
 
@@ -100,6 +110,16 @@ impl Film {
             );
             return Ok(false);
         }
+        // Timing only influences future work. A valid film is not invalidated
+        // by unavailable driver timestamps or a temporarily busy desktop.
+        if rows == self.cap
+            && self
+                .pressure
+                .observe([cb.GPUStartTime(), cb.GPUEndTime()], crate::metal_budget::LIMIT_MS)
+                .unwrap_or(false)
+        {
+            self.reduce(rows, if wave { 8 } else { 1 });
+        }
         commands.push(cb);
         self.row += rows;
         if self.row < height {
@@ -144,6 +164,10 @@ fn inject(
 // vertices and camera from the matching timeline, never deserialize pointers,
 // shader constants or acceleration structures.
 impl GpuAnimSession {
+    pub(crate) fn inherit_movie_profile(&mut self, previous: &GpuAnimProfile) {
+        self.profile.add(previous);
+    }
+
     pub(crate) fn save_radiance(&self, out: &mut Vec<u8>) -> Result<(), String> {
         let Some(hist) = &self.history else { return Ok(()) };
         let bytes = hist.cap * 16;

@@ -1091,13 +1091,17 @@ fn render_clip(
             .map_err(|e| format!("open movie checkpoint: {e}"))?;
             resumed = log.done;
             times = std::mem::take(&mut log.times);
+            for &i in &log.fallback {
+                times[i] = 0.; // Do not price future GPU frames at the CPU's speed.
+            }
             previous_fallbacks = log.fallback.iter().map(|&i| first + i as u32).collect();
             checkpoint = Some(log);
         } else {
             eprintln!("nb: frame checkpoints unavailable for this video backend/history mode");
         }
-        let estimate = if resumed != 0 {
-            Estimate::flat(input.count, progress::rate(&times).unwrap_or_default())
+        let observed: Vec<_> = times.iter().copied().filter(|&s| s > 0.).collect();
+        let estimate = if !observed.is_empty() || resumed == input.count {
+            Estimate::flat(input.count, progress::rate(&observed).unwrap_or_default())
         } else {
             let range = VideoRange::from(first..=first.saturating_add((input.count - 1) as u32));
             match estimate_timeline(scene, &range, width, height, mode, vopts, device, sampling) {
@@ -1380,6 +1384,7 @@ fn render_clip(
                 } else {
                     None
                 };
+                let mut after_fallback = None;
                 if let Some(log) = &mut checkpoint {
                     for i in 0..resumed {
                         let frame = log
@@ -1483,12 +1488,19 @@ fn render_clip(
                                 sample_index,
                                 pipeline,
                             ) {
-                                Ok(pending) => pending,
+                                Ok(pending) => {
+                                    // A successful native frame supersedes the previous CPU filter.
+                                    if let Some(denoiser) = after_fallback.take() {
+                                        renderer.stats.denoiser = denoiser;
+                                    }
+                                    pending
+                                }
                                 Err(error) if failover => {
                                     // Discard the failed session: its AS, sample buffers or
                                     // display history may have been only partially written.
                                     let number = fr.frame as u32;
                                     eprintln!("nb: GPU video frame {number} failed ({error}), CPU for this frame only");
+                                    after_fallback.get_or_insert(renderer.stats.denoiser);
                                     renderer.switch_shutter_to_cpu(i);
                                     let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
                                     let image = renderer.trace_exposure(
@@ -1499,8 +1511,16 @@ fn render_clip(
                                     );
                                     renderer.stats.fallback_frames.push(number);
                                     fallback = true;
+                                    // Free the failed session before allocating another full
+                                    // scene. Carry counters, never its render state.
+                                    #[cfg(target_os = "macos")]
+                                    let previous = renderer.gpu.take().map(|g| g.profile());
                                     let stats = std::mem::take(&mut renderer.stats);
                                     renderer = make_renderer();
+                                    #[cfg(target_os = "macos")]
+                                    if let (Some(gpu), Some(profile)) = (&mut renderer.gpu, previous) {
+                                        gpu.inherit_movie_profile(&profile);
+                                    }
                                     renderer.stats = stats;
                                     image
                                 }

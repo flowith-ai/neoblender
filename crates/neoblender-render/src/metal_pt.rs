@@ -10974,7 +10974,7 @@ impl GpuAnimSession {
                 params.sample_start = sample_start + step.start;
                 params.sample_count = step.samples;
                 let rows = if recover {
-                    let (row, rows) = self.movie_film.band(h as usize);
+                    let (row, rows) = self.movie_film.band(&params, true);
                     params.replay_offset = row as u32;
                     rows
                 } else if step.live == 0 {
@@ -11264,7 +11264,7 @@ impl GpuAnimSession {
                 let limit = if anim_adaptive > 0. { 4 } else { pass1_spp };
                 params.sample_count = (pass1_spp - done).min(animation_batch_limit(paced, anim_adaptive > 0., limit));
                 let (row, rows) = if recover {
-                    self.movie_film.band(h as usize)
+                    self.movie_film.band(&params, false)
                 } else {
                     (0, h as usize)
                 };

@@ -21,11 +21,16 @@ neoblender render scene.json --mp4 clip.mp4 --mp4-pathtrace -W 1280 -H 720 -s 32
   `done` counts delivered frames, including the restored prefix. The ETA
   covers the remaining frames, excluding final encoder flush. It uses the
   measured cost across the shot, calibrated by recent frame intervals.
+  Longer GPU clips use the median of three passes at each probe location.
+  The start event includes these per-frame estimates in `probe_seconds`.
+  The forecast excludes isolated CPU replacements from the GPU rate.
   Changes in machine load, camera cuts and unusually expensive frames can
   move the estimate.
 - Metal retries interrupted fixed-rate trace commands in shorter row
   ranges. It restores the previous color, albedo, normal and count data
-  before replay. The sample intervals, camera poses, exposure weights and
+  before replay. A command initially targets at most one million expanded
+  paths, down to the smallest legal row strip. Slow successful submissions
+  also reduce the next strip size. Sample intervals, camera poses, weights and
   accumulation order stay fixed. A failed geometry update or filter cannot
   safely replay as a tracing command.
 - Auto can finish a failed frame on CPU and open a fresh GPU session on
