@@ -3547,16 +3547,34 @@ fn gpu() -> Result<&'static Gpu, String> {
 // and the display. Metal's recommendation is for this device, not a
 // fixed assumption about how much unified memory the Mac has.
 fn still_fits(pixels: usize, allocated: u64, recommended: u64) -> bool {
+    // Keep 1.5 GiB outside the film budget for the resident denoiser,
+    // wavefront queues, acceleration structures and driver allocations.
     let reserve = (pixels as u64)
         .saturating_mul(512)
         .max(4 << 30)
-        .saturating_add(768 << 20);
+        .saturating_add(1536 << 20);
     recommended.saturating_sub(allocated) >= reserve
+}
+
+// A lower ceiling can reserve headroom for other applications. It can
+// never raise Metal's recommendation or bypass the system pressure check.
+fn still_budget(recommended: u64, limit_mib: Option<&str>) -> u64 {
+    limit_mib
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|n| n.checked_mul(1 << 20))
+        .map_or(recommended, |cap| recommended.min(cap))
 }
 
 #[test]
 fn still_budget_leaves_room_for_uhd_on_a_small_device() {
     let uhd = 3840 * 2160;
+    let device = 10 << 30;
+    for limit in [None, Some("foo"), Some("18446744073709551615"), Some("16384")] {
+        assert_eq!(still_budget(device, limit), device);
+    }
+    assert_eq!(still_budget(device, Some("4096")), 4 << 30);
+    assert!(!still_fits(uhd, 0, still_budget(device, Some("4096"))));
+    assert!(!still_fits(uhd, 0, 5 << 30));
     assert!(still_fits(uhd, 1 << 30, 10 << 30));
     assert!(!still_fits(uhd, 7 << 30, 10 << 30));
     assert!(!still_fits(uhd, 1, 0));
@@ -3568,11 +3586,9 @@ pub(crate) fn still_memory_available(pixels: usize) -> bool {
         return false;
     }
     let Ok(g) = gpu() else { return false };
-    if !still_fits(
-        pixels,
-        g.dev.currentAllocatedSize() as u64,
-        g.dev.recommendedMaxWorkingSetSize(),
-    ) {
+    let limit = neoblender_ir::envvar::var("METAL_STILL_BUDGET_MIB").ok();
+    let budget = still_budget(g.dev.recommendedMaxWorkingSetSize(), limit.as_deref());
+    if !still_fits(pixels, g.dev.currentAllocatedSize() as u64, budget) {
         return false;
     }
     // The recommended working set does not account for other apps.

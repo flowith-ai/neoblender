@@ -15,6 +15,10 @@ The default requires a compatible Metal GPU, Metal OIDN with input scale support
 
 UHD and DCI 4K are included. Above 2,097,152 pixels each OIDN filter gets a 384 MB working memory target. Scene data, the film and other buffers require additional memory. The renderer checks the Metal working set and memory pressure before choosing this path. It keeps one metered filter plan and streams reversed inputs in chunks. Scene size and other applications still affect available memory.
 
+For eligible stills, `--no-denoise` keeps the same directional coating model without loading OIDN. It does not enable the denoising sampler or change alpha handling. A material or lighting edit made with another transport model can leave a visible seam. Re-render the full frame before editing regions after changing profiles.
+
+To reserve memory for another app, set `NB_METAL_STILL_BUDGET_MIB` before starting the process. The value is an upper bound in MiB on the working set used for **profile selection**. It can only lower Metal's recommendation. For instance, `4096` selects the previous path at 4K. This setting does not impose a process memory limit. An invalid value leaves the device recommendation in place.
+
 Use the same device, samples, camera, look and exposure for region edits. The renderer traces just the requested window and a margin. For a recorded frame it reuses the frame meter and runs OIDN at the original dimensions to match convolution tiles. Pixels outside the rectangle are copied unchanged. Render a new full frame after switching filters.
 
 The previous path remains available with `NB_METAL_QUALITY=0`. Set it before launching a CLI, Studio or MCP process. Unsupported sizes, insufficient memory headroom, missing OIDN support, explicit denoiser settings, the optional render core and reference transport keep their existing paths. CPU, browser, preview rasterization, LightMix and animation keep their own policies.

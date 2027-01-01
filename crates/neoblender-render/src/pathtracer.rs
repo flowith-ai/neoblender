@@ -5962,10 +5962,9 @@ fn try_trace(
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut pre_denoised: Option<PreDenoised> = None;
     #[cfg(target_os = "macos")]
-    let (resident_still, quality_still) = {
+    let (resident_still, quality_still, directional_still) = {
         let eligible = device != RenderDevice::Cpu
             && pass.is_none()
-            && denoise_frame
             && !crate::renderer_core_enabled()
             && !physics_reference()
             && [
@@ -5979,18 +5978,22 @@ fn try_trace(
             .iter()
             .all(|key| neoblender_ir::envvar::var_os(key).is_none());
         let cycles = scene.cycles.is_some() || source().is_some();
-        let quality = eligible
+        // Raw beauty must not need an OIDN device just to match the
+        // denoised beauty's coating and specular attenuation. Keep the
+        // old transport for opt-outs and the low-memory fallback.
+        let profile = eligible
             && neoblender_ir::envvar::var("METAL_QUALITY").as_deref() != Ok("0")
             && resident_metal_still(true, cycles, spp, win.film_npx(), true, || {
-                crate::metal_pt::still_memory_available(win.film_npx()) && crate::oidn::resident_metal_available(true)
+                crate::metal_pt::still_memory_available(win.film_npx())
             });
+        let quality = profile && denoise_frame && crate::oidn::resident_metal_available(true);
         let resident = quality
             || (eligible
                 && denoise
                 && resident_metal_still(true, cycles, spp, win.film_npx(), false, || {
                     crate::oidn::resident_metal_available(false)
                 }));
-        (resident, quality)
+        (resident, quality, quality || (profile && !denoise_frame))
     };
     #[cfg(not(target_os = "macos"))]
     let resident_still = false;
@@ -6047,7 +6050,7 @@ fn try_trace(
         // behind partial coverage can shift reflection energy. Keep the
         // sampler and filter improvements in either case.
         let original_directional = ctx.transport.directional;
-        if quality_still
+        if directional_still
             && !ctx
                 .mats
                 .iter()
