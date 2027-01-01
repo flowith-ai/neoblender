@@ -833,7 +833,7 @@ def lamp(o, m):
         )
 
 
-def camera(o):
+def camera(o, static_sky=None):
     m = o.matrix_world.normalized()
     c = o.data
     d = -m.col[2].xyz
@@ -851,7 +851,9 @@ def camera(o):
         x = y = [-c.fisheye_fov / 2, c.fisheye_fov / 2]
     radius = 0.5 if ortho else 0.0005 * c.lens
     aperture = radius / max(0.00001, dof.aperture_fstop) if dof.use_dof else 0.0
-    if project:
+    if static_sky is not None:
+        sky = static_sky
+    elif project:
         bounds = np.array([min(x), min(y), max(x), max(y)], np.float32)
         sky = project.background(sc.world, out, (np.array(m.to_3x3(), np.float32), bounds), ortho)
     else:
@@ -1075,6 +1077,10 @@ class Export(bpy.types.RenderEngine):
                         layout_at = manifest_at
                         (out / "graph").touch(exist_ok=False)
             batch = None
+            if project and project.post.get("shutter"):
+                from temporal import capture_shutter
+
+                capture_shutter(self, dg, scene, sys.modules[__name__])
             if req.get("early"):
                 # The second fence permits reading the finished geometry.
                 for stream in (geom, extra, points, roots, intercept, transforms):

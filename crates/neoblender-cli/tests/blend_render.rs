@@ -301,6 +301,8 @@ fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
     let details = &output["artifacts"][0]["details"];
     assert_eq!(details["frame"], 7);
     assert_eq!(details["shutter"].as_array().unwrap().len(), 8);
+    assert_eq!(details["shutter_cache"]["captures"], 1, "{details}");
+    assert_eq!(details["shutter_cache"]["deltas"], 7);
     assert!(output["warnings"]
         .as_array()
         .unwrap()

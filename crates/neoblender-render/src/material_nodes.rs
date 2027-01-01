@@ -55,6 +55,7 @@ pub(crate) const TEXTURE_MAX_SIDE: usize = 16384;
 
 /// A node image that the instanced renderer samples through a Metal texture.
 /// It is read from its own file and takes no atlas rows.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct NodeTexture {
     pub path: std::path::PathBuf,
     pub width: usize,

@@ -14,6 +14,12 @@ pub struct Exposure {
     save_guides: bool,
     extra: Vec<f32>,
     stride: usize,
+    pub(super) capture: Option<(std::path::PathBuf, Spec)>,
+    pub(super) step: usize,
+    pub(super) geometry: Option<(bool, Vec<As>)>,
+    pub(super) textures: Option<(Vec<NodeTexture>, Vec<Obj<dyn MTLTexture>>)>,
+    pub(super) pipelines: Option<(String, Vec<&'static str>, archive::Pipes)>,
+    buffers: std::collections::BTreeMap<&'static str, Buffer>,
 }
 
 pub(super) fn write_guides(dir: &Path, albedo: &Plane, normal: &Plane) -> Result<()> {
@@ -24,7 +30,101 @@ pub(super) fn write_guides(dir: &Path, albedo: &Plane, normal: &Plane) -> Result
     Ok(())
 }
 
+/// Only data produced by the private project capture may update a stratum.
+/// All file names are derived from the exposure index, never from the scene.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Step {
+    camera: [[f32; 4]; 10],
+    lamps: Vec<[[f32; 4]; 6]>,
+    lamp_ranges: Vec<[f32; 4]>,
+    placements: Vec<u32>,
+    pub(super) meshes: Vec<usize>,
+    materials: std::collections::BTreeMap<String, Value>,
+}
+
+impl Step {
+    pub(super) fn load(folder: &Path, step: usize, spec: &mut Spec) -> Result<Self> {
+        let path = folder.join(format!("step-{step}.json"));
+        let mut patch: Self =
+            serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        spec.camera = patch.camera;
+        spec.lamps = std::mem::take(&mut patch.lamps);
+        spec.lamp_ranges = std::mem::take(&mut patch.lamp_ranges);
+        for material in &mut spec.materials {
+            let Some(name) = material["name"].as_str() else {
+                continue;
+            };
+            if let Some(program) = patch.materials.get(name) {
+                if program["channels"] != material["channels"]
+                    || program["node_graph"]["attribute"] != material["node_graph"]["attribute"]
+                {
+                    return Err(format!("{name}: attribute binding changed inside shutter"));
+                }
+                // Preserve per-object bounds, UV offsets and material IDs.
+                // The normal program validator still runs after the patch.
+                for (key, value) in program.as_object().ok_or("invalid time-varying shader")? {
+                    if key != "channels" && material.get(key) != Some(value) {
+                        material[key] = value.clone();
+                    }
+                }
+            }
+        }
+        Ok(patch)
+    }
+
+    pub(super) fn update(
+        &self,
+        folder: &Path,
+        step: usize,
+        spec: &Spec,
+        instances: &mut Buffer,
+        corners: &mut Buffer,
+    ) -> Result<()> {
+        let file = File::open(folder.join(format!("step-{step}.bin"))).map_err(|e| e.to_string())?;
+        let mut input = BufReader::new(file);
+        for &index in &self.placements {
+            if index >= spec.stats.placements {
+                return Err("shutter placement out of bounds".into());
+            }
+            let dst = &mut region(instances, index, 1, 64)?[..48];
+            input.read_exact(dst).map_err(|e| e.to_string())?;
+            validate_positions(dst)?;
+        }
+        for &index in &self.meshes {
+            let asset = spec.assets.get(index).ok_or("shutter mesh out of range")?;
+            let count = asset.count.checked_mul(3).ok_or("shutter triangle count")?;
+            if asset.stride != 0 || asset.base.checked_add(count).is_none_or(|end| end > spec.stats.corners) {
+                return Err("shutter mesh outside corner stream".into());
+            }
+            let dst = region(corners, asset.base, count, 32)?;
+            input.read_exact(dst).map_err(|e| e.to_string())?;
+            validate_positions(dst)?;
+        }
+        if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err("overlong shutter stream".into());
+        }
+        Ok(())
+    }
+}
+
 impl Exposure {
+    pub(super) fn stream(
+        &mut self,
+        d: &Device,
+        dir: &Path,
+        name: &'static str,
+        count: u32,
+        stride: u32,
+    ) -> Result<Buffer> {
+        if let Some(buffer) = self.buffers.get(name) {
+            return Ok(buffer.clone());
+        }
+        let buffer = read_stream(d, dir, name, count, stride)?;
+        self.buffers.insert(name, buffer.clone());
+        Ok(buffer)
+    }
+
     pub fn sample(&mut self, dir: &Path, spp: u32, seed: u32) -> Result<Value> {
         if !CAMERA_SPP.contains(&spp) || !CAMERA_SPP.contains(&(self.samples + spp)) {
             return Err("invalid shutter sample budget".into());
@@ -143,6 +243,23 @@ impl Exposure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_shutter_accumulates_coverage_but_keeps_unfiltered_depth() {
+        let mut exposure = Exposure::default();
+        for z in [3_f32, 7.] {
+            let mut film = [0u8; 80];
+            film[28..32].copy_from_slice(&z.to_le_bytes());
+            film[60..64].copy_from_slice(&0.25_f32.to_le_bytes());
+            film[64..68].copy_from_slice(&0.5_f32.to_le_bytes());
+            exposure.add(1, 1, 1, &film, false, true).unwrap();
+        }
+        assert_eq!(exposure.extra[3], 3.);
+        assert_eq!(exposure.extra[11], 0.5);
+        assert_eq!(exposure.extra[12], 1.);
+        assert!(exposure.add(1, 1, 2, &[0; 64], false, true).is_err());
+        assert_eq!(exposure.samples, 2);
+    }
 
     #[test]
     fn combines_unequal_strata_and_fractional_coverage_before_denoising() {

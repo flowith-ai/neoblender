@@ -119,6 +119,7 @@ mod metal {
         "neoblender_bridge/blend_render/preflight.py",
         "neoblender_bridge/blend_render/light_links.py",
         "neoblender_bridge/blend_render/shutter.py",
+        "neoblender_bridge/blend_render/temporal.py",
         "neoblender_bridge/blend_render/finish.py",
         "neoblender_bridge/blend_render/compositor.py",
         "neoblender_bridge/blend_render/displacement_values.py",
@@ -281,8 +282,13 @@ mod metal {
         if let Some(steps) = details["shutter"].as_array().cloned() {
             *motion = details["camera"].as_str().map(str::to_owned);
             let mut film = instanced::Exposure::default();
+            let capture_info = details["shutter_cache"].clone();
+            let shared = capture_info["captures"] == 1;
+            let common = shared.then(|| details.clone());
             for (i, step) in steps.iter().enumerate() {
-                if i != 0 {
+                if let Some(snapshot) = &common {
+                    details = snapshot.clone();
+                } else if i != 0 {
                     drop(scratch);
                     job["shutter_index"] = json!(i);
                     let next;
@@ -307,6 +313,9 @@ mod metal {
                 let report = film.sample(&scratch.0, n, stream).map_err(native_error)?;
                 record(&mut details, &report, &mut warnings)?;
                 details["shared_filter"] = report["shared_filter"].clone();
+            }
+            if !capture_info.is_null() {
+                details["shutter_cache"] = capture_info;
             }
             if let Some(denoiser) = film.finish(&scratch.0, samples).map_err(native_error)? {
                 details["denoiser"] = json!(denoiser);

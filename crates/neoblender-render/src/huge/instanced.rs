@@ -926,10 +926,22 @@ fn render_inner<'scope>(
     } else {
         None
     };
-    let mut spec: Spec = serde_json::from_reader(BufReader::new(
-        File::open(dir.join("native.json")).map_err(|e| e.to_string())?,
-    ))
-    .map_err(|e| e.to_string())?;
+    let shared = exposure.is_some() && dir.join("shutter-cache").is_file();
+    let snapshot = exposure.as_deref_mut().and_then(|film| film.capture.take());
+    let step = exposure.as_ref().map_or(0, |film| film.step);
+    let (mut spec, change) = if let Some((folder, mut spec)) = snapshot {
+        if !shared || folder != dir {
+            return Err("inconsistent shutter capture".into());
+        }
+        let change = exposure::Step::load(dir, step, &mut spec)?;
+        (spec, Some(change))
+    } else {
+        let spec: Spec = serde_json::from_reader(BufReader::new(
+            File::open(dir.join("native.json")).map_err(|e| e.to_string())?,
+        ))
+        .map_err(|e| e.to_string())?;
+        (spec, None)
+    };
     let delta = dir.join("delta.json");
     let locations = if delta.try_exists().map_err(|e| e.to_string())? {
         let patch: Delta = serde_json::from_reader(BufReader::new(File::open(delta).map_err(|e| e.to_string())?))
@@ -1295,15 +1307,25 @@ fn render_inner<'scope>(
         source,
         entries,
     } = plan;
-    let compile = match preview {
-        Some((_, worker)) if predicted => worker,
-        other => {
-            // Discard a bad prediction. Never run stale code, and never
-            // overlap two heavy compiler jobs in a single guarded process.
-            if let Some((_, worker)) = other {
-                let _ = worker.join();
+    let reusable = exposure
+        .as_ref()
+        .and_then(|film| film.pipelines.as_ref())
+        .filter(|(text, names, _)| *text == source && *names == entries);
+    let cached = reusable.map(|(_, _, pipes)| pipes.clone());
+    let pipeline_key = (exposure.is_some() && cached.is_none()).then(|| (source.clone(), entries.clone()));
+    let compile = if let Some(pipes) = cached {
+        scope.spawn(move || Ok((pipes, json!({"shutter_reuse":true}), 0.0)))
+    } else {
+        match preview {
+            Some((_, worker)) if predicted => worker,
+            other => {
+                // Discard a bad prediction. Never run stale code, and never
+                // overlap two heavy compiler jobs in a single guarded process.
+                if let Some((_, worker)) = other {
+                    let _ = worker.join();
+                }
+                compile(source, entries)?
             }
-            compile(source, entries)?
         }
     };
     // The compiler only consumes source. Wait for Batch to finish writing
@@ -1313,13 +1335,29 @@ fn render_inner<'scope>(
         wait_for("layout")?;
     }
     let geometry_wait_ms = pending_geometry.elapsed().as_secs_f64() * 1e3;
-    let stream = |name, count, stride| read_stream(d, dir, name, count, stride);
+    // The base snapshot is immutable. Read a private copy of a stream
+    // only when this time step actually deforms it or moves an instance.
+    let mut stream = |name, count, stride| {
+        let writable =
+            name == "instances.bin" || (name == "corners.bin" && change.as_ref().is_some_and(|c| !c.meshes.is_empty()));
+        if shared && !writable {
+            exposure
+                .as_deref_mut()
+                .ok_or("missing exposure")?
+                .stream(d, dir, name, count, stride)
+        } else {
+            read_stream(d, dir, name, count, stride)
+        }
+    };
     let mut corners = stream("corners.bin", c.corners, 32)?;
     let mut points = stream("points.bin", c.points, 16)?;
     let mut roots = stream("roots.bin", c.strands, 32)?;
     let mut arcs = stream("arcs.bin", c.points, 4)?;
     let mut channels = stream("channels.bin", c.extra, 16)?;
     let mut placements = stream("instances.bin", c.placements, 64)?;
+    if let Some(change) = &change {
+        change.update(dir, step, &spec, &mut placements, &mut corners)?;
+    }
     let area_distribution = non_tree_clamp || mesh_only;
     let draw_mesh = (mesh_only || (non_tree_clamp && wave)) && !shadows.scattering && !optical_tree;
     let mut area_lights = motion::AreaLights::new(draw_mesh, shading.len());
@@ -1711,7 +1749,32 @@ fn render_inner<'scope>(
             Ok(())
         })
     };
+    // The first snapshot owns the base BLAS set. Only rebuild physical
+    // slices whose corner interval overlaps a changed, logical mesh.
+    let query_geometry = query || features.queries;
+    let base_blas = exposure
+        .as_ref()
+        .and_then(|film| film.geometry.as_ref())
+        .filter(|(flag, set)| {
+            shared && updates.is_none() && *flag == query_geometry && set.len() == meshes.shapes.len()
+        });
     for (id, s) in meshes.shapes.iter().enumerate() {
+        if let Some((_, set)) = base_blas {
+            let deformed = change.as_ref().is_some_and(|patch| {
+                patch.meshes.iter().any(|&i| {
+                    let source = &spec.assets[i];
+                    s.base < source.base + 3 * source.count && source.base < s.base + 3 * s.count
+                })
+            });
+            if !deformed {
+                if !batch.is_empty() {
+                    submit(&mut batch, load, &mut blas, &mut peak)?;
+                    load = build_budget::Batch::default();
+                }
+                blas.push(set[id].clone());
+                continue;
+            }
+        }
         let geo: Retained<MTLAccelerationStructureGeometryDescriptor> = if s.stride == 0 {
             let tri = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
             tri.setVertexBuffer(Some(&corners));
@@ -1772,6 +1835,11 @@ fn render_inner<'scope>(
     }
     if !batch.is_empty() {
         submit(&mut batch, load, &mut blas, &mut peak)?;
+    }
+    if shared && step == 0 && updates.is_none() {
+        if let Some(film) = exposure.as_deref_mut() {
+            film.geometry = Some((query_geometry, blas.clone()));
+        }
     }
     let desc = MTLInstanceAccelerationStructureDescriptor::descriptor();
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&blas)));
@@ -1842,8 +1910,12 @@ fn render_inner<'scope>(
     // buffer. Its handle goes into the table at the start of the atlas.
     // Decoding stays in the shader after filtering.
     let upload_start = Instant::now();
-    let mut node_textures = Vec::with_capacity(atlas.textures().len());
-    if !atlas.textures().is_empty() {
+    let existing = exposure
+        .as_ref()
+        .and_then(|film| film.textures.as_ref())
+        .filter(|(images, _)| shared && images == atlas.textures());
+    let mut node_textures = existing.map(|(_, textures)| textures.clone()).unwrap_or_default();
+    if node_textures.is_empty() && !atlas.textures().is_empty() {
         use rayon::prelude::*;
         const STAGING: usize = build_budget::UPLOAD;
         let mut groups: Vec<(Vec<&NodeTexture>, usize)> = vec![];
@@ -1957,6 +2029,13 @@ fn render_inner<'scope>(
             cb.setLabel(Some(&NSString::from_str(&format!("instanced-texture-{batch}-end"))));
             complete(&cb)?;
         }
+        if shared {
+            if let Some(film) = exposure.as_deref_mut() {
+                film.textures = Some((atlas.textures().to_owned(), node_textures.clone()));
+            }
+        }
+    }
+    if !node_textures.is_empty() {
         let table = unsafe {
             program_buffer
                 .contents()
@@ -1978,6 +2057,9 @@ fn render_inner<'scope>(
     drop(atlas);
     drop(code);
     let (mut pipes, mut cache, pipeline_ms) = compile.join().map_err(|_| "Metal pipeline worker panicked")??;
+    if let (Some((text, entries)), Some(film)) = (pipeline_key, exposure.as_deref_mut()) {
+        film.pipelines = Some((text, entries, pipes.clone()));
+    }
     cache["matched_preview"] = json!(predicted);
     let mut pipe = |name: &str| pipes.remove(name).ok_or_else(|| format!("missing pipeline {name}"));
     let pso = pipe("trace_instanced")?;
@@ -3231,6 +3313,12 @@ fn render_inner<'scope>(
     }
     report["cycles_directional"] = json!(!reference);
     report["shared_film"] = json!(mapped.is_some());
+    if let Some(film) = exposure {
+        if shared {
+            film.capture = Some((dir.to_owned(), spec));
+            film.step += 1;
+        }
+    }
     Ok(report)
 }
 
