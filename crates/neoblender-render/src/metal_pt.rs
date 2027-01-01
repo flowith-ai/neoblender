@@ -2499,7 +2499,7 @@ impl Gpu {
             };
             self.wf_rig[bank].get_or_init(|| (0..n).map(|_| OnceLock::new()).collect())
         } else if shade.lobe_limit != 0 {
-            debug_assert!(shade.lobe_limit <= 3 && (!has_transmission || shade.lobe_limit <= 2));
+            debug_assert!((1..=3).contains(&shade.lobe_limit));
             self.wf_packed
                 .get_or_init(|| (0..(3 << 10)).map(|_| OnceLock::new()).collect())
         } else if shade.emitters {
@@ -3146,6 +3146,7 @@ fn guide_pass(
     anim_temporal: bool,
 ) -> Result<GuidePass, String> {
     let mode = guide_mode();
+    let parallel = params.env_solid & still_sampling::QUALITY != 0 && has_transmission && !has_transparent && mode == 0;
     let samples: u32 = match mode {
         2 | 3 => 2,
         _ => {
@@ -3157,17 +3158,18 @@ fn guide_pass(
                     .clamp(1, 4)
             } else if !has_transmission || has_transparent {
                 2
+            } else if parallel {
+                16
             } else {
                 8
             }
         }
     };
-    // The eight-sample glass walk can run its eight lanes together.
-    // The bounded pass still uses the same ray and command budgets.
+    // More independent guide rays resolve thin reflections before OIDN.
+    // The existing work cap reduces the tile size as the lane count grows.
     let compact = neoblender_ir::envvar::var("GUIDE_COMPACT").ok();
-    let parallel = params.env_solid & still_sampling::QUALITY != 0 && has_transmission && !has_transparent && mode == 0;
     let lanes = compact_guide_lanes(
-        compact.as_deref().or(parallel.then_some("8")),
+        compact.as_deref().or(parallel.then_some("16")),
         params.width,
         params.height,
     );
@@ -3539,6 +3541,65 @@ fn direct_guide_bounds(
 fn gpu() -> Result<&'static Gpu, String> {
     static G: OnceLock<Result<Gpu, String>> = OnceLock::new();
     G.get_or_init(init).as_ref().map_err(|e| e.clone())
+}
+
+// Leave space for the film, OIDN weights and work buffers, the scene
+// and the display. Metal's recommendation is for this device, not a
+// fixed assumption about how much unified memory the Mac has.
+fn still_fits(pixels: usize, allocated: u64, recommended: u64) -> bool {
+    let reserve = (pixels as u64)
+        .saturating_mul(512)
+        .max(4 << 30)
+        .saturating_add(768 << 20);
+    recommended.saturating_sub(allocated) >= reserve
+}
+
+#[test]
+fn still_budget_leaves_room_for_uhd_on_a_small_device() {
+    let uhd = 3840 * 2160;
+    assert!(still_fits(uhd, 1 << 30, 10 << 30));
+    assert!(!still_fits(uhd, 7 << 30, 10 << 30));
+    assert!(!still_fits(uhd, 1, 0));
+    assert!(!still_fits(usize::MAX, 0, 10 << 30));
+}
+
+pub(crate) fn still_memory_available(pixels: usize) -> bool {
+    if disabled() {
+        return false;
+    }
+    let Ok(g) = gpu() else { return false };
+    if !still_fits(
+        pixels,
+        g.dev.currentAllocatedSize() as u64,
+        g.dev.recommendedMaxWorkingSetSize(),
+    ) {
+        return false;
+    }
+    // The recommended working set does not account for other apps.
+    // If macOS reports warning or critical pressure, use the legacy path.
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    let mut level = 0i32;
+    let mut len = std::mem::size_of_val(&level);
+    // SAFETY: kernel reads a NUL-terminated name and writes at most len
+    // bytes into level. No update is requested.
+    let result = unsafe {
+        sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            std::ptr::addr_of_mut!(level).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    result != 0 || level <= 1
 }
 
 // These still-only commands retire synchronously. Neither a partially
@@ -4243,6 +4304,58 @@ fn packed_lobe_limit(mats: impl Iterator<Item = ([f32; 4], u32, u32)>) -> u32 {
         }
     }
     limit
+}
+
+// Without maps or a node graph, procedures change base, roughness
+// and normals only. Count every possibly nonzero lobe before any
+// caustic exclusions. Both full conductors and full transmission
+// extinguish the substrate. Only a non-unit IOR can add specular.
+fn still_lobe_limit(mats: impl Iterator<Item = ([f32; 4], u32, u32)>) -> u32 {
+    let mut limit = 0;
+    for ([metal, ior, transmission, coat], flags, proc_id) in mats {
+        if flags & !1 != 0
+            || proc_id > 6
+            || !ior.is_finite()
+            || ior <= 0.
+            || ![metal, transmission, coat]
+                .into_iter()
+                .all(|x| (0.0..=1.0).contains(&x))
+        {
+            return 0;
+        }
+        let mut count = u32::from(coat > 0.) + u32::from(metal > 0.);
+        if metal < 1. {
+            count += u32::from(transmission > 0.);
+            if transmission < 1. {
+                count += 1 + u32::from(ior != 1.);
+            }
+        }
+        if count > 3 {
+            return 0;
+        }
+        limit = limit.max(count);
+    }
+    limit
+}
+
+#[test]
+fn still_bound_rejects_layer_overflow_and_unknown_inputs() {
+    let glass = ([0., 1.5, 1., 0.], 0, 0);
+    let substrate = ([0., 1.5, 0., 0.4], 1, 6);
+    let mixed = ([0., 1.4, 0.4, 0.], 0, 1);
+    assert_eq!(still_lobe_limit([glass, substrate, mixed].into_iter()), 3);
+    assert_eq!(still_lobe_limit([([1., 1.5, 0., 1.], 0, 0)].into_iter()), 2);
+    assert_eq!(still_lobe_limit([glass].into_iter()), 1);
+    for bad in [
+        ([0., 1.5, 0.4, 0.7], 0, 0),
+        ([0.1, 1.5, 0.4, 0.], 0, 0),
+        ([0.1, f32::NAN, 0., 0.], 0, 0),
+        ([0., 1.4, f32::NAN, 0.], 0, 0),
+        (glass.0, 2, 0),
+        (glass.0, 0, 7),
+    ] {
+        assert_eq!(still_lobe_limit([glass, bad].into_iter()), 0);
+    }
 }
 
 // In the map-free opaque wavefront, procedural inputs only change base,
@@ -7200,7 +7313,9 @@ fn render_attempt(
             && simple
             && di == 0
             && !has_volume
-            && !has_transparent
+            // Alpha traversal has its own function constant. The general
+            // directional variant still handles it. Never pack alpha lobes.
+            && (!has_transparent || (quality && has_transmission))
             && !textured
             && !raster
             && !nodes
@@ -7212,6 +7327,7 @@ fn render_attempt(
         let automatic = quality && can_specialize && specialize.is_err();
         let directional = can_specialize && specialize.as_deref() == Ok("1");
         let lobe_limit = if can_specialize
+            && !has_transparent
             && has_transmission
             && !directional
             && !walk
@@ -7219,7 +7335,12 @@ fn render_attempt(
             && progress.stride == 0
             && neoblender_ir::envvar::var("STILL_LOBE_LIMIT").map_or(automatic, |v| v == "1")
         {
-            packed_lobe_limit(mats.iter().map(|m| (m.p1, m.flags, m.proc_)))
+            let inputs = mats.iter().map(|m| (m.p1, m.flags, m.proc_));
+            if automatic {
+                still_lobe_limit(inputs)
+            } else {
+                packed_lobe_limit(inputs)
+            }
         } else if can_specialize
             && !has_transmission
             && !directional
@@ -7345,7 +7466,30 @@ fn render_attempt(
         } else {
             attempt.batch(wf_cap, npx, spp)
         };
-        batch = film_batch.max(max_b / film_batch * film_batch);
+        let ordinary_batch = film_batch.max(max_b / film_batch * film_batch);
+        // Group consecutive samples over a shorter strip. Keep the same
+        // queue and per-command path cap. Resolve still accumulates in
+        // film_batch groups and stops at every adaptive boundary. This
+        // saves repeated film checkpoint copies on dense glass paths.
+        batch = if quality
+            && has_transmission
+            && !has_volume
+            && !compact
+            && !attempt.recovering()
+            && !progress.backed_off
+            && progress.stride == 0
+            && eye.is_none()
+            && !train
+            && !profile_passes
+            && film_batch == 1
+            && npx >= crate::metal_still::TRACE_PATHS
+            && w as usize <= crate::metal_still::TRACE_PATHS / 8
+            && neoblender_ir::envvar::var_os("WF_TILE_PATHS").is_none()
+        {
+            ordinary_batch.max(8.min(spp))
+        } else {
+            ordinary_batch
+        };
         if compact || batch > film_batch {
             params.sample_group = film_batch;
         }
@@ -12290,6 +12434,9 @@ fn core_metal_emitter_pipelines_do_not_leak_across_stills() {
         let glass = transmission(1);
         assert!(g.packed_lib.get().is_some_and(Result::is_ok));
         let layered = transmission(2);
+        let coated = transmission(3);
+        assert!(!std::ptr::eq(layered, coated));
+        assert!(std::ptr::eq(coated, transmission(3)));
         assert!(!std::ptr::eq(generic, glass));
         assert!(!std::ptr::eq(generic, layered));
         assert!(!std::ptr::eq(glass, layered));

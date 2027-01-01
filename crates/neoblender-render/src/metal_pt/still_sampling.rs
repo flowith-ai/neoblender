@@ -1,4 +1,4 @@
-//! Sampling for the opt-in Metal still profile. The environment keeps the
+//! Sampling for the default Metal still profile. The environment keeps the
 //! original mass of every texel. The panel proposal changes its selection
 //! probability in both the forward draw and the reverse MIS weight.
 use crate::{

@@ -2,6 +2,25 @@
 
 [简体中文](metal-stills.zh-CN.md) · [Project overview](../README.md)
 
+## Rendering a still on a Mac
+
+```sh
+neoblender eval examples/03_robot_arm_ik.nb -W 1920 -H 1080 -s 64 --pathtrace arm.png --json
+neoblender eval examples/03_robot_arm_ik.nb -W 1920 -H 1080 -s 64 --pathtrace arm.png --region 590,320,534,277
+```
+
+The CLI, Studio's native `/render` handler and MCP `nb_render` use this path for `pathtrace` stills. Leave the device on auto and the seed unset. If you set a seed, also request `--device gpu` (or `device: "gpu"`). A fixed seed with auto selects the CPU. The CLI JSON reports `device` as `metal` and `denoiser` as `oidn-symmetric-metal` when both passes ran.
+
+The default requires a compatible Metal GPU, Metal OIDN with input scale support, denoising on, at least 12 samples and a full frame of 262,144 to 8,847,360 pixels. The sampler uses ordered environment draws, receiver-aware panel choice and separate lens dimensions. Ordinary surfaces use the directional shading convention. Alpha traversal retains the scene's original convention. Two rotated views at different input scales are averaged in linear HDR. A final local filter checks colour variance, normals and albedo to protect edges.
+
+UHD and DCI 4K are included. Above 2,097,152 pixels each OIDN filter gets a 384 MB working memory target. Scene data, the film and other buffers require additional memory. The renderer checks the Metal working set and memory pressure before choosing this path. It keeps one metered filter plan and streams reversed inputs in chunks. Scene size and other applications still affect available memory.
+
+Use the same device, samples, camera, look and exposure for region edits. The renderer traces just the requested window and a margin. For a recorded frame it reuses the frame meter and runs OIDN at the original dimensions to match convolution tiles. Pixels outside the rectangle are copied unchanged. Render a new full frame after switching filters.
+
+The previous path remains available with `NB_METAL_QUALITY=0`. Set it before launching a CLI, Studio or MCP process. Unsupported sizes, insufficient memory headroom, missing OIDN support, explicit denoiser settings, the optional render core and reference transport keep their existing paths. CPU, browser, preview rasterization, LightMix and animation keep their own policies.
+
+## Earlier quality measurements
+
 Only complete renders that passed the predefined quality checks appear below. [See #72 for all outcomes and limitations](https://github.com/flowith-ai/neoblender/pull/72). We tested `4bc4a94f` on Apple M6. Each pair used the same seed, camera and sample cap, with adaptive sampling and denoising enabled. Both images were scored against an independent high-sample Cycles reference.
 
 | Scene | Resolution | Sample cap | Seeds | Noise ratio | NRMSE ratio | Max energy error | Max channel error |

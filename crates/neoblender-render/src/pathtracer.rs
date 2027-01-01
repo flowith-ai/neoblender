@@ -225,6 +225,27 @@ impl Window {
     pub(crate) fn film_npx(&self) -> usize {
         self.film_w as usize * self.film_h as usize
     }
+
+    fn pad_plane(self, data: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        debug_assert_eq!(data.len(), self.w as usize * self.h as usize);
+        let mut plane = vec![[0.; 3]; self.film_npx()];
+        for (row, src) in data.chunks_exact(self.w as usize).enumerate() {
+            let i = (row + self.y as usize) * self.film_w as usize + self.x as usize;
+            plane[i..i + src.len()].copy_from_slice(src);
+        }
+        plane
+    }
+
+    fn extract_plane(self, mut data: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+        debug_assert_eq!(data.len(), self.film_npx());
+        let w = self.w as usize;
+        for row in 0..self.h as usize {
+            let i = (row + self.y as usize) * self.film_w as usize + self.x as usize;
+            data.copy_within(i..i + w, row * w);
+        }
+        data.truncate(w * self.h as usize);
+        data
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -5941,36 +5962,38 @@ fn try_trace(
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut pre_denoised: Option<PreDenoised> = None;
     #[cfg(target_os = "macos")]
-    let quality_requested = neoblender_ir::envvar::var("METAL_QUALITY").as_deref() == Ok("1");
-    #[cfg(target_os = "macos")]
-    let resident_still = device != RenderDevice::Cpu
-        && (denoise || (quality_requested && denoise_frame))
-        && resident_metal_still(
-            pass.is_none(),
-            scene.cycles.is_some() || source().is_some(),
-            spp,
-            win.film_npx(),
-            quality_requested,
-            || {
-                !crate::renderer_core_enabled()
-                    && !physics_reference()
-                    && [
-                        "DENOISER",
-                        "OIDN_DEVICE",
-                        "OIDN_QUALITY",
-                        "OIDN_PREFILTER",
-                        "OIDN_VERIFY_GUIDES",
-                        "STILL_EXACT_GUIDES",
-                    ]
-                    .iter()
-                    .all(|key| neoblender_ir::envvar::var_os(key).is_none())
-                    && crate::oidn::resident_metal_available(quality_requested)
-            },
-        );
+    let (resident_still, quality_still) = {
+        let eligible = device != RenderDevice::Cpu
+            && pass.is_none()
+            && denoise_frame
+            && !crate::renderer_core_enabled()
+            && !physics_reference()
+            && [
+                "DENOISER",
+                "OIDN_DEVICE",
+                "OIDN_QUALITY",
+                "OIDN_PREFILTER",
+                "OIDN_VERIFY_GUIDES",
+                "STILL_EXACT_GUIDES",
+            ]
+            .iter()
+            .all(|key| neoblender_ir::envvar::var_os(key).is_none());
+        let cycles = scene.cycles.is_some() || source().is_some();
+        let quality = eligible
+            && neoblender_ir::envvar::var("METAL_QUALITY").as_deref() != Ok("0")
+            && resident_metal_still(true, cycles, spp, win.film_npx(), true, || {
+                crate::metal_pt::still_memory_available(win.film_npx()) && crate::oidn::resident_metal_available(true)
+            });
+        let resident = quality
+            || (eligible
+                && denoise
+                && resident_metal_still(true, cycles, spp, win.film_npx(), false, || {
+                    crate::oidn::resident_metal_available(false)
+                }));
+        (resident, quality)
+    };
     #[cfg(not(target_os = "macos"))]
     let resident_still = false;
-    #[cfg(target_os = "macos")]
-    let quality_still = quality_requested && resident_still;
     #[cfg(not(target_os = "macos"))]
     let quality_still = false;
     #[cfg(target_os = "macos")]
@@ -6019,11 +6042,17 @@ fn try_trace(
         } else {
             adaptive
         };
-        // Unconfigured DSL scenes have the default Cycles limits, but
-        // native shading. Opt into the matching directional convention
-        // only for this Metal call. Preserve authored limits and fallback.
+        // Match Cycles on ordinary surfaces. With alpha traversal retain
+        // the scene's shading convention: changing the reciprocal model
+        // behind partial coverage can shift reflection energy. Keep the
+        // sampler and filter improvements in either case.
         let original_directional = ctx.transport.directional;
-        if quality_still {
+        if quality_still
+            && !ctx
+                .mats
+                .iter()
+                .any(|m| m.transparency > 0.0 || m.maps.as_ref().is_some_and(|mp| mp.has_alpha()))
+        {
             ctx.transport.directional = 1;
         }
         let traced = crate::metal_pt::render(
@@ -7598,9 +7627,8 @@ pub(crate) enum OidnDevice {
     Edit,
 }
 
-// Keep the persistent Cycles policy as the default. The explicit quality
-// profile also pays the initial Metal plan cost on one-shot stills. Limit
-// its extra buffers to 4K and use film area even for cropped renders.
+// Decide for the full film, including on region requests. Fall back to
+// the existing persistent Cycles policy outside the default still range.
 #[cfg(any(target_os = "macos", test))]
 fn resident_metal_still(
     single: bool,
@@ -7617,6 +7645,28 @@ fn resident_metal_still(
             cycles && spp >= 64 && (1_048_576..=2_097_152).contains(&pixels)
         }
         && automatic()
+}
+
+#[test]
+fn metered_region_keeps_the_film_origin_and_row_stride() {
+    let data: Vec<_> = (0..35).map(|i| [i as f32, 0., 1.]).collect();
+    for (x, y) in [(0, 0), (3, 2), (6, 8)] {
+        let win = Window {
+            x,
+            y,
+            w: 7,
+            h: 5,
+            film_w: 13,
+            film_h: 13,
+        };
+        let plane = win.pad_plane(&data);
+        assert_eq!(plane.iter().filter(|p| p[2] != 0.).count(), data.len());
+        for j in 0..5 {
+            let i = ((y + j) * 13 + x) as usize;
+            assert_eq!(plane[i..i + 7], data[(j as usize) * 7..(j as usize + 1) * 7]);
+        }
+        assert_eq!(win.extract_plane(plane), data);
+    }
 }
 
 #[test]
@@ -8189,12 +8239,29 @@ fn finish_hdr<E>(
             } else {
                 OidnDevice::Primary
             };
+            // OIDN chooses its Metal convolution and internal tile layout by
+            // image size. Reuse the full-frame shape for a metered patch.
+            // Only the requested region plus its halo has traced inputs.
+            let pad = policy == OidnDevice::PreferMetalSymmetric
+                && win.film_npx() != color.len()
+                && opts.denoise_scale.is_some();
+            let padded = pad.then(|| (win.pad_plane(&color), win.pad_plane(&albedo), win.pad_plane(&normal)));
+            let (fw, fh, rgb, a, n) = match &padded {
+                Some((rgb, a, n)) => (
+                    win.film_w as usize,
+                    win.film_h as usize,
+                    rgb.as_slice(),
+                    a.as_slice(),
+                    n.as_slice(),
+                ),
+                None => (wu, h as usize, color.as_ref(), albedo.as_ref(), normal.as_ref()),
+            };
             if let Some((v, on)) = crate::oidn::denoise_scaled(
-                wu,
-                h as usize,
-                &color,
-                Some(&albedo),
-                Some(&normal),
+                fw,
+                fh,
+                rgb,
+                Some(a),
+                Some(n),
                 spp,
                 policy,
                 choice == Denoiser::OidnQuality,
@@ -8206,7 +8273,11 @@ fn finish_hdr<E>(
                     preserve_oidn
                 },
             )? {
-                denoiser = if on.starts_with("oidn-packed-")
+                drop(padded);
+                let v = if pad { win.extract_plane(v) } else { v };
+                denoiser = if policy == OidnDevice::PreferMetalSymmetric && on == "metal" {
+                    "oidn-symmetric-metal"
+                } else if on.starts_with("oidn-packed-")
                     || matches!(on, "oidn-full-joint-metal" | "oidn-balanced" | "oidn-still")
                 {
                     on
@@ -8227,6 +8298,14 @@ fn finish_hdr<E>(
                 #[cfg(target_os = "macos")]
                 let v = {
                     let mut v = v;
+                    // This local filter rejects guide boundaries and high
+                    // colour variance. Unlike global mean correction it is
+                    // valid inside a region with a four-pixel halo.
+                    apply_residual(
+                        policy == OidnDevice::PreferMetalSymmetric && on == "metal",
+                        || crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal),
+                        on_filter_error,
+                    )?;
                     if apply_residual(
                         policy == OidnDevice::PreferMetalPlane && on == "metal",
                         || crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal),

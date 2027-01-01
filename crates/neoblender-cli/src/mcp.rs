@@ -283,7 +283,7 @@ pub fn tool_schemas() -> Value {
                     "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Fixed sample pattern for pathtrace or relight (explicit GPU for pathtrace only, auto uses CPU)" },
                     "glass_samples": { "type": "integer", "minimum": 1, "description": "Total CPU samples on directly visible glass in pathtrace or relight, at least samples" },
                     "frame": { "type": "number" },
-                    "denoise": { "type": "boolean" },
+                    "denoise": { "type": "boolean", "description": "Defaults on. Supported Mac Metal pathtrace stills use two OIDN passes automatically. Keep the same settings for region edits." },
                     "transparent": { "type": "boolean", "description": "CPU pathtrace RGBA, including region edits" },
                     "contact_shadow": {
                         "type": "object", "description": "Ambient contact under a transparent still. World XY plane.",
