@@ -160,17 +160,38 @@ fn material(
     let mut approximations = BTreeSet::new();
     for op in ops {
         let name = op[0].as_str().ok_or("unlabelled node")?;
+        let mode = op[1].as_u64().unwrap_or_default();
+        let supported = match name {
+            "math" => mode & 127 <= 22,
+            "vector" => mode <= 15,
+            "mix" => mode & 31 <= 13,
+            "mapping" => mode <= 3,
+            "gradient" => mode <= 6,
+            "coord" => mode % 32 <= 16,
+            "falloff" | "camera" => mode <= 2,
+            _ => true,
+        };
+        if !supported {
+            return Err(format!("unsupported OptiX node {name}, mode {mode}"));
+        }
         match name {
             "scatter" => {
                 approximations.insert("subsurface (isotropic legacy Random Walk only, other profiles use diffuse)");
             }
             "constant" | "scalar" | "weight" | "combine" | "channel" | "attribute" | "fresnel" | "channel_data"
             | "gamma" | "brightness" | "ramp" | "window" => (),
-            "image" | "image8" if op[1].as_u64().unwrap_or_default() & (256 | 64 | 32) == 0 => (),
+            "image" | "image8" => {
+                if mode & 8 != 0 {
+                    approximations.insert("cubic image filtering (bilinear)");
+                }
+                if mode & 256 != 0 {
+                    approximations.insert("box projection (planar sample)");
+                }
+            }
             "bump" | "normal" | "noise" | "voronoi" | "wave" | "gradient" | "path" | "curves" | "coord" | "hue_sat"
-            | "strand" | "mapping" | "image" | "image8" | "mix" | "math" | "vector" | "hosek_sky" | "ridged"
-            | "sphere_uv" | "falloff" | "brick" | "checker" | "clamp" | "range" | "rotate" | "white" | "white4"
-            | "noise4_factor" | "smooth_voronoi" | "camera" => {
+            | "strand" | "mapping" | "mix" | "math" | "vector" | "hosek_sky" | "ridged" | "sphere_uv" | "falloff"
+            | "brick" | "checker" | "clamp" | "range" | "rotate" | "white" | "white4" | "noise4_factor"
+            | "smooth_voronoi" | "camera" => {
                 approximations.insert(name);
             }
             other => return Err(format!("unsupported OptiX node {other}")),
@@ -191,7 +212,8 @@ fn material(
                 emissive = true;
                 continue;
             }
-            8 => "Velvet/Sheen (diffuse)",
+            8 if leaf[1] == 1 => "Velvet (Ashikhmin)",
+            8 => "Sheen (diffuse)",
             9 => "Toon (diffuse)",
             10..=13 => "volume boundary (no volume transport)",
             14 | 15 => "Hair (diffuse fiber)",
@@ -295,7 +317,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
     }
     let device = super::super::gpu()?;
     let mut notes = BTreeSet::new();
-    notes.insert("OptiX preview: fixed samples, box filter, GGX surface mixtures, approximate light sampling and shadow offsets. No volumetric transport or light tree.".to_string());
+    notes.insert("OptiX preview: fixed samples, box filter, circular lens, approximate light sampling and shadow offsets. No volumetric transport, light tree or shadow terminator correction.".to_string());
     let mut atlas = Atlas::default();
     let mut nodes = Vec::new();
     let mut materials = Vec::new();

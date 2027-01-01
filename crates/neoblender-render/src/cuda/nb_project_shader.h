@@ -272,6 +272,16 @@ NB_INLINE float3 project_mix(unsigned mode, float t, float3 x, float3 y) {
         y = f3(x.x < .5f ? a.x : b.x, x.y < .5f ? a.y : b.y, x.z < .5f ? a.z : b.z);
         break;
     }
+    case 10:
+        return clamp3(x / max3(f3(1.f) - y * t, f3(1.e-8f)), 0.f, 1.f);
+    case 11:
+        return clamp3(f3(1.f) - (f3(1.f) - x) / max3(f3(1.f - t) + y * t, f3(1.e-8f)), 0.f, 1.f);
+    case 12:
+        y = x + y * 2.f - f3(1.f);
+        break;
+    case 13:
+        y = (f3(1.f) - x) * y * x + x * (x + y - x * y);
+        break;
     }
     float3 p = mix3(x, y, t);
     return mode & 64 ? clamp3(p, 0, 1) : p;
@@ -308,7 +318,7 @@ NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
 struct Surface {
     float3 base, n, emission, pass;
     float rough, metal, eta, trans, coat, coat_rough, weight;
-    bool translucent, glossy, beckmann, multi;
+    bool translucent, glossy, beckmann, multi, velvet;
     float4 scatter;
 };
 
@@ -554,12 +564,18 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         case 30:
             v = max3(b, min3(a, c));
             break;
-        case 32:
-            v = mode ? f3(hit.t) : q.wi;
+        case 32: {
+            float3 delta = q.p - v3(project.info.camera[0]);
+            float3 view = f3(dot(delta, v3(project.info.camera[2])), dot(delta, v3(project.info.camera[3])),
+                             dot(delta, v3(project.info.camera[1])));
+            v = mode == 0 ? safe_normalize(view) : f3(mode == 1 ? view.z : length(view));
             break;
-        case 33:
-            v = a;
+        }
+        case 33: {
+            float d2 = hit.t * hit.t;
+            v = f3(a.x * (mode == 0 ? 1.f : mode == 1 ? hit.t : d2) * (b.x > 0.f ? div0(d2, d2 + b.x) : 1.f));
             break;
+        }
         case 36:
             v = f3(mode < 8 ? float((ray >> mode) & 1) : mode == 8 ? hit.t : float(depth));
             break;
@@ -622,6 +638,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
             kind = k;
             s.glossy = k == 2;
             s.multi = op->y == 1;
+            s.velvet = k == 8 && s.multi;
             s.beckmann = s.glossy && op->y == 2;
             draw = draw * total / w;
         } else

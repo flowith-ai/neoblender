@@ -296,6 +296,17 @@ NB_INLINE float smith_beckmann(float cosine, float alpha) {
     return a >= 1.6f ? 0.f : (1.f - 1.259f * a + .396f * a * a) / fmaxf(1.e-12f, 3.535f * a + 2.181f * a * a);
 }
 NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, float3 wo) {
+    if (s.velvet) {
+        // Ashikhmin velvet uses an exponential in the squared cotangent of
+        // the half angle. A cosine diffuse substitute brightens grazing floors.
+        float3 h = safe_normalize(wi + wo);
+        float ci = dot(s.n, wi), co = dot(s.n, wo), nh = dot(s.n, h), vh = dot(wi, h);
+        if (ci <= 0 || co <= 0 || vh <= 1.e-5f || fabsf(nh) >= .99999f || dot(cl.ng, wo) < 0.f) return f4(f3(0.f), 0.f);
+        float inv = 1.f / (1.f - nh * nh), variance = fmaxf(.0001f, s.rough * s.rough);
+        float D = INV_PI_F * inv * inv * expf(-nh * nh * inv / variance) / variance;
+        float G = sat(2.f * fmaxf(nh / vh, 1.e-5f) * fminf(ci, co));
+        return f4(s.base * (.25f * D * G / ci), .5f * INV_PI_F);
+    }
     if (!s.beckmann) return eval_closure(cl, wi, s.translucent ? -wo : wo);
     float3 n = cl.n_spec, h = safe_normalize(wi + wo);
     float ci = dot(n, wi), co = dot(n, wo), ch = dot(n, h), vh = dot(wi, h);
@@ -308,6 +319,16 @@ NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, fl
 }
 NB_INLINE bool project_sample(const Closure &cl, const Surface &s, float3 wi, float4 u, float3 &wo, float3 &f,
                               float &pdf, unsigned &label) {
+    if (s.velvet) {
+        float3 t, b;
+        make_frame(s.n, t, b);
+        wo = s.n * u.y + (t * cosf(TAU_F * u.z) + b * sinf(TAU_F * u.z)) * sqrtf(fmaxf(0.f, 1.f - u.y * u.y));
+        float4 val = project_eval(cl, s, wi, wo);
+        pdf = val.w;
+        f = xyz(val);
+        label = L_DIFFUSE;
+        return pdf > 0.f && !is_zero(f);
+    }
     if (!s.beckmann) return sample_closure(cl, wi, u, wo, f, pdf, label);
     float3 t, b;
     make_frame(cl.n_spec, t, b);
@@ -510,6 +531,23 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
             if (is_zero(l.energy)) continue;
             if (!(l.mask & 14u) || (s.translucent && !(l.mask & 8u))) continue;
             float4 f = project_eval(cl, s, q.wi, l.dir);
+            if ((l.mask & 14u) != 14u) {
+                // Retain the full sampling PDF. Visibility affects radiance
+                // alone, so the competing light hit keeps the same weight.
+                if (s.beckmann || s.velvet || s.translucent) {
+                    unsigned bit = s.beckmann ? 4u : s.velvet ? 2u : 8u;
+                    if (!(l.mask & bit)) continue;
+                } else {
+                    float3 visible = f3(0.f);
+                    bool trans = dot(cl.ng, l.dir) < 0.f;
+#pragma unroll
+                    for (int i = 0; i < N_SLOTS; ++i) {
+                        unsigned bit = trans ? 8u : i == S_DIFF ? 2u : 4u;
+                        if ((l.mask & bit) && cl.sw[i] > 0.f) visible += xyz(eval_slot(cl, i, q.wi, l.dir, trans));
+                    }
+                    f = f4(visible, f.w);
+                }
+            }
             if (is_zero(xyz(f))) continue;
             float3 contribution = tp * xyz(f) * l.energy * (l.pdf > 0.f ? power_mis(l.pdf, f.w) : 1.f);
             if (l.shadow) {
