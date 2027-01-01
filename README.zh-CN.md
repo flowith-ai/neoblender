@@ -21,7 +21,7 @@
 - **想让 Agent 直接交付模型？** 拿五孔板举例，一次调用就能拿到 GLB 模型、标注尺寸的 SVG、四视图和 JSON 报告，还能检查网格是否水密。[看实际文件](#一条命令交付四份结果)
 - **要批量生成模型？** 一条命令运行六个支持的 Python 脚本，导出六份 GLB 的中位耗时为 **58 毫秒**。常驻 Blender 跑完同组脚本需要 **385 毫秒**。[看逐项与批量耗时](#脚本导出-glb)。
 - **用 CPU 出图？** 四线程渲染下方的相机，NeoBlender 用了 **18.25 秒、526 MiB**，Cycles 用了 **28.88 秒、1,082 MiB**。[放大看镜片反光](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#zh/amber/128/cycles/6/1)。
-- **用 NVIDIA 出图？** 在 Linux 上用单张 RTX PRO 6000 Blackwell，常驻进程渲染 1080p 玻璃并写出 PNG 只用 **132 毫秒**。同样上限 64 采样，Cycles 用了 **646 毫秒**。[并排看六景和未达标的细节](https://nrf66y55xqjadgzv-pg.agentspace.page/#zh/glass/compare)。
+- **用 NVIDIA 出图？** 在 RTX 5090 Laptop GPU 上，以同等画质渲染 [4K 玻璃](docs/benchmarks/2026-12-31-windows-nvidia/EXR.zh-CN.md)，NeoBlender 用 **0.61 秒**，Cycles 用 **5.93 秒**。
 - **在网页里出图？** 在 Chrome 里用四个工作线程，Relay 从 20.44 秒缩短到 **5.61 秒**，新建线程池另需 1.49 秒。[用自己的电脑实测](https://mpwvuvxihur3fdwn-pg.agentspace.page/#zh/relay/800/12/4)。
 - **成品还要给美术精修？** 借助 Blender 导出可编辑的 `.blend`，然后在 Blender 里继续手工建模、做模拟或搭复杂节点。
 
@@ -97,7 +97,7 @@ neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb
 
 **[在线对比三景，支持 1×、3× 和 6× 放大](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#zh)** · [测法和 30 张原图](docs/benchmarks/2026-12-28/README.zh-CN.md) · [逐次计时](docs/benchmarks/2026-12-28/metrics.csv) · [复算脚本](docs/benchmarks/2026-12-28/verify.py)
 
-NeoBlender [75f38f83](https://github.com/flowith-ai/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) 与 Blender 5.3.0 在同一台 Mac mini M4 Pro（64 GiB）上运行。CPU 静帧计时包含启动、读入和输出。[NVIDIA 测试](#nvidia-渲染)另用一台机器，计时从进程预热后开始。速度比按耗时中位数计算。
+NeoBlender [75f38f83](https://github.com/flowith-ai/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) 与 Blender 5.3.0 在同一台 Mac mini M4 Pro（64 GiB）上运行。CPU 静帧计时包含启动、读入和输出。速度比按耗时中位数计算。[NVIDIA 渲染对比](#nvidia-渲染)另用一台搭载 RTX 5090 Laptop GPU 的 Windows 11 笔记本，进程预热后计时。每景倍速取各对耗时比的中位数。
 
 ### CPU 渲染
 
@@ -219,18 +219,18 @@ Phone、Classroom 和 Junk Shop 在 Apple M6 上完整出图并通过画质检�
 
 ### NVIDIA 渲染
 
-**[拖动比较 NeoBlender 和 Cycles，放大到 8 倍，看动画](https://nrf66y55xqjadgzv-pg.agentspace.page/#zh/glass/compare)** · [完整测法和复测命令](docs/benchmarks/2026-12-28-nvidia/README.zh-CN.md) · [编译 CUDA 和 OptiX](docs/NVIDIA.md)
+**同等画质，速度最高达 Cycles 的 9.7 倍。**
 
-| [![NeoBlender 渲染的两颗玻璃球](docs/benchmarks/2026-12-28-nvidia/glass-nb.webp)](https://nrf66y55xqjadgzv-pg.agentspace.page/#zh/glass/compare) | [![NeoBlender 渲染的机械臂](docs/benchmarks/2026-12-28-nvidia/arm-nb.webp)](https://nrf66y55xqjadgzv-pg.agentspace.page/#zh/arm/compare) |
-|:--:|:--:|
-| **玻璃透射** · 132 毫秒，Cycles 646 毫秒 | **机械臂** · 88 毫秒，Cycles 467 毫秒 |
-| 64 采样时两项画质指标均达标 | 512 采样时 SSIM 仍差一点 |
+NeoBlender 在 1080p 九景中赢了八景（平均 **3.96×**），在 4K 五景中赢了四景（平均 **5.35×**），只有转台没赢。倍速取胜出场景的几何平均。[全部 14 组结果与测法](docs/benchmarks/2026-12-31-windows-nvidia/EXR.zh-CN.md)
 
-在 Linux 上用一张 **RTX PRO 6000 Blackwell Server Edition**，六个场景同为 1080p、64 采样上限，Cycles 5.3.0 耗时为 NeoBlender 的 **3.97–5.38 倍**。两边都开 OptiX 追踪、降噪和自适应采样。计时包括写出 PNG，不含启动和加载场景。
+| [<img src="docs/benchmarks/2026-12-31-windows-nvidia/glass-nb.webp" width="640" alt="透明与磨砂玻璃球">](docs/benchmarks/2026-12-31-windows-nvidia/glass-nb.webp) | [<img src="docs/benchmarks/2026-12-31-windows-nvidia/amber-nb.webp" width="640" alt="Amber 相机的镜头和金属机身">](docs/benchmarks/2026-12-31-windows-nvidia/amber-nb.webp) | [<img src="docs/benchmarks/2026-12-31-windows-nvidia/relay-nb.webp" width="640" alt="Relay 音频控制台上的三枚旋钮">](docs/benchmarks/2026-12-31-windows-nvidia/relay-nb.webp) |
+| :---: | :---: | :---: |
+| **玻璃**<br>4K **9.7×** | **Amber**<br>1080p **4.3×** | **Relay**<br>4K **4.7×** |
+| 0.61 秒<br>Cycles 5.93 秒 | 136 毫秒<br>Cycles 584 毫秒 | 1.14 秒<br>Cycles 5.37 秒 |
 
-**画质差多少？** 用同一张 Cycles 2,048 采样图作参考。64 采样时玻璃和焦散两景同时达到 Cycles 的 PSNR 和 SSIM。法兰和建筑要到 256 采样才达标，这时仍有 **1.44 倍和 1.48 倍**的速度优势。机械臂与转台测到 512 采样，仍未同时达标。[看逐档结果](docs/benchmarks/2026-12-28-nvidia/optix-caps.csv) · [放大看 10 微米间隙对瓶底反光的影响](https://nrf66y55xqjadgzv-pg.agentspace.page/#zh/turntable/gap/4/505/600/50)
+**同为 64 采样上限**，全部场景的几何平均倍速为 **1080p 4.21×**、**4K 5.73×**。两组都用同一台 Alienware 18 Area-51（Windows 11，RTX 5090 Laptop GPU）。NeoBlender `b5889277` 与 Blender 5.3.0 Cycles 均用 OptiX 追踪和降噪。含写 PNG，不含启动和场景加载。
 
-与[优化前的主线](https://github.com/flowith-ai/neoblender/commit/31e736ab)相比，[37 组热渲染](docs/benchmarks/2026-12-28-nvidia/stills.csv)都更快。排除 PNG 写出，几何平均加速为 **1080p 1.126 倍、4K 1.107 倍**。[三景 4K、16 采样](docs/benchmarks/2026-12-28-nvidia/memory.csv)的显存峰值各少了 **2,634 MiB**。在光照一致的 [900 实例场景](docs/benchmarks/2026-12-28-nvidia/geometry.csv)里，重复出图从 217 缩短至 **69 毫秒**。
+**启动优化**仅在这台笔记本上测过，五景从启动到退出的平均耗时在有缓存时从 448 降至 378 毫秒，在空缓存时从 1,134 降至 674 毫秒。[此前 Linux 六景测试](docs/benchmarks/2026-12-28-nvidia/README.zh-CN.md)使用 RTX PRO 6000 Blackwell，1080p 同为 64 采样上限时，Cycles 耗时为 NeoBlender 的 3.97–5.38 倍。
 
 ### GPU 历史测试
 
@@ -405,7 +405,7 @@ NB_DISABLE_METAL=1 NB_OIDN_DEVICE=cpu neoblender eval examples/08_amber.nb --dev
 
 - **手工创作保留 Blender。** NeoBlender 没有桌面编辑器。雕刻、物理模拟、毛发、几何节点、形态键、UV 编辑和复杂材质节点仍适合用 Blender。
 - **只运行可信的 Python。** 原生适配器可以执行[兼容性测试集](docs/BPY_COMPAT.md)里 363 份脚本中的 346 份。开发时用过这批脚本，覆盖范围限于这些任务。布尔运算、倒角和法线可能有差异。遇到不支持的用法，可以交给已安装的 Blender，指定 `--native-only` 会禁用回退。
-- **按目标设备验收。** 部分着色特性和动画滤波依赖 CPU。GPU 的实际支持取决于驱动、场景和编译选项。NVIDIA 性能表使用 Linux 上的 RTX PRO 6000 数据。GeForce RTX 5090 Laptop GPU 也已通过 [Windows 真机冒烟测试](docs/NVIDIA.md#windows)。常驻服务支持 macOS 和 Linux。
+- **按目标设备验收。** 部分着色特性和动画滤波依赖 CPU。GPU 的实际支持取决于驱动、场景和编译选项。[NVIDIA 数据](#nvidia-渲染)来自一台搭载 RTX 5090 Laptop GPU 的 Windows 11 笔记本。常驻服务支持 macOS 和 Linux。
 - **关键镜头要复核。** 运动中的玻璃仍可能出现零星亮点。原生 IK 实现了 Blender 传统解算器的部分控制项。复杂绑定和必须严格匹配的材质应在 Blender 里确认。
 
 ## 给 Agent 和脚本的参考

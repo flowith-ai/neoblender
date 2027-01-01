@@ -1,5 +1,7 @@
 # One Blackwell GPU, three builds and six Cycles comparisons
 
+> The matched-quality results here used slightly darker Cycles reference images. Timings at the same sample cap are unaffected. [See the Windows retest with corrected lighting](../2026-12-31-windows-nvidia/EXR.md).
+
 **[Inspect the full-resolution renders and animations](https://nrf66y55xqjadgzv-pg.agentspace.page/#en/arm/compare)** · [中文](README.zh-CN.md) · [Build the NVIDIA backend](../../NVIDIA.md)
 
 December 28, 2026. The update shortened all 37 warm still-render medians. The largest savings came from glass, dense geometry and peak memory. Comparing engines answers a different question. At a common 64 spp cap, two of six NeoBlender frames reached both Cycles scores. Allowing a different cap raised that to four of six.

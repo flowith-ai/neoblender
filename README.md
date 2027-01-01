@@ -21,7 +21,7 @@ Figures come from <a href="docs/benchmarks/2026-12-28/README.md">separate tests<
 - **Building with an agent?** Ask for a five-hole plate. In one call, get a GLB, a dimensioned SVG, four views and a JSON report that confirms the mesh is watertight. [Inspect the actual files](#one-command-four-deliverables).
 - **Exporting a set of models?** Six supported Python scripts produced six GLBs in **58 ms** with one command. Blender took **385 ms** for the same scripts in an open session. [See individual and batch timings](#script-to-glb).
 - **Rendering on a CPU?** The camera below took **18.25 s and 526 MiB** on four threads. Cycles took **28.88 s and 1,082 MiB**. [Zoom into the lens reflections](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en/amber/128/cycles/6/1).
-- **Rendering on NVIDIA?** A warm 1080p glass render took **132 ms** through PNG on one Linux RTX PRO 6000 Blackwell. Cycles took **646 ms** at the same 64 spp cap. [Inspect the six scenes and see where quality falls short](https://nrf66y55xqjadgzv-pg.agentspace.page/#en/glass/compare).
+- **Rendering on NVIDIA?** At matched quality on an RTX 5090 Laptop GPU, the [4K glass scene](docs/benchmarks/2026-12-31-windows-nvidia/EXR.md) took **0.61 seconds** in NeoBlender and **5.93 seconds** in Cycles.
 - **Rendering in a browser?** Four workers brought Relay from 20.44 s to **5.61 s** in Chrome. Creating the pool took another 1.49 s. [Measure your device](https://mpwvuvxihur3fdwn-pg.agentspace.page/#en/relay/800/12/4).
 - **Handing work to an artist?** Export an editable `.blend` through Blender. Keep using Blender for interactive modeling, simulation and complex node graphs.
 
@@ -97,7 +97,7 @@ neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb
 
 **[Compare the three renders at 1×, 3× or 6×](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en)** · [Method and 30 PNGs](docs/benchmarks/2026-12-28/README.md) · [Raw timings](docs/benchmarks/2026-12-28/metrics.csv) · [Recalculate the scores](docs/benchmarks/2026-12-28/verify.py)
 
-Blender 5.3.0 and NeoBlender [75f38f83](https://github.com/flowith-ai/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) ran on one Mac mini M4 Pro with 64 GiB. The CPU still timings include process launch, input and output. [NVIDIA results](#nvidia-rendering) use a separate machine and warm processes. Ratios use median elapsed times.
+Blender 5.3.0 and NeoBlender [75f38f83](https://github.com/flowith-ai/neoblender/commit/75f38f83d8a037f7345d0d5b2fa4acdd7f698d93) ran on one Mac mini M4 Pro with 64 GiB. The CPU still timings include process launch, input and output. Ratios use median elapsed times. The [NVIDIA comparisons](#nvidia-rendering) ran in warm processes on a Windows 11 laptop with an RTX 5090 Laptop GPU. Each scene’s speedup is the median of paired time ratios.
 
 ### CPU rendering
 
@@ -219,18 +219,18 @@ Phone, Classroom and Junk Shop completed and passed the image checks on an Apple
 
 ### NVIDIA rendering
 
-**[Slide between NeoBlender and Cycles, zoom to 8× and play the animations](https://nrf66y55xqjadgzv-pg.agentspace.page/#en/glass/compare)** · [Reproduce the results](docs/benchmarks/2026-12-28-nvidia/README.md) · [Build for CUDA and OptiX](docs/NVIDIA.md)
+**Up to 9.7× as fast as Cycles at matched quality.**
 
-| [![Two glass spheres rendered by NeoBlender](docs/benchmarks/2026-12-28-nvidia/glass-nb.webp)](https://nrf66y55xqjadgzv-pg.agentspace.page/#en/glass/compare) | [![Robot arm rendered by NeoBlender](docs/benchmarks/2026-12-28-nvidia/arm-nb.webp)](https://nrf66y55xqjadgzv-pg.agentspace.page/#en/arm/compare) |
-|:--:|:--:|
-| **Glass** · 132 ms vs. 646 ms in Cycles | **Robot arm** · 88 ms vs. 467 ms in Cycles |
-| Both Cycles image scores met at 64 spp | SSIM still below target at 512 spp |
+NeoBlender won 8 of 9 scenes at 1080p (**3.96×** on average) and 4 of 5 at 4K (**5.35×** on average). Only the turntable fell short. Averages are geometric means over the wins. [All 14 results and methodology](docs/benchmarks/2026-12-31-windows-nvidia/EXR.md)
 
-On a **Linux RTX PRO 6000 Blackwell Server Edition**, Cycles 5.3.0 took **3.97–5.38×** as long per image across six 1080p scenes at the same 64 spp cap. Both engines used OptiX tracing and denoising with adaptive sampling enabled. Times include PNG writing and exclude startup and scene loading.
+| [<img src="docs/benchmarks/2026-12-31-windows-nvidia/glass-nb.webp" width="640" alt="Clear and frosted glass spheres">](docs/benchmarks/2026-12-31-windows-nvidia/glass-nb.webp) | [<img src="docs/benchmarks/2026-12-31-windows-nvidia/amber-nb.webp" width="640" alt="Lens and metal body of the Amber camera">](docs/benchmarks/2026-12-31-windows-nvidia/amber-nb.webp) | [<img src="docs/benchmarks/2026-12-31-windows-nvidia/relay-nb.webp" width="640" alt="Three dials on the Relay audio console">](docs/benchmarks/2026-12-31-windows-nvidia/relay-nb.webp) |
+| :---: | :---: | :---: |
+| **Glass**<br>4K **9.7×** | **Amber**<br>1080p **4.3×** | **Relay**<br>4K **4.7×** |
+| 0.61 s<br>Cycles 5.93 s | 136 ms<br>Cycles 584 ms | 1.14 s<br>Cycles 5.37 s |
 
-**How close were the images?** Against the same 2,048 spp Cycles reference, glass and caustics met both Cycles 64 spp scores at the common cap. Flange and pavilion needed 256 spp, retaining **1.44× and 1.48×** speedups. The arm and turntable missed at every tested cap through 512 spp. [All scores](docs/benchmarks/2026-12-28-nvidia/optix-caps.csv) · [Why a 10 µm gap matters](https://nrf66y55xqjadgzv-pg.agentspace.page/#en/turntable/gap/4/505/600/50)
+**Same sample cap.** With both engines capped at 64 samples per pixel, the geometric mean speedup across all scenes was **4.21× at 1080p** and **5.73× at 4K**. Both comparisons ran on one Alienware 18 Area-51 with Windows 11 and a GeForce RTX 5090 Laptop GPU. NeoBlender `b5889277` and Blender 5.3.0 Cycles used OptiX tracing and denoising. Timings include PNG output and exclude startup and scene loading.
 
-Compared with [the previous main](https://github.com/flowith-ai/neoblender/commit/31e736ab), warm rendering without PNG output improved by **1.126× at 1080p** and **1.107× at 4K** across [37 measurements](docs/benchmarks/2026-12-28-nvidia/stills.csv), using geometric means. Sampled 4K VRAM fell by **2,634 MiB** in [three 16 spp tests](docs/benchmarks/2026-12-28-nvidia/memory.csv). The [900-instance scene](docs/benchmarks/2026-12-28-nvidia/geometry.csv) went from 217 to **69 ms** on repeat renders with identical lighting.
+In a **CLI startup** test on this laptop only, mean time from launch to exit across five scenes fell from 448 to 378 ms with a warm cache and from 1,134 to 674 ms with an empty cache. In an [earlier Linux test](docs/benchmarks/2026-12-28-nvidia/README.md) on an RTX PRO 6000 Blackwell, Cycles took 3.97–5.38× as long across six 1080p scenes at the same 64-sample cap.
 
 ### Earlier GPU tests
 
@@ -406,7 +406,7 @@ This earlier gallery used Metal on an M4 Pro. Each caption gives the median of t
 
 - **Use Blender for hands-on work.** NeoBlender has no desktop editor. For sculpting, physics, hair, Geometry Nodes, shape keys, UV editing and complex shader graphs, keep Blender in the workflow.
 - **Run only trusted Python.** The native adapter can run 346 of 363 scripts in the [compatibility corpus](docs/BPY_COMPAT.md). That corpus helped guide development. It covers a slice of the API. Booleans, bevels and smooth normals can differ. Unsupported scripts can fall back to installed Blender unless you pass `--native-only`.
-- **Check the target device.** Some shading features and movie filters require the CPU. GPU support depends on the driver, scene and build. The NVIDIA benchmark tables use Linux on an RTX PRO 6000. The [Windows smoke test](docs/NVIDIA.md#windows) also passed on a GeForce RTX 5090 Laptop GPU. The resident daemon runs on macOS and Linux.
+- **Check the target device.** Some shading features and movie filters require the CPU. GPU support depends on the driver, scene and build. The [NVIDIA results](#nvidia-rendering) cover one RTX 5090 Laptop GPU on Windows 11. The resident daemon runs on macOS and Linux.
 - **Review critical shots.** Glass can still sparkle in motion. The native IK solver covers Blender’s legacy solver with a subset of its controls. Verify complex rigs and exact material matches in Blender.
 
 ## Reference for agents and scripts

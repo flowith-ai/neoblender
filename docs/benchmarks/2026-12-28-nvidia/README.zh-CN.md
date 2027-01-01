@@ -1,5 +1,7 @@
 # 一张 NVIDIA 显卡，三个版本，六景对照 Cycles
 
+> 本页的等画质结果基于偏暗的 Cycles 参考图，同采样上限的耗时不受影响。[查看修正光照后的 Windows 复测](../2026-12-31-windows-nvidia/EXR.zh-CN.md)。
+
 **[放大看原图和动画](https://nrf66y55xqjadgzv-pg.agentspace.page/#zh/arm/compare)** · [English](README.md) · [编译说明](../../NVIDIA.md)
 
 2026 年 12 月 28 日。NeoBlender 新版在 37 组静帧测试中全部缩短了热渲染时间，玻璃、大量实例和峰值显存受益尤为明显。和 Cycles 比画质时，双方上限同为 64 采样，有两景同时达到两项指标。允许 NeoBlender 改变采样上限后，六景中四景达标。
