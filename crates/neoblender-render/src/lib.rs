@@ -22,6 +22,8 @@ mod cache_dir;
 pub use cache_dir::use_portable_math_cache;
 mod clock;
 mod contact_pair;
+#[cfg(any(feature = "cuda", test))]
+mod cuda_env;
 #[cfg(feature = "cuda")]
 mod cuda_pt;
 pub mod cycles_tex;

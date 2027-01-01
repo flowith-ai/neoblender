@@ -1,18 +1,24 @@
-"""Guarded, serial launcher. Run from repository root on macOS."""
+"""Run from repository root. The guarded timing modes require macOS."""
 
 import argparse
 import contextlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
-import quiet
 from snapshot import Snapshot
 
-sys.path.pop(0)  # Keep production.score ahead of the unrelated core scorer.
+if sys.platform == "darwin":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
+    import quiet
+
+    sys.path.pop(0)  # Keep production.score ahead of the unrelated core scorer.
+else:
+    quiet = None
 
 SCENES = {
     "classroom": "classroom/classroom",
@@ -214,7 +220,16 @@ def main():
         p.error("height 8-1080, 1-5 runs, 1-32 chunks required")
     if not 1 <= args.parts <= 32 or (args.parts > 1 and args.chunks < 2):
         p.error("split raw references into batches of at least two chunks")
-    os.nice(12)
+    if quiet is None:
+        if args.mode != "capture":
+            p.error("guarded benchmark runs require macOS, only capture is portable")
+        blender = shutil.which(os.environ.get("NEOBLENDER_BLENDER", "blender"))
+        if not blender:
+            p.error("set NEOBLENDER_BLENDER to your Blender executable")
+    else:
+        blender = BLENDER
+        os.nice(12)
+        quiet.ALLOWED.add("production")
     os.environ.update(
         RAYON_NUM_THREADS="5",
         OPENBLAS_NUM_THREADS="1",
@@ -224,7 +239,6 @@ def main():
         NB_BENCH_TIMEOUT_S="120",
         NB_BENCH_MEASURE_LAUNCH="1",
     )
-    quiet.ALLOWED.add("production")
     for name in args.scenes:
         src = Path("target/scenes", SCENES[name] + ".blend").resolve(strict=True)
         base = ROOT / name / args.round
@@ -306,7 +320,7 @@ def main():
             log = base / (job["tag"] + (f".p{part}" if args.parts > 1 else "") + ".log")
             if args.mode == "capture":
                 lookup = time.perf_counter()
-                snapshot = Snapshot(base.parent, src, args.height, BLENDER)
+                snapshot = Snapshot(base.parent, src, args.height, blender)
                 cached = None if args.fresh else snapshot.restore(base)
                 lookup_ms = (time.perf_counter() - lookup) * 1000
                 if cached is not None:
@@ -343,7 +357,7 @@ def main():
                     os.environ["NB_ADAPTIVE"] = "0" if ref or args.probe or args.height > 540 else "0.01"
             else:
                 cmd = [
-                    BLENDER,
+                    blender,
                     "-b",
                     "--factory-startup",
                     "-Y",
@@ -366,15 +380,24 @@ def main():
                     sampling_environment(job.get("light_sampling")),
                     scene_transport(limits, args.profile),
                 ):
-                    code = quiet.main(cmd)
+                    if quiet is None:
+                        # Only snapshot inputs are produced here. Use the same
+                        # capture script, cache validation and atlas handling.
+                        code = subprocess.run(
+                            cmd, stdout=f, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, NB_BENCH_LAUNCH_NS=str(time.time_ns())),
+                        ).returncode
+                    else:
+                        code = quiet.main(cmd)
                 if code != 75:
                     break
                 time.sleep(2)
-            if code:
-                print(log.read_text()[-1200:])
-                raise SystemExit(code)
             child_done_ns = time.time_ns()
-            rows = [json.loads(s[7:]) for s in log.read_text().splitlines() if s.startswith("RESULT ")]
+            output = log.read_text(encoding="utf-8", errors="replace")
+            if code:
+                print(output[-1200:])
+                raise SystemExit(code)
+            rows = [json.loads(s[7:]) for s in output.splitlines() if s.startswith("RESULT ")]
             if len(rows) != 1:
                 raise RuntimeError(str(log))
             print(rows[0], flush=True)
@@ -387,27 +410,9 @@ def main():
                 if rows[0].get("seeds") != seeds or len(rows[0]["ms"]) != len(seeds):
                     raise RuntimeError(f"wrong seeds or sample count: {log}")
             if args.mode == "capture":
-                from concurrent.futures import ThreadPoolExecutor
+                from height_fields import finish_capture
 
-                from PIL import Image
-
-                side = rows[0]["atlas_side"]
-                count = rows[0]["tiles"]
-
-                def split(i, base=base, side=side, count=count):
-                    with Image.open(base / f"tiles{i}.tga") as atlas:
-                        assert atlas.width == atlas.height == 384 * side
-                        for k in range(min(side * side, count - i * side * side)):
-                            x, y = k % side * 384, (side - 1 - k // side) * 384
-                            atlas.crop((x, y, x + 384, y + 384)).save(
-                                base / f"map{i * side * side + k}.png", compress_level=1
-                            )
-
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    list(pool.map(split, range((count + side * side - 1) // (side * side))))
-                from height_fields import finish
-
-                finish(base, json.loads((base / "scene.json").read_text())["materials"])
+                finish_capture(base, rows[0]["atlas_side"], rows[0]["tiles"])
                 start = rows[0].pop("launch_ns")
                 cached_ok = snapshot.save(base, rows[0])
                 rows[0].update(

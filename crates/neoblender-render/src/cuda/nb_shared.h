@@ -12,6 +12,12 @@
 extern "C" {
 #endif
 
+// Still flags shared with cuda_pt.rs. Any nonzero value enables the
+// lens, receiver and transport corrections. Movies leave all bits clear.
+#define NB_ORDERED_ENV 2u
+#define NB_DUAL_FILTER 4u
+#define NB_BUDGET_FILTER 8u
+
 // What the local light-selection weights read of an analytic light (round 14), in the launch parameters so every
 // lane of a warp reads the same light through the constant cache. a = (centre / position xyz, luminance of Le);
 // b = (rect normal or spot axis xyz, rect area or point radius); c = (kind 0 rect / 1 point / 2 sun, has_spot,
@@ -35,7 +41,7 @@ typedef struct NbParams {
     uint32_t has_transparent, n_opaque;
     float fog_color_density[4];
     float adaptive_threshold;
-    uint32_t adaptive_min_spp, has_cam_motion, pad_a1;
+    uint32_t adaptive_min_spp, has_cam_motion, quality;  // NB_OPTIX_QUALITY for still renders
     // End-of-shutter xyz bases, w = aperture, focus, half_w and half_h respectively.
     float eye1[4], fwd1[4], right1[4], up1[4];
     // Captured three.js scenes (docs/PBR_PARITY.md rounds 8-9; read only by the extended kernels, fc_ext):
@@ -56,6 +62,8 @@ typedef struct NbParams {
     uint32_t n_lightw;    // analytic lights in lightw (all of them whenever local selection applies)
     float mesh_sphere[4];
     NbLightW lightw[NB_MAX_LIGHTW];
+    uint32_t bounce_limits[4];  // diffuse, glossy, transmission, use source transport
+    float transport[4];        // direct clamp, indirect clamp, inverse filter glossy, reserved
 } NbParams;
 
 // Image maps (same records as metal_pt.rs ImageDescG / TexMatG / TexTriG). info = (atlas offset, width, height,

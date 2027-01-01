@@ -1107,8 +1107,8 @@ NB_INLINE float4 eval_slot(const Closure &c, int slot, float3 wi, float3 wo, boo
     return f4(c.wt[S_GLASS] * (is_trans ? tr : refl) * g, pdf);
 }
 
-NB_INLINE float4 eval_closure(const Closure &c, float3 wi, float3 wo) {
-    bool geo_trans = dot(c.ng, wo) < 0.0f;
+NB_INLINE float4 eval_closure(const Closure &c, float3 wi, float3 wo, bool smooth_front = false) {
+    bool geo_trans = !smooth_front && dot(c.ng, wo) < 0.0f;
     float3 f = f3(0.0f);
     float pdf = 0.0f;
 #pragma unroll
@@ -1234,6 +1234,21 @@ NB_INLINE float env_pdf(float3 d) {
     uint32_t j = min((uint32_t)((1.0f - uv.y) * (float)PP().env_h), PP().env_h - 1);
     return env_pdf_texel(i, j);
 }
+// Invert an inclusive CDF. Keep the residual within each bin so the same two
+// Sobol coordinates select both the texel and the solid angle inside it.
+NB_INLINE uint32_t env_invert(const double *cdf, const uint2 *guide, uint32_t bins, float u, float &f) {
+    // The lookup only brackets the exact inverse. Do the bucket multiplication
+    // in double precision so inputs adjacent to boundaries keep the right bin.
+    uint2 bounds = guide[min((uint32_t)(double(u) * bins), bins - 1u)];
+    uint32_t lo = bounds.x, hi = bounds.y;
+    while (lo + 1 < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (cdf[mid - 1] <= u) lo = mid; else hi = mid;
+    }
+    double l = lo ? cdf[lo - 1] : 0.0;
+    f = float((u - l) / (cdf[lo] - l));
+    return lo;
+}
 NB_INLINE bool env_sample(float u1, float u2, float extra, float3 &d, float3 &le, float &pdf) {
     if (env_black()) return false;
     if (PP().env_solid == 1u) {
@@ -1246,27 +1261,38 @@ NB_INLINE bool env_sample(float u1, float u2, float extra, float3 &d, float3 &le
         return true;
     }
     uint32_t w = PP().env_w, h = PP().env_h;
-    // Match EnvMap::sample_refined, including the random dimensions. Use both
-    // 24-bit draws before scaling so large maps keep sub-bucket precision.
-    const uint32_t count = w * h;
-    const double scaled = (double(u1) + double(extra) * 0x1p-24) * double(count);
-    const uint32_t idx = min(uint32_t(scaled), count - 1u);
-    const float rem = clampf(float(scaled - double(idx)), 0.0f, 1.0f);
-    const NbAlias e = ENV_ALIAS(idx);
-    const bool direct = rem < e.prob;
-    const uint32_t k = direct ? idx : e.alias;
-    // Remap the selected interval to a uniform horizontal texel offset.
-    const float width = direct ? e.prob : 1.0f - e.prob;
-    const float offset = direct ? rem : rem - e.prob;
-    float fx = width > 0.0f ? clampf(offset / width, 0.0f, 1.0f) : 0.5f;
+    uint32_t i, j;
+    float fx;
+    float row_y = u2;
+    if (PP().quality & NB_ORDERED_ENV) {
+        const double *cdf = (const double *)params.env_alias;
+        const uint2 *guide = (const uint2 *)(cdf + h + h * w);
+        uint32_t ny = (h + 3u) / 4u, nx = (w + 3u) / 4u;
+        j = env_invert(cdf, guide, ny, u1, row_y);
+        i = env_invert(cdf + h + j * w, guide + ny + j * nx, nx, u2, fx);
+    } else {
+        // Match EnvMap::sample_refined, including the random dimensions. Use both
+        // 24-bit draws before scaling so large maps keep sub-bucket precision.
+        const uint32_t count = w * h;
+        const double scaled = (double(u1) + double(extra) * 0x1p-24) * double(count);
+        const uint32_t idx = min(uint32_t(scaled), count - 1u);
+        const float rem = clampf(float(scaled - double(idx)), 0.0f, 1.0f);
+        const NbAlias e = ENV_ALIAS(idx);
+        const bool direct = rem < e.prob;
+        const uint32_t k = direct ? idx : e.alias;
+        // Remap the selected interval to a uniform horizontal texel offset.
+        const float width = direct ? e.prob : 1.0f - e.prob;
+        const float offset = direct ? rem : rem - e.prob;
+        fx = width > 0.0f ? clampf(offset / width, 0.0f, 1.0f) : 0.5f;
+        j = k / w;
+        i = k - j * w;
+    }
     // Invert the Mapping rotation for source-to-world sampling.
     fx += PP().env_solid_color[3] * (float)w;
-    uint32_t j = k / w;
-    uint32_t i = k - j * w;
     // Linearly sample z using sin²(theta/2) from the nearer pole, as in EnvMap::sample.
     bool south = j >= h - j;
     uint32_t row = south ? h - 1u - j : j;
-    float fy = south ? 1.0f - u2 : u2;
+    float fy = south ? 1.0f - row_y : row_y;
     float delta = 0.5f * PI_F / (float)h;
     float a = sinf((float)row * delta), b = sinf((float)(row + 1u) * delta);
     float q = clampf(a * a + fy * (b * b - a * a), 0.0f, 1.0f);
@@ -1345,9 +1371,25 @@ struct LightSample { float3 dir; float dist; float3 le; float pdf; bool mis; };
 #define MAX_LOCAL_LIGHTS 16u
 #define LIGHT_MIX_FLOOR 0.02f
 
+// Store the receiver's shading normal in the 11 free bits of WfState::meta.
+// Quantize before BOTH the direct draw and the reverse MIS lookup. This is
+// only a proposal distribution, never the normal used for shading.
+NB_INLINE uint32_t encode_receiver(float3 n) {
+    float k = 15.5f / fmaxf(1e-20f, fabsf(n.x) + fabsf(n.y) + fabsf(n.z));
+    return __float2uint_rn(n.x * k + 15.5f) | (__float2uint_rn(n.y * k + 15.5f) << 5) |
+           (n.z < 0.0f ? 1024u : 0u);
+}
+NB_INLINE float3 decode_receiver(uint32_t bits) {
+    // A projected unit normal cannot encode x = y = -1. Zero therefore
+    // represents a two-sided receiver without needing an extra state bit.
+    if (!bits) return f3(0.0f);
+    float x = (float)(bits & 31u) - 15.5f, y = (float)((bits >> 5) & 31u) - 15.5f;
+    float z = fmaxf(0.0f, 15.5f - fabsf(x) - fabsf(y));
+    return safe_normalize(f3(x, y, (bits & 1024u) ? -z : z));
+}
 // Local irradiance estimate [W/m^2] of selection entry `idx` at `p`; 0 only where its contribution is certainly 0
 // (behind a one-sided rect light, strictly outside a spot cone).
-NB_INLINE float light_local_weight(float3 p, uint32_t idx) {
+NB_INLINE float light_local_weight(float3 p, uint32_t idx, float3 recv) {
     const NbParams &P = PP();
     if ((int)idx == P.env_entry) return P.env_irrad;
     if ((int)idx == P.mesh_entry) {
@@ -1368,7 +1410,11 @@ NB_INLINE float light_local_weight(float3 p, uint32_t idx) {
         float dist2 = dot(to, to);
         float d2 = fmaxf(dist2, 0.25f * area);
         float cos_e = fmaxf(dot_front / sqrtf(dist2 + 1e-12f), 0.05f);
-        return le * area * cos_e / d2;
+        float weight = le * area * cos_e / d2;
+        if (!P.quality || is_zero(recv)) return weight;
+        // Keep rectangles crossing the horizon in the proposal.
+        float cos_r = dot(recv, to) * rsqrtf(dist2 + 1e-12f);
+        return weight * (0.03f + 0.97f * fmaxf(cos_r, 0.0f));
     }
     if (kind == 1u) {
         float3 lp = v3(l.a);
@@ -1402,15 +1448,16 @@ NB_INLINE float light_local_weight(float3 p, uint32_t idx) {
 }
 
 // Exact selection probability of entry `target` at `p` (must match select_light for unbiased MIS).
-NB_COLD float light_sel_pdf(float3 p, uint32_t target) {
+NB_COLD float light_sel_pdf(float3 p, uint32_t target, uint32_t code) {
+    float3 recv = PP().quality ? decode_receiver(code) : f3(0.0f);
     const uint32_t n = PP().n_sel;
     if (n == 0u) return 0.0f;
     if (n > MAX_LOCAL_LIGHTS || PP().light_mode == 1u) return SEL_PDF(target);
-    if (n == 1u) return light_local_weight(p, 0u) > 0.0f ? 1.0f : 0.0f;
+    if (n == 1u) return light_local_weight(p, 0u, recv) > 0.0f ? 1.0f : 0.0f;
     float sum_w = 0.0f, tw = 0.0f;
     uint32_t n_pos = 0u;
     for (uint32_t i = 0u; i < n; i++) {
-        float w = light_local_weight(p, i);
+        float w = light_local_weight(p, i, recv);
         if (w > 0.0f) {
             sum_w += w;
             n_pos += 1u;
@@ -1422,7 +1469,7 @@ NB_COLD float light_sel_pdf(float3 p, uint32_t target) {
 }
 
 // Pick a selection entry at `p` with `u`; false when nothing can light `p`.
-NB_COLD bool select_light(float3 p, float u, uint32_t &idx, float &psel) {
+NB_COLD bool select_light(float3 p, float u, uint32_t &idx, float &psel, float3 recv) {
     const uint32_t n = PP().n_sel;
     if (n == 0u) return false;
     if (n > MAX_LOCAL_LIGHTS || PP().light_mode == 1u) {
@@ -1433,13 +1480,13 @@ NB_COLD bool select_light(float3 p, float u, uint32_t &idx, float &psel) {
     if (n == 1u) {
         idx = 0u;
         psel = 1.0f;
-        return light_local_weight(p, 0u) > 0.0f;
+        return light_local_weight(p, 0u, recv) > 0.0f;
     }
     // Two passes over the (cheap) weights instead of a local array.
     float sum_w = 0.0f;
     uint32_t n_pos = 0u, last_pos = 0u;
     for (uint32_t i = 0u; i < n; i++) {
-        float w = light_local_weight(p, i);
+        float w = light_local_weight(p, i, recv);
         if (w > 0.0f) {
             sum_w += w;
             n_pos += 1u;
@@ -1450,7 +1497,7 @@ NB_COLD bool select_light(float3 p, float u, uint32_t &idx, float &psel) {
     const float inv_sum = (1.0f - LIGHT_MIX_FLOOR) / sum_w, floor_p = LIGHT_MIX_FLOOR / (float)n_pos;
     float acc = 0.0f;
     for (uint32_t i = 0u; i < n; i++) {
-        float w = light_local_weight(p, i);
+        float w = light_local_weight(p, i, recv);
         if (w > 0.0f) {
             float prob = w * inv_sum + floor_p;
             acc += prob;
@@ -1499,10 +1546,10 @@ NB_INLINE bool round_light_hit(const NbLightG &l, float3 o, float3 d, float3 sou
     return false;
 }
 
-NB_INLINE bool sample_light(float3 p, float4 u, LightSample &out) {
+NB_INLINE bool sample_light(float3 p, float4 u, LightSample &out, float3 recv) {
     uint32_t idx;
     float psel;
-    if (!select_light(p, u.x, idx, psel)) return false;
+    if (!select_light(p, u.x, idx, psel, recv)) return false;
     if ((int)idx == PP().env_entry) {
         float3 d, le; float pdf;
         if (!env_sample(u.y, u.z, u.w, d, le, pdf)) return false;
@@ -1606,7 +1653,11 @@ NB_INLINE bool sample_light(float3 p, float4 u, LightSample &out) {
 
 NB_INLINE void add_clamped(float3 &L, float3 cc, int bounce_for_clamp) {
     if (!finite3(cc)) return;
-    if (bounce_for_clamp > 0) {
+    if (PP().bounce_limits[3]) {
+        float limit = PP().transport[bounce_for_clamp > 0 ? 1 : 0];
+        float s = fabsf(cc.x) + fabsf(cc.y) + fabsf(cc.z);
+        if (limit > 0.0f && s > limit) cc *= limit / s;
+    } else if (bounce_for_clamp > 0) {
         float s = fabsf(cc.x) + fabsf(cc.y) + fabsf(cc.z);
         if (s > CLAMP_INDIRECT) cc *= CLAMP_INDIRECT / s;
     }
@@ -1641,6 +1692,7 @@ NB_INLINE bool wants_ideal_guide(const NbMatG &m) {
 // Per-thread path state; path_step advances one segment (exactly the CPU tracer's loop body).
 struct PathState {
     float3 o, d, tp, L, albedo, normal, aov_tp;
+    uint32_t receiver;
     float mis_pdf, min_ray_pdf, path_len, prim_depth;
     // Distance back along the ray to the last real scatter: alpha/null hits keep the MIS origin (PBR_PARITY Round 10).
     float mis_distance;
@@ -1655,6 +1707,7 @@ NB_INLINE void path_init(PathState &st, float3 o, float3 d) {
     st.mis_pdf = 0.0f; st.min_ray_pdf = NB_FLT_MAX; st.path_len = 0.0f; st.prim_depth = 65000.0f;
     st.mis_distance = 0.0f;
     st.raster_depth = -1.0f;
+    st.receiver = 0u;
     st.bounce = 0; st.n_diff = 0; st.n_gloss = 0; st.n_trans = 0; st.n_transp = 0; st.guard = 0;
     st.skip_tri = NO_TRI;
     st.camera_ray = true; st.terminate_next = false; st.aov_open = true;
@@ -1674,15 +1727,45 @@ NB_INLINE float3 source_fog(const NbParams &P, float3 c, float z) {
     return c + (v3(P.fog_color) - c) * a;
 }
 
-NB_INLINE float vol_eq_pdf(float3 o, float3 d, float t_geo, float3 lp, float t) {
-    float3 to_l = lp - o;
-    float delta = dot(to_l, d);
-    float d_sq = fmaxf(dot(to_l, to_l) - delta * delta, 1e-8f);
-    float big_d = sqrtf(d_sq);
-    float ta = atan2f(-delta, big_d);
-    float tb = isfinite(t_geo) ? atan2f(t_geo - delta, big_d) : (0.5f * PI_F);
+// Use one interval for the equiangular draw and its density. The
+// direction from the source to the ray is v*cos(theta) + d*sin(theta),
+// with v pointing to the nearest point on the ray's line. Intersect
+// this arc with the spot cone. Return true only for a restricted arc.
+NB_INLINE bool vol_eq_range(float3 o, float3 d, float t_geo, const NbLightG &l, float &delta,
+                            float &d_sq, float &big_d, float &ta, float &tb) {
+    float3 to_l = v3(l.a) - o;
+    delta = dot(to_l, d);
+    bool spot = PP().quality && l.kind == 1u && l.has_spot && l.b[3] > 0.0f;
+    // Avoid cancellation when the ray nearly intersects the light.
+    float3 perp = d * delta - to_l;
+    d_sq = fmaxf(spot ? dot(perp, perp) : dot(to_l, to_l) - delta * delta, 1e-8f);
+    big_d = sqrtf(d_sq);
+    ta = atan2f(-delta, big_d);
+    tb = isfinite(t_geo) ? atan2f(t_geo - delta, big_d) : (0.5f * PI_F);
+    if (!spot || d_sq <= 1e-8f) return false;
+    const float3 axis = v3(l.b);
+    const float x = dot(perp / big_d, axis);
+    const float y = dot(d, axis);
+    const float r2 = x * x + y * y;
+    if (r2 <= l.b[3] * l.b[3]) return false;
+    const float mid = atan2f(y, x);
+    const float half_angle = acosf(fminf(1.0f, l.b[3] * rsqrtf(r2)));
+    const float lo = fmaxf(ta, mid - half_angle);
+    const float hi = fminf(tb, mid + half_angle);
+    if (hi - lo <= 1e-5f) return false;
+    ta = lo;
+    tb = hi;
+    return true;
+}
+
+NB_INLINE float vol_eq_pdf(float3 o, float3 d, float t_geo, const NbLightG &l, float t, float p_exp) {
+    float delta, d_sq, big_d, ta, tb;
+    if (vol_eq_range(o, d, t_geo, l, delta, d_sq, big_d, ta, tb)) {
+        float theta = atan2f(t - delta, big_d);
+        if (theta < ta || theta > tb) return 0.0f;
+    }
     float dt = tb - ta;
-    if (dt <= 1e-6f) return 0.0f;
+    if (dt <= 1e-6f) return PP().quality ? p_exp : 0.0f;
     float dist_sq = d_sq + (t - delta) * (t - delta);
     return big_d / (dt * dist_sq);
 }
@@ -1697,33 +1780,41 @@ NB_INLINE bool sample_vol_distance(float3 o, float3 d, float t_geo, float u0, fl
     if (c_exp <= 1e-7f) return false;
 
     uint32_t n_fin = 0u;
+    // Only finite emitters contribute in a homogeneous world medium.
+    // Point spots have zero support outside their cones, so the angular
+    // proposals alone cover the integrand if all emitters are point spots.
+    // For finite sources and mixed lights retain full exponential support.
+    bool cones_only = P.quality && P.mesh_entry < 0;
     for (uint32_t li = 0u; li < P.n_lights; li++) {
-        uint32_t k = LIGHT(li).kind;
-        if (k == 0u || k == 1u) n_fin += 1u;
+        const NbLightG &l = LIGHT(li);
+        if (l.kind == 0u || l.kind == 1u) {
+            ++n_fin;
+            cones_only = cones_only && l.kind == 1u && l.has_spot && l.a[3] == 0.0f;
+        }
     }
     float t_cap = isfinite(t_geo) ? (t_geo * (1.0f - 1e-5f)) : 1e9f;
-    float t;
-    if (n_fin == 0u || u0 < 0.5f) {
-        t = clampf(-logf(fmaxf(1.0f - u1 * c_exp, 1e-7f)) / d_guide, fminf(1e-6f, t_cap), t_cap);
-    } else {
-        uint32_t pick = min((uint32_t)(((u0 - 0.5f) * 2.0f) * (float)n_fin), n_fin - 1u);
+    float t = 0.0f;
+    bool exponential = n_fin == 0u || (!cones_only && u0 < 0.5f);
+    if (!exponential) {
+        float choice = cones_only ? u0 : (u0 - 0.5f) * 2.0f;
+        uint32_t pick = min((uint32_t)(choice * (float)n_fin), n_fin - 1u);
         uint32_t idx = 0u;
-        float3 lp = f3(0.0f);
+        uint32_t selected = 0u;
         for (uint32_t li = 0u; li < P.n_lights; li++) {
             const NbLightG &l = LIGHT(li);
             if (l.kind == 0u || l.kind == 1u) {
-                if (idx == pick) { lp = v3(l.a); break; }
+                if (idx == pick) { selected = li; break; }
                 idx += 1u;
             }
         }
-        float3 to_l = lp - o;
-        float delta = dot(to_l, d);
-        float d_sq = fmaxf(dot(to_l, to_l) - delta * delta, 1e-8f);
-        float big_d = sqrtf(d_sq);
-        float ta = atan2f(-delta, big_d);
-        float tb = isfinite(t_geo) ? atan2f(t_geo - delta, big_d) : (0.5f * PI_F);
-        t = clampf(delta + big_d * tanf(ta + u1 * (tb - ta)), fminf(1e-6f, t_cap), t_cap);
+        float delta, d_sq, big_d, ta, tb;
+        vol_eq_range(o, d, t_geo, LIGHT(selected), delta, d_sq, big_d, ta, tb);
+        // A collapsed arc cannot define a density. Fall back for this
+        // mixture component, also accounted for in vol_eq_pdf.
+        exponential = P.quality && tb - ta <= 1e-6f;
+        if (!exponential) t = clampf(delta + big_d * tanf(ta + u1 * (tb - ta)), fminf(1e-6f, t_cap), t_cap);
     }
+    if (exponential) t = clampf(-logf(fmaxf(1.0f - u1 * c_exp, 1e-7f)) / d_guide, fminf(1e-6f, t_cap), t_cap);
     float p_exp = d_guide * expf(-d_guide * t) / c_exp;
     float pdf_t;
     if (n_fin == 0u) {
@@ -1732,9 +1823,9 @@ NB_INLINE bool sample_vol_distance(float3 o, float3 d, float t_geo, float u0, fl
         float eq_sum = 0.0f;
         for (uint32_t li = 0u; li < P.n_lights; li++) {
             const NbLightG &l = LIGHT(li);
-            if (l.kind == 0u || l.kind == 1u) eq_sum += vol_eq_pdf(o, d, t_geo, v3(l.a), t);
+            if (l.kind == 0u || l.kind == 1u) eq_sum += vol_eq_pdf(o, d, t_geo, l, t, p_exp);
         }
-        pdf_t = 0.5f * p_exp + 0.5f * (eq_sum / (float)n_fin);
+        pdf_t = cones_only ? eq_sum / (float)n_fin : 0.5f * p_exp + 0.5f * (eq_sum / (float)n_fin);
     }
     if (!(pdf_t > 1e-12f)) return false;
     out_t = t;
@@ -1797,6 +1888,14 @@ NB_INLINE void gen_camera_ray(uint32_t px, uint32_t py, uint32_t si, Sampler &s,
     o = eye;
     d = dir;
     if (aperture > 0.0f) {
+        // Give the aperture its own well-stratified 2D projection without
+        // shifting any subsequent dimension group on the path.
+        if (P.quality) {
+            Sampler lens_sampler = {s.pixel_seed ^ 0xbb67ae85u, si, 0u};
+            float4 lens_uv = next4(lens_sampler);
+            uc.z = lens_uv.x;
+            uc.w = lens_uv.y;
+        }
         float2 dd = sample_disk(uc.z, uc.w);
         float3 lens = right * (dd.x * aperture) + up * (dd.y * aperture);
         float ft = focus / fmaxf(dot(dir, fwd), 1e-6f);
@@ -1807,6 +1906,23 @@ NB_INLINE void gen_camera_ray(uint32_t px, uint32_t py, uint32_t si, Sampler &s,
 }
 
 struct HitG { bool hit; float t; float u; float v; uint32_t tri; };
+
+// At the terminator a smooth convex surface can face a light below its
+// triangle plane. Estimate the height of the curved patch by projecting
+// onto its three tangent planes. For a quadratic surface the weighted
+// mean of those heights is twice the displacement from the triangle.
+NB_INLINE float convex_lift(const HitG &h, const NbTriG &tri, float3 ng, float3 dir) {
+    float3 a = half3_to_float3(tri.n0), b = half3_to_float3(tri.n1), c = half3_to_float3(tri.n2);
+    float u = h.u, v = h.v, w = 1.0f - u - v;
+    // Exclude sharp or inverted normals, concavities and bump-only detail.
+    if (dot(ng, a) < 0.9f || dot(ng, b) < 0.9f || dot(ng, c) < 0.9f ||
+        dot(a * w + b * u + c * v, dir) <= 0.0f) return 0.0f;
+    float3 r = v3(TRIV(h.tri).e1), q = v3(TRIV(h.tri).e2);
+    float3 dp = r * u + q * v;
+    float wa = dot(-dp, a), wb = dot(r - dp, b), wc = dot(q - dp, c);
+    if (wa < 0.0f || wb < 0.0f || wc < 0.0f) return 0.0f;
+    return 0.5f * (w * wa + u * wb + v * wc);
+}
 
 // A next-event-estimation shadow ray: opaque blockers are tested from `o` (offset from the surface), alpha-
 // transparent ones from `p` skipping `skip`; the caller adds `c * visibility`, clamped with `bclamp`. `transp` is
@@ -1840,7 +1956,7 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
             } else if (!round_light_hit(l, o, d, source, t_geo, t, pdf_sa, le)) {
                 continue;
             }
-            float lp = pdf_sa * light_sel_pdf(source, li);
+            float lp = pdf_sa * light_sel_pdf(source, li, st.receiver);
             float w = st.mis_pdf > 0.0f ? power_heuristic(st.mis_pdf, lp) : 1.0f;
             float3 clt = st.tp * le * w;
             if (has_vol) clt *= isfinite(t) ? exp3(-sigma_t * t) : f3(0.0f);
@@ -1857,7 +1973,7 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
             if (sample_vol_distance(o, d, t_geo, u0, u1, t_vol, vol_w)) {
                 float3 pv = o + d * t_vol;
                 LightSample ls;
-                if (sample_light(pv, u_light, ls)) {
+                if (sample_light(pv, u_light, ls, f3(0.0f))) {
                     if (ls.pdf > 0.0f && isfinite(ls.dist) && !is_zero(ls.le)) {
                         float3 tr_med = exp3(-sigma_t * ls.dist);
                         if (maxc(tr_med) > 1e-6f) {
@@ -1893,7 +2009,7 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
         float w = 1.0f;
         if (!st.camera_ray && st.mis_pdf > 0.0f && P.env_entry >= 0) {
             w = power_heuristic(st.mis_pdf,
-                                env_pdf(d) * light_sel_pdf(o - d * st.mis_distance, (uint32_t)P.env_entry));
+                                env_pdf(d) * light_sel_pdf(o - d * st.mis_distance, (uint32_t)P.env_entry, st.receiver));
         }
         add_clamped(st.L, st.tp * le * w, (int)st.bounce - 1);
         if (st.aov_open) st.albedo = st.aov_tp * min3(le, f3(1.0f));
@@ -2006,7 +2122,8 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
         if (th.w >= 0.0f && !backfacing) glass_entry = xyz(th);
     }
 
-    float blur_pdf = FILTER_GLOSSY * st.min_ray_pdf;
+    float inv_blur = P.bounce_limits[3] ? P.transport[2] : FILTER_GLOSSY;
+    float blur_pdf = inv_blur > 0.f ? inv_blur * st.min_ray_pdf : 1.f;
     float blur = blur_pdf < 1.0f ? sqrtf(1.0f - blur_pdf) * 0.5f : 0.0f;
 
     Aov aov;
@@ -2029,7 +2146,7 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
                 float pm = ml.pm;
                 float cos_l = fmaxf(fabsf(dot(gn, d)), 1e-6f);
                 float dist = h.t + st.mis_distance;  // from the last real scatter
-                float lp = light_sel_pdf(o - d * st.mis_distance, (uint32_t)P.mesh_entry) * pm / ml.area * dist * dist /
+                float lp = light_sel_pdf(o - d * st.mis_distance, (uint32_t)P.mesh_entry, st.receiver) * pm / ml.area * dist * dist /
                            cos_l;
                 w = power_heuristic(st.mis_pdf, lp);
             }
@@ -2064,17 +2181,32 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
     const bool direct_only = (rflags & 2u) != 0u && rough > 0.075f && m.p1[2] <= WEIGHT_CUTOFF;
     float4 u_light = next4(s);
     float4 u_bsdf = next4(s);
+    // A transmissive lobe receives light from the opposite hemisphere.
+    // A small selection probability there creates rare high-energy samples
+    // that the indirect clamp can suppress, especially in caustics.
+    st.receiver = P.quality && m.p1[2] <= WEIGHT_CUTOFF ? encode_receiver(n) : 0u;
 
     {
         LightSample ls;
-        if (sample_light(p, u_light, ls)) {
+        if (sample_light(p, u_light, ls, P.quality ? decode_receiver(st.receiver) : f3(0.0f))) {
             if (ls.pdf > 0.0f && !is_zero(ls.le)) {
-                float4 fe = eval_closure(cl, wi, ls.dir);
+                // The shading normal can face the light even when the flat
+                // triangle does not. This visibility correction applies to
+                // stills and movies regardless of the sampling strategy.
+                // Keep both MIS techniques, transmission and contacts intact.
+                float side = dot(ng, ls.dir);
+                float lift = 0.0f;
+                if (!ls.mis && side < 0.0f && dot(n, ls.dir) > 0.0f &&
+                    !backfacing && !cflag && m.p1[2] <= WEIGHT_CUTOFF) {
+                    lift = convex_lift(h, tri, ng, ls.dir);
+                }
+                float4 fe = eval_closure(cl, wi, ls.dir, lift > 0.0f);
                 if (!is_zero(xyz(fe))) {
                     float3 tr_med = has_vol ? (isfinite(ls.dist) ? exp3(-sigma_t * ls.dist) : f3(0.0f)) : f3(1.0f);
                     if (maxc(tr_med) > 1e-6f) {
                         float w = ls.mis && !direct_only ? power_heuristic(ls.pdf, fe.w) : 1.0f;
-                        ss.o = offset_ray(p, dot(ng, ls.dir) >= 0.0f ? ng : -ng, tri.gn[3]);
+                        ss.o = lift > 0.0f ? offset_ray(p + ng * lift, ng, tri.gn[3])
+                                           : offset_ray(p, side >= 0.0f ? ng : -ng, tri.gn[3]);
                         ss.p = p;
                         ss.d = ls.dir;
                         ss.tmax = isfinite(ls.dist) ? ls.dist * (1.0f - 1e-4f) : NB_INF;
@@ -2096,9 +2228,13 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
     if (maxc(st.tp) <= 0.0f || !isfinite(st.tp.x)) return false;
     st.bounce += 1;
     if (st.bounce > P.max_bounce) st.terminate_next = true;
-    if (label == L_DIFFUSE) { st.n_diff += 1; if (st.n_diff > MAX_DIFFUSE) st.terminate_next = true; }
-    else if (label == L_GLOSSY) { st.n_gloss += 1; if (st.n_gloss > MAX_GLOSSY) st.terminate_next = true; }
-    else { st.n_trans += 1; if (st.n_trans > MAX_TRANSMISSION) st.terminate_next = true; }
+    if (label == L_DIFFUSE) {
+        if (++st.n_diff > (P.bounce_limits[3] ? P.bounce_limits[0] : MAX_DIFFUSE)) st.terminate_next = true;
+    } else if (label == L_GLOSSY) {
+        if (++st.n_gloss > (P.bounce_limits[3] ? P.bounce_limits[1] : MAX_GLOSSY)) st.terminate_next = true;
+    } else {
+        if (++st.n_trans > (P.bounce_limits[3] ? P.bounce_limits[2] : MAX_TRANSMISSION)) st.terminate_next = true;
+    }
     st.mis_pdf = pdf;
     st.min_ray_pdf = fminf(st.min_ray_pdf, pdf);
     st.camera_ray = false;
@@ -2165,7 +2301,8 @@ NB_INLINE void wf_pack_state(const PathState &st, const Sampler &s, WfRay &r, Wf
     uint32_t fl = (st.n_diff & 0x3fu) | ((st.n_gloss & 0x3fu) << 6) | ((st.n_trans & 0x3fu) << 12) |
                   ((st.n_transp & 0x3fu) << 18) | (st.camera_ray ? (1u << 24) : 0u) |
                   (st.terminate_next ? (1u << 25) : 0u) | (st.aov_open ? (1u << 26) : 0u);
-    w.meta = make_uint4(s.pixel_seed, s.sample_index, z, fl);
+    // z[26..31] and fl[27..31] carry the previous scattering normal across transparent hits.
+    w.meta = make_uint4(s.pixel_seed, s.sample_index, z | (st.receiver << 26), fl | ((st.receiver >> 6) << 27));
 }
 
 NB_INLINE void wf_unpack_state(const WfRay &r, const WfState &w, PathState &st, Sampler &s) {
@@ -2180,6 +2317,7 @@ NB_INLINE void wf_unpack_state(const WfRay &r, const WfState &w, PathState &st, 
     st.mis_pdf = w.tp_mis.w;
     st.aov_tp = xyz(w.aov_minpdf);
     st.min_ray_pdf = w.aov_minpdf.w;
+    st.receiver = (z >> 26) | ((fl >> 27) << 6);
     st.guard = (z >> 10) & 0xffu;
     st.bounce = (z >> 18) & 0xffu;
     st.n_diff = fl & 0x3fu;

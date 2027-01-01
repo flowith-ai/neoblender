@@ -104,6 +104,7 @@ class NoiseBandsTests(unittest.TestCase):
             for seed, planes in enumerate(paired_probe(home / "pair", "neo")[1]):
                 self.assertTrue((planes[0] == 1 + seed).all())
                 self.assertTrue((planes[1:] == 0).all())
+            del planes  # Release the last memory map before Windows removes the directory.
             with self.assertRaises(FileExistsError):
                 isolate_guides(home, "old", "new", Path("pair"))
             meta["seeds"] = [7, 48]
