@@ -298,7 +298,7 @@ NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
 struct Surface {
     float3 base, n, emission, pass;
     float rough, metal, eta, trans, coat, coat_rough, weight;
-    bool translucent;
+    bool translucent, glossy, beckmann, multi;
 };
 
 // The checked graph is topologically sorted. Evaluate once per hit and
@@ -604,6 +604,9 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         if (draw * total < w) {
             choice = in;
             kind = k;
+            s.glossy = k == 2;
+            s.multi = op->y == 1;
+            s.beckmann = s.glossy && op->y == 2;
             draw = draw * total / w;
         } else
             draw = (draw * total - w) / fmaxf(total - w, 1.e-10f);

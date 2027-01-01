@@ -78,11 +78,42 @@ struct ProjectLight {
     float3 dir, energy;
     float distance, pdf;
     bool shadow;
+    unsigned mask;
 };
 NB_INLINE float2 project_disk(float u, float v) {
     float r = sqrtf(u);
     return make_float2(r * cosf(TAU_F * v), r * sinf(TAU_F * v));
 }
+// The evaluated reader packs the distance response separately from
+// radiance. Apply it to both light draws and BSDF hits.
+NB_INLINE float lamp_attenuation(const float4 *l, float distance, float3 dir) {
+    float4 m = l[6];
+    float gain = 1.f;
+    if (m.y < 0.f) {
+        float d2 = distance * distance;
+        gain = m.y == -1.f ? 1.f : m.y == -2.f ? distance : d2;
+        if (m.x > 0.f) gain *= d2 / (m.x + d2);
+    } else if (m.y > 0.f) {
+        float t = sat((distance - m.x) * m.y);
+        gain = sat(mixf(m.z, m.w, t * t * t * (t * (6.f * t - 15.f) + 10.f)));
+    }
+    float c = sat(dot(-dir, xyz(l[3])));
+    if (l[5].w < 0.f) {
+        float slope = sqrtf(fmaxf(0.f, 1.f - c * c)) / fmaxf(1.e-10f, c);
+        gain *= fmaxf(0.f, (l[5].y - slope) * l[5].z);
+    }
+    if (l[0].w == 5.f) {
+        float v = c - l[1].x;
+        gain *= l[1].y > 0.f ? smooth01(v / l[1].y) : float(v > 0.f);
+    }
+    return gain;
+}
+NB_INLINE float lamp_area(const float4 *l) {
+    unsigned k = unsigned(l[0].w);
+    if (k == 1 || k == 5) return PI_F * l[1].w * l[1].w;
+    return l[1].w * l[2].w * (k == 4 ? .25f * PI_F : 1.f);
+}
+
 NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth) {
     unsigned flags = unsigned(l[4].w), limit = flags >> 7;
     if (limit && depth >= limit) return 0;
@@ -101,22 +132,26 @@ NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
     const float4 *lights = reinterpret_cast<const float4 *>(project.buf.lights);
     float total = 0.f;
     for (unsigned i = 0; i < project.info.lamps; i++)
-        total += lamp_weight(lights + 6 * i, p, depth);
+        total += lamp_weight(lights + 7 * i, p, depth);
     if (total <= 0.f) return sample;
     float draw = u.x * total;
     for (unsigned i = 0; i < project.info.lamps; ++i) {
-        const float4 *l = lights + 6 * i;
+        const float4 *l = lights + 7 * i;
         float mass = lamp_weight(l, p, depth);
         draw -= mass;
         if (mass <= 0 || draw > 0.f) continue;
         sample.energy = xyz(l[4]) * (total / mass);
         sample.shadow = l[3].w > 0.f;
+        sample.mask = unsigned(l[4].w);
+        float measure = 0.f;
         unsigned kind = unsigned(l[0].w);
         float3 x = xyz(l[1]), y = xyz(l[2]), z = xyz(l[3]);
         float2 disk = project_disk(u.y, u.z);
         if (kind == 2) {
             sample.dir = safe_normalize(-z + (x * disk.x + y * disk.y) * tanf(.5f * l[2].w));
             sample.distance = 1.e20f;
+            float c = sat(dot(-z, sample.dir)), radius = tanf(.5f * l[2].w);
+            measure = PI_F * radius * radius * c * c * c;
         } else {
             float3 delta = xyz(l[0]) - p;
             float factor;
@@ -133,12 +168,11 @@ NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
             }
             sample.distance = fmaxf(.000001f, length(delta));
             sample.dir = delta / sample.distance;
-            if (kind == 5) {
-                float v = dot(-sample.dir, z) - l[1].x;
-                factor *= l[1].y > 0 ? smooth01(v / l[1].y) : float(v > 0);
-            }
-            sample.energy *= factor * INV_PI_F / (sample.distance * sample.distance * sample.distance);
+            float jac = 1.f / (sample.distance * sample.distance * sample.distance);
+            measure = lamp_area(l) * factor * jac * ((kind == 1 || kind == 5) ? 4.f : 1.f);
+            sample.energy *= factor * INV_PI_F * jac * lamp_attenuation(l, sample.distance, sample.dir);
         }
+        if (!(sample.mask & 64u) && measure > 0.f) sample.pdf = mass / (total * measure);
         break;
     }
     return sample;
@@ -196,12 +230,97 @@ NB_INLINE ProjectLight draw_emitter(float3 p, unsigned depth, float4 u, float2 w
     Surface s = project_surface(h, q, 36u, depth + 1, u.w, window);
     sample.energy = s.emission / sample.pdf;
     sample.shadow = true;
+    sample.mask = unsigned(a[13]);
     return sample;
 }
 NB_INLINE float3 project_clamp(float3 v, float limit) {
     float value = avg3(v);
     return limit > 0.f && value > limit ? v * (limit / value) : v;
 }
+// A BSDF can also see the emitting disk or rectangle, including through
+// mirror reflections. Combine both proposals with the same area Jacobian.
+NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool miss, unsigned mask, unsigned depth,
+                               float pdf, float3 throughput, float clamp) {
+    const float4 *lights = reinterpret_cast<const float4 *>(project.buf.lights);
+    float3 sum = f3(0.f);
+    float total = 0.f;
+    for (unsigned i = 0; i < project.info.lamps; i++) {
+        const float4 *l = lights + 7 * i;
+        unsigned flags = unsigned(l[4].w);
+        if (!(flags & mask) || (depth && ((flags & 64) || ((flags >> 7) && depth > (flags >> 7))))) continue;
+        unsigned kind = unsigned(l[0].w);
+        float3 center = xyz(l[0]) - p;
+        float area, jac, gain = INV_PI_F;
+        if (kind == 2) {
+            float c = dot(-d, xyz(l[3]));
+            if (!miss || l[2].w <= 0 || c <= cosf(.5f * l[2].w)) continue;
+            float radius = tanf(.5f * l[2].w);
+            area = PI_F * radius * radius;
+            jac = c * c * c;
+            gain = jac;
+        } else {
+            bool point = kind == 1 || kind == 5;
+            float3 normal = point ? -safe_normalize(center) : xyz(l[3]);
+            float c = dot(normal, -d);
+            if (c <= 0) continue;
+            float distance = dot(-center, normal) / c;
+            if (distance <= start || distance >= end) continue;
+            float3 offset = d * distance - center;
+            area = lamp_area(l);
+            if (area <= 0.f) continue;
+            if (point) {
+                if (dot(offset, offset) > l[1].w * l[1].w) continue;
+                gain *= .25f;
+            } else {
+                float x = dot(offset, xyz(l[1])) / l[1].w, y = dot(offset, xyz(l[2])) / l[2].w;
+                if (kind == 4 ? x * x + y * y > .25f : fmaxf(fabsf(x), fabsf(y)) > .5f) continue;
+            }
+            jac = c / (distance * distance);
+            gain *= lamp_attenuation(l, distance, d);
+        }
+        if (pdf > 0.f) {
+            if (total == 0.f)
+                for (unsigned j = 0; j < project.info.lamps; j++)
+                    total += lamp_weight(lights + 7 * j, p, depth - 1);
+            if (total > 0.f) gain *= power_mis(pdf, lamp_weight(l, p, depth - 1) / (total * area * jac));
+        }
+        sum += project_clamp(throughput * xyz(l[4]) * (gain / area), clamp);
+    }
+    return sum;
+}
+
+// Single-scatter Beckmann using the NDF proposal, including the reflected
+// solid-angle Jacobian. Reject directions below the geometric horizon.
+NB_INLINE float smith_beckmann(float cosine, float alpha) {
+    float a = cosine / (alpha * sqrtf(fmaxf(1.e-12f, 1.f - cosine * cosine)));
+    return a >= 1.6f ? 0.f : (1.f - 1.259f * a + .396f * a * a) / fmaxf(1.e-12f, 3.535f * a + 2.181f * a * a);
+}
+NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, float3 wo) {
+    if (!s.beckmann) return eval_closure(cl, wi, s.translucent ? -wo : wo);
+    float3 n = cl.n_spec, h = safe_normalize(wi + wo);
+    float ci = dot(n, wi), co = dot(n, wo), ch = dot(n, h), vh = dot(wi, h);
+    if (ci <= 0 || co <= 0 || ch <= 0 || vh <= 0 || dot(cl.ng, wo) <= 0) return f4(f3(0.f), 0.f);
+    float alpha = fmaxf(.0005f, cl.alpha[S_METAL]);
+    float tan2 = dot(cross(n, h), cross(n, h)) / (ch * ch);
+    float D = expf(-tan2 / (alpha * alpha)) / (PI_F * alpha * alpha * ch * ch * ch * ch);
+    float G = 1.f / (1.f + smith_beckmann(ci, alpha) + smith_beckmann(co, alpha));
+    return f4(s.base * (D * G / (4.f * ci)), D * ch / (4.f * vh));
+}
+NB_INLINE bool project_sample(const Closure &cl, const Surface &s, float3 wi, float4 u, float3 &wo, float3 &f,
+                              float &pdf, unsigned &label) {
+    if (!s.beckmann) return sample_closure(cl, wi, u, wo, f, pdf, label);
+    float3 t, b;
+    make_frame(cl.n_spec, t, b);
+    float r = fmaxf(.0005f, cl.alpha[S_METAL]) * sqrtf(-logf(1.f - u.y));
+    float3 h = safe_normalize(cl.n_spec + (t * cosf(TAU_F * u.z) + b * sinf(TAU_F * u.z)) * r);
+    wo = h * (2.f * dot(wi, h)) - wi;
+    float4 v = project_eval(cl, s, wi, wo);
+    f = xyz(v);
+    pdf = v.w;
+    label = L_GLOSSY;
+    return pdf > 0.f && !is_zero(f);
+}
+
 NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
     const auto &info = project.info;
     const auto &cam = info.camera;
@@ -224,6 +343,8 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
     float previous = 0.f, coverage = 1.f;
     for (unsigned step = 0; step < 512; ++step) {
         ProjectHit hit = nearest(o, d, start, end, mask);
+        radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
+                                  tp, cam[8][depth > 1 ? 1 : 0]);
         if (hit.inst == ~0u) {
             if (mask == 1 && cam[5][3] > 0)
                 coverage = 0.f;
@@ -261,14 +382,22 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
         aov_clear(aux);
         Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, 0.f, false, aux, s.metal, f3(0.f),
                                    false, f3(1.f));
+        // Glossy has a constant reflectance. Principled metallic has a
+        // view-dependent Fresnel term and a distinct multiscatter gain.
+        if (s.glossy) {
+            cl.metal_f0 = f3(1.f);
+            cl.wt[S_METAL] =
+                s.base * (s.multi ? energy_multiplier(s.rough * s.rough, sat(dot(q.wi, cl.n_spec)), s.base) : f3(1.f));
+        }
         for (unsigned light = 0; light < 2; light++) {
             if (!(light ? info.emitters : info.lamps)) continue;
             float4 u = next4(rng);
             ProjectLight l = light ? draw_emitter(q.p, depth, u, window) : draw_lamp(q.p, depth, u);
             if (is_zero(l.energy)) continue;
-            float4 f = eval_closure(cl, q.wi, s.translucent ? -l.dir : l.dir);
+            if (!(l.mask & 14u) || (s.translucent && !(l.mask & 8u))) continue;
+            float4 f = project_eval(cl, s, q.wi, l.dir);
             if (is_zero(xyz(f))) continue;
-            float3 contribution = tp * xyz(f) * l.energy * (light ? power_mis(l.pdf, f.w) : 1.f);
+            float3 contribution = tp * xyz(f) * l.energy * (l.pdf > 0.f ? power_mis(l.pdf, f.w) : 1.f);
             if (l.shadow) {
                 float3 org = shift_origin(q.p, q.ng, l.dir);
                 float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
@@ -280,7 +409,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
         float3 f, wo;
         float pdf;
         unsigned label;
-        if (!sample_closure(cl, q.wi, next4(rng), wo, f, pdf, label)) break;
+        if (!project_sample(cl, s, q.wi, next4(rng), wo, f, pdf, label)) break;
         if (s.translucent) {
             wo = -wo;
             label = L_TRANSMIT;

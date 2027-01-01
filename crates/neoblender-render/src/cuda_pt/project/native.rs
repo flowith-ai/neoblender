@@ -22,6 +22,8 @@ struct Spec {
     assets: Vec<Asset>,
     materials: Vec<Value>,
     lamps: Vec<[Row; 6]>,
+    #[serde(default)]
+    lamp_ranges: Vec<Row>,
     environment: Option<[u32; 2]>,
     camera_environment: Option<[u32; 3]>,
     #[serde(default)]
@@ -174,7 +176,7 @@ fn material(
         let limit = match kind {
             0 => "Principled (no anisotropy, subsurface, sheen or thin film)",
             1 => "Diffuse (Lambert)",
-            2 => "Glossy (GGX)",
+            2 => "Glossy (isotropic GGX or Beckmann)",
             3 => "Glass (GGX)",
             4 => "Refraction (GGX glass)",
             5 => "Translucent (diffuse transmission)",
@@ -348,6 +350,23 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
     if spec.lamps.iter().any(|l| l[0][3] > 2. || l[5][3] < 0.) {
         notes.insert("OptiX preview: spot cones and lamp profiles/spread are approximate".to_owned());
     }
+    if !spec.lamp_ranges.is_empty() && spec.lamp_ranges.len() != spec.lamps.len() {
+        return Err("invalid lamp range count".into());
+    }
+    let mut lights = Vec::with_capacity(7 * spec.lamps.len());
+    for (index, lamp) in spec.lamps.iter().enumerate() {
+        let profile = spec.lamp_ranges.get(index).copied().unwrap_or([0., 0., 1., 1.]);
+        if profile[1] == -4. {
+            return Err(format!(
+                "lamp {index}: directional light textures are unsupported on OptiX"
+            ));
+        }
+        if lamp[5][3] < 0. && lamp[5][1] == 0. {
+            return Err(format!("lamp {index}: zero spread is unsupported on OptiX"));
+        }
+        lights.extend_from_slice(lamp);
+        lights.push(profile);
+    }
     let info = Info {
         camera: spec.camera,
         width: spec.width,
@@ -372,7 +391,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
         cast_slice(&nodes),
         cast_slice(&atlas.rows),
         cast_slice(&world),
-        cast_slice(&spec.lamps),
+        cast_slice(&lights),
         cast_slice(&emitters),
     ];
     let ptrs = buffers.map(<[u8]>::as_ptr);
