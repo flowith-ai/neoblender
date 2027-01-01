@@ -321,9 +321,9 @@ mod metal {
         Ok((scratch, details, warnings))
     }
 
-    pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+    fn trace_layer(output: &Path, job: &mut Value) -> Result<(Scratch, Value, Vec<String>), String> {
         let mut motion = None;
-        let (scratch, mut details, warnings) = match trace(output, &mut job, &mut motion) {
+        Ok(match trace(output, job, &mut motion) {
             Ok(result) => result,
             Err(error) => {
                 if job["strict"] == true {
@@ -334,11 +334,48 @@ mod metal {
                 // unsupported animated node may still have a valid still.
                 job["still"] = json!(true);
                 job["shutter_index"] = json!(0);
-                let (scratch, details, mut warnings) = trace(output, &mut job, &mut None)?;
+                let (scratch, details, mut warnings) = trace(output, job, &mut None)?;
                 warnings.push(format!("{camera} / Motion Blur: {error}, rendered without motion blur"));
                 (scratch, details, warnings)
             }
-        };
+        })
+    }
+
+    pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+        let original = job.clone();
+        let (scratch, mut details, mut warnings) = trace_layer(output, &mut job)?;
+        // Hold all completed films until the compositor has consumed them.
+        // No path is taken from the source project.
+        let mut layers = Vec::new();
+        job["layer_paths"] = json!({});
+        if let Some(plan) = details["pass_plan"].as_object().cloned() {
+            for name in plan.keys() {
+                if details["view_layer"] == *name {
+                    continue;
+                }
+                let mut other = original.clone();
+                other["layer"] = json!(name);
+                match trace_layer(output, &mut other) {
+                    Ok((film, info, notes)) => {
+                        if info["pass_plan"] != details["pass_plan"] || info["view_layer"] != *name {
+                            return Err(format!("changed compositor inputs on layer {name}"));
+                        }
+                        warnings.extend(notes);
+                        job["layer_paths"][name] = json!(film.0);
+                        layers.push(film);
+                    }
+                    Err(error) if job["strict"] != true => {
+                        warnings.push(format!("{name}: skipping compositor, layer failed: {error}"));
+                        details["compositing"] = json!(false);
+                        job["compositor"] = json!(false);
+                        break;
+                    }
+                    Err(error) => return Err(format!("layer {name}: {error}")),
+                }
+            }
+        }
+        warnings.sort();
+        warnings.dedup();
         if crate::json_mode() {
             crate::report_field("warnings", json!(warnings));
         } else {

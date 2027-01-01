@@ -153,6 +153,12 @@ struct Spec {
     #[serde(default)]
     project_denoise: bool,
     #[serde(default)]
+    project_guides: bool,
+    #[serde(default)]
+    project_normal: bool,
+    #[serde(default)]
+    project_mattes: u32,
+    #[serde(default)]
     orthographic: bool,
     #[serde(default)]
     equidistant: bool,
@@ -1011,13 +1017,21 @@ fn render_inner<'scope>(
     };
     let mut debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
     let project_denoise = spec.project && spec.project_denoise;
+    let pass_guides = spec.project && spec.project_guides;
+    if spec.project_mattes > 16
+        || ((spec.project_mattes > 0 || spec.project_normal) && !(spec.project && extended_film))
+    {
+        return Err("invalid project pass layout".into());
+    }
+    let planes = spec.project_mattes.div_ceil(4) + u32::from(spec.project_normal);
+    let film_stride = if extended_film { 64 + 16 * planes as usize } else { 48 };
+    debug.push_str(&format!(
+        "#define NB_EXTRA_PLANES {planes}\n#define NB_MATTES {}\n#define NB_NORMAL_PASS {}\n",
+        spec.project_mattes,
+        u8::from(spec.project_normal)
+    ));
     if exposure.is_some()
-        && (!spec.project
-            || extended_film
-            || staged
-            || profile
-            || runs != 1
-            || std::env::var_os("NB_FILM_FD").is_some())
+        && (!spec.project || staged || profile || runs != 1 || std::env::var_os("NB_FILM_FD").is_some())
     {
         return Err("shutter integration requires an independent project film".into());
     }
@@ -1027,8 +1041,10 @@ fn render_inner<'scope>(
     if project_denoise {
         debug.push_str("#define NB_PROJECT_DENOISE 1\n");
     }
-    let with_guides = project_denoise || std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
-    if with_guides && (profile || staged || (!project_denoise && std::env::var_os("NB_DENOISED_FD").is_none())) {
+    let with_guides = project_denoise || pass_guides || std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
+    if with_guides
+        && (profile || staged || (!project_denoise && !pass_guides && std::env::var_os("NB_DENOISED_FD").is_none()))
+    {
         return Err("camera guides require in-frame denoising".into());
     }
     let live = std::env::var("NB_LIVE_FILM").as_deref() == Ok("1");
@@ -1464,6 +1480,13 @@ fn render_inner<'scope>(
             ribbons::Channels::packed,
         );
         let mut flags = flags;
+        if spec.project_mattes != 0 {
+            let selected = spec.materials[s.mat]["matte_mask"].as_u64().unwrap_or(0);
+            if selected >= 1u64 << spec.project_mattes {
+                return Err("invalid Cryptomatte selection".into());
+            }
+            flags |= (selected as u32) << 16;
+        }
         if area_distribution && stride == 0 && mesh_emission(&spec.materials[s.mat]) {
             if can_draw[s.mat] {
                 flags |= 4096;
@@ -1574,7 +1597,7 @@ fn render_inner<'scope>(
         camera.push([bounces, distance, gain, 0.]);
     }
     let mut cam = buf_with(d, &camera).ok_or("camera")?;
-    let output_size = (w * h) as usize * if extended_film { 64 } else { 48 };
+    let output_size = (w * h) as usize * film_stride;
     let film = d
         .newBufferWithLength_options(output_size * group as usize, MTLResourceOptions::StorageModeShared)
         .ok_or("film")?;
@@ -2956,16 +2979,16 @@ fn render_inner<'scope>(
                 }
             }
         } else if let Some(acc) = exposure.as_deref_mut() {
-            acc.add(w, h, spp, pixels, project_denoise)?;
+            acc.add(w, h, spp, pixels, project_denoise, pass_guides)?;
         } else {
             File::create(dir.join(format!("{tag}-{i}.film")))
                 .and_then(|mut f| f.write_all(pixels))
                 .map_err(|e| e.to_string())?;
         }
         handoff.push(write_start.elapsed().as_secs_f64() * 1e3);
-        if project_denoise || clean.is_some() {
+        if project_denoise || pass_guides || clean.is_some() {
             let start = Instant::now();
-            if !project_denoise && crate::oidn::device_kind() != Some("metal") {
+            if !project_denoise && !pass_guides && crate::oidn::device_kind() != Some("metal") {
                 return Err("instanced denoising requires Metal OIDN".into());
             }
             let inv = 1.0 / spp as f32;
@@ -2984,6 +3007,9 @@ fn render_inner<'scope>(
             };
             if let Some(acc) = exposure.as_deref_mut() {
                 acc.add_guides(spp, aux.as_ref().ok_or("missing shutter guides")?)?;
+            } else if pass_guides {
+                let (albedo, normal) = aux.as_ref().ok_or("missing project guides")?;
+                exposure::write_guides(dir, albedo, normal)?;
             }
             for (offset, buffer) in [(0, clean.as_ref()), (32, clean_ao.as_ref())] {
                 if exposure.is_some() {
@@ -2993,7 +3019,7 @@ fn render_inner<'scope>(
                     continue;
                 }
                 let color: Vec<[f32; 3]> = pixels
-                    .par_chunks_exact(if extended_film { 64 } else { 48 })
+                    .par_chunks_exact(film_stride)
                     .map(|p| {
                         std::array::from_fn(|i| {
                             let start = offset + 4 * i;
@@ -3708,6 +3734,9 @@ mod tests {
         let mut spec = Spec {
             project: false,
             project_denoise: false,
+            project_guides: false,
+            project_normal: false,
+            project_mattes: 0,
             orthographic: false,
             equidistant: false,
             round_strands: false,

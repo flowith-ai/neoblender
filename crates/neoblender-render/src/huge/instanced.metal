@@ -37,6 +37,9 @@ struct Frame{
     // xyz = camera-visible background, w = filtered mist. The otherwise
     // constant emit.w stores the first camera sample's unfiltered depth.
     float4 skyMist;
+#if NB_EXTRA_PLANES
+    float4 passes[NB_EXTRA_PLANES];
+#endif
 #endif
 };
 #ifdef NB_REPLAY
@@ -587,7 +590,7 @@ __attribute__((noinline)) float3 transmit_scene(SceneAS as,thread const SceneBuf
 #endif
         if(hit.type==intersection_type::none)return vis;
         auto mesh=shape(b,hit);
-        if(!mesh.flags||(mesh.flags&4u))return 0.f;
+        if(!(mesh.flags&0xffffu)||(mesh.flags&4u))return 0.f;
         if(!(mesh.flags&8u)){
         NodeRay info={};info.flags=2u;info.transparent=j;
 #ifdef NB_REPLAY
@@ -1636,6 +1639,9 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
 #endif
 #if NB_CAMERA_PASSES
                 sum.skyMist+=weight*path.skyMist;
+#if NB_EXTRA_PLANES
+                for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=weight*path.passes[k];
+#endif
                 sum.emit.xyz+=weight*path.emit.xyz;
                 if(!batch.sample && !lane && !x && !y)sum.emit.w=path.emit.w;
 #else
@@ -1690,6 +1696,9 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
         sum.ao.w=float(batch.spp);
 #if NB_CAMERA_PASSES
         sum.skyMist*=factor;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]*=factor;
+#endif
 #else
         sum.emit.w=float(batch.spp);
 #endif
@@ -1763,6 +1772,9 @@ kernel void resolve_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[b
             sum.ao.xyz+=extra.ao.xyz;
 #if NB_CAMERA_PASSES
             sum.skyMist+=extra.skyMist;
+#if NB_EXTRA_PLANES
+            for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=extra.passes[k];
+#endif
 #endif
         }
         for(uint j=0;j<uint(extra.ao.w);j++){
@@ -1790,6 +1802,9 @@ kernel void fold_samples(device Frame *film [[buffer(0)]], constant uint &pixels
         sum.ao+=extra.ao;
 #if NB_CAMERA_PASSES
         sum.skyMist+=extra.skyMist;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=extra.passes[k];
+#endif
 #endif
     }
     film[index]=sum;
@@ -2446,6 +2461,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #if NB_WAVE && !NB_OPTICAL_TREE
     if(stage){
         sum.skyMist=film[filmSlot].skyMist;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]=film[filmSlot].passes[k];
+#endif
         sum.emit.w=film[filmSlot].emit.w;
     }else
 #endif
@@ -2620,6 +2638,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #if NB_CAMERA_PASSES
         if(!stage){
             film[filmSlot].skyMist=sum.skyMist;
+#if NB_EXTRA_PLANES
+            for(uint k=0;k<NB_EXTRA_PLANES;k++)film[filmSlot].passes[k]=sum.passes[k];
+#endif
             film[filmSlot].emit.w=sum.emit.w;
         }
 #endif
@@ -2808,7 +2829,18 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             float3 delta=p-cam[0].xyz;
             float mist=saturate((length(delta)-cam[12].x)*cam[12].y);
             mist=cam[12].z==2.f?mist*mist:cam[12].z==.5f?sqrt(mist):mist;
-            sum.skyMist.w-=avg3(tp*saturate(1.f-tr.xyz))*(1.f-mist);
+            float opacity=avg3(tp*saturate(1.f-tr.xyz));
+            sum.skyMist.w-=opacity*(1.f-mist);
+#if NB_MATTES
+            // Resolve the compositor's actual ID selections before filtering.
+            // Coverage follows null transmission through overlapping surfaces.
+            for(uint m=0;m<NB_MATTES;m++){
+                if(mesh.flags&(1u<<(16u+m)))sum.passes[m/4][m%4]+=opacity;
+            }
+#endif
+#if NB_NORMAL_PASS
+            sum.passes[NB_EXTRA_PLANES-1].xyz+=opacity*n;
+#endif
             if(!sid && sum.emit.w==1.e10f)sum.emit.w=dot(delta,cam[1].xyz);
         }
 #endif

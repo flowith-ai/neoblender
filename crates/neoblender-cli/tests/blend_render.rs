@@ -229,12 +229,50 @@ fn native_combined_passes_through_the_saved_compositor() {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+fn material_mask_gates_a_second_native_layer() {
+    let dir = fixture("masks");
+    let result = invoke(
+        &dir,
+        &["layers.blend", "--samples", "4", "--no-denoise", "--out", "mask.png"],
+        true,
+    );
+    let info = &result["artifacts"][0]["details"];
+    assert_eq!(info["compositing"], true, "{result}");
+    assert_eq!(info["pass_plan"]["Markers"]["mattes"][0]["kind"], "CryptoMaterial");
+    assert_eq!(info["pass_plan"]["Paint"]["passes"][0], "Image");
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("mask.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut bytes).unwrap();
+    let pixel = |x: usize, y: usize| &bytes[4 * (256 * y + x)..][..3];
+    assert_eq!(pixel(170, 120), &[0, 255, 0]);
+    assert_eq!(pixel(86, 72), &[255, 0, 255]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
 fn extra_pass_is_named_and_the_compositor_is_skipped() {
     let dir = fixture("pass");
-    let result = invoke(
+    let alpha = invoke(
         &dir,
         &[
             "extra-pass.blend",
+            "--samples",
+            "2",
+            "--no-denoise",
+            "--out",
+            "alpha.png",
+        ],
+        true,
+    );
+    assert_eq!(alpha["artifacts"][0]["details"]["compositing"], true);
+    let result = invoke(
+        &dir,
+        &[
+            "vector-pass.blend",
             "--samples",
             "2",
             "--no-denoise",
@@ -250,7 +288,7 @@ fn extra_pass_is_named_and_the_compositor_is_skipped() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|n| n.as_str().unwrap().contains("Render Layers.Alpha")));
+        .any(|n| n.as_str().unwrap().contains("Render Layers.Vector")));
     fs::remove_dir_all(dir).unwrap();
 }
 

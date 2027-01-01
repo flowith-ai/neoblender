@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 import bpy
 import numpy as np
-from compositor import usable
+from compositor import matte_mask, plan
 from generated_coords import (
     bind_generated,
     from_rest,
@@ -123,8 +123,14 @@ def configure(req):
     if not name and not layers and not strict:
         layers = [bpy.context.view_layer]
         notes.add(f"{scene.name}: no enabled layer, using {layers[0].name} for this render")
+    post["pass_plan"] = plan(scene, notes, strict) if req.get("compositor", True) else {}
     if name:
         layers = [v for v in layers if v.name == name]
+    elif post["pass_plan"]:
+        # Start with a layer the output consumes. The CLI will also trace
+        # the remaining reachable layers in their own render depsgraphs.
+        choices = [v for v in layers if v.name in post["pass_plan"]]
+        layers = [bpy.context.view_layer] if bpy.context.view_layer in choices else choices[:1]
     if not name and len(layers) > 1:
         selected = bpy.context.view_layer if bpy.context.view_layer in layers else layers[0]
         notes.add(
@@ -140,7 +146,7 @@ def configure(req):
     bpy.context.window.view_layer = layer
     if getattr(layer, "world_override", None):
         scene.world = layer.world_override
-    post["compositing"] = req.get("compositor", True) and usable(scene, layer, notes)
+    post["compositing"] = bool(post["pass_plan"])
     post["denoising"] = req.get("denoise", True) and scene.cycles.use_denoising and layer.cycles.use_denoising
     if post["denoising"]:
         cy = scene.cycles
@@ -548,7 +554,42 @@ def background(world, out, camera, ortho):
             return list(world.color)
 
 
+def selectors():
+    return post["pass_plan"].get(layer.name, {}).get("mattes", [])
+
+
+def selection_mask(obj, material):
+    return matte_mask(obj, material, selectors())
+
+
+def setup_passes(scene, dg):
+    pins = set(post["pass_plan"].get(layer.name, {}).get("passes", []))
+    masks = selectors()
+    scene["project_guides"] = bool(pins & {"Denoising Normal", "Denoising Albedo"})
+    scene["project_mattes"] = len(masks)
+    scene["project_normal"] = "Normal" in pins
+    extended = masks or pins & {"Depth", "Mist", "Ambient Occlusion", "Normal", "Environment", "Emission"}
+    post["film_planes"] = 3
+    if extended:
+        mist = getattr(dg.scene_eval.world, "mist_settings", None)
+        start, depth, power = 5.0, 25.0, 2.0
+        if mist:
+            start, depth = mist.start, mist.depth
+            power = {"LINEAR": 1.0, "QUADRATIC": 2.0, "INVERSE_QUADRATIC": 0.5}[mist.falloff]
+        scene["camera_passes"] = [start, 1 / max(1e-6, depth), power, int("Ambient Occlusion" in pins)]
+        if "Depth" in pins:
+            scene["depth_alpha_threshold"] = layer.pass_alpha_threshold
+        post["film_planes"] = 4 + (len(masks) + 3) // 4 + int(scene["project_normal"])
+    for i, selector in enumerate(masks):
+        if selector["names"] and not any(m.get("matte_mask", 0) & (1 << i) for m in scene["materials"]):
+            notes.add(
+                f"{layer.name} / {selector['key'][1]}: no renderable {selector['kind']} matches "
+                f"{selector['names']}, using an empty mask"
+            )
+
+
 def finish(scene, dg, out):
+    setup_passes(scene, dg)
     cy = dg.scene_eval.cycles
     scene.update(
         project=True,

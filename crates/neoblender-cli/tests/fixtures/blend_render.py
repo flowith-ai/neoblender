@@ -78,6 +78,24 @@ tree.links.new(rl.outputs["Alpha"], tree.nodes.new("NodeReroute").inputs[0])
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "graded.blend"))
 tree.links.new(rl.outputs["Alpha"], negative.inputs["Fac"])
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "extra-pass.blend"))
+scene.view_layers[0].use_pass_vector = True
+tree.links.new(rl.outputs["Vector"], negative.inputs["Fac"])
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "vector-pass.blend"))
+
+# A material mask in one layer gates the inversion of a second layer
+# where both objects have the same material. No wire carries the mask.
+scene.view_layers[0].use_pass_cryptomatte_material = True
+selector = tree.nodes.new("CompositorNodeCryptomatteV2")
+selector.layer_name = "Markers.CryptoMaterial"
+selector.matte_id = green.data.materials[0].name
+tree.links.new(selector.outputs["Matte"], negative.inputs["Fac"])
+secondary = scene.view_layers.new("Paint")
+secondary.material_override = green.data.materials[0]
+other = tree.nodes.new("CompositorNodeRLayers")
+other.layer = secondary.name
+tree.links.new(other.outputs["Image"], negative.inputs["Color"])
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "layers.blend"))
+scene.view_layers.remove(secondary)
 scene.render.use_compositing = False
 
 nodes = green.data.materials[0].node_tree

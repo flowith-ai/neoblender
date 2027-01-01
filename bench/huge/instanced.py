@@ -318,6 +318,8 @@ def bind(mat, lo, hi, o):
                 m["name"] = mat.name_full
             project.diagnostics(m)
         m["project_object"] = o.name_full
+        if project.selectors():
+            m["matte_mask"] = project.selection_mask(o, mat)
         m["emission_sampling"] = getattr(mat.cycles, "emission_sampling", "AUTO")
     else:
         m = program(mat).copy()

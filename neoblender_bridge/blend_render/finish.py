@@ -11,27 +11,71 @@ job = json.loads(sys.argv[-1])
 folder = Path(job["out"])
 info = json.loads((folder / "summary.json").read_text())
 w, h = info["width"], info["height"]
-film = folder / "combined-0.film"
-if film.stat().st_size != w * h * 48:
-    raise ValueError("invalid native Combined film size")
-raw = np.memmap(film, dtype="<f4", mode="r", shape=(h, w, 3, 4))
-pixels = raw[::-1, :, 0] / np.float32(job["samples"])
-if info["denoising"]:
-    clean = folder / "denoised.rgb"
-    if clean.stat().st_size != w * h * 12:
-        raise ValueError("invalid denoised film size")
-    # Keep coverage from the actual camera samples. Only RGB is denoised.
-    pixels[..., :3] = np.memmap(clean, dtype="<f4", mode="r", shape=(h, w, 3))[::-1]
-    if np.any(pixels[..., 3] < 1):
-        pixels[pixels[..., 3] <= 0, :3] = 0
-# Cycles film exposure is a linear multiplier on Combined. Apply it once,
-# before compositing. The saved OCIO exposure (in stops) remains independent.
-# Neither operation changes the coverage of a premultiplied sample.
-gain = info["film_exposure"]
-if gain != 1:
-    pixels[..., :3] *= np.float32(gain)
-if not np.isfinite(pixels).all():
-    raise ValueError("nonfinite native Combined film")
+spp = np.float32(job["samples"])
+compositing = info["compositing"] and job.get("compositor", True)
+
+
+def floats(path, shape):
+    if path.stat().st_size != np.prod(shape) * 4:
+        raise ValueError(f"invalid native film size for {path.name}")
+    return np.memmap(path, dtype="<f4", mode="r", shape=shape)[::-1]
+
+
+def image(name, values, color=False):
+    if not np.isfinite(values).all():
+        raise ValueError(f"nonfinite native {name} film")
+    if values.ndim == 2:
+        values = values[..., None]
+    if values.shape[-1] != 4:
+        rgba = np.ones((h, w, 4), dtype=np.float32)
+        rgba[..., :3] = values
+        values = rgba
+    result = bpy.data.images.new(f"NeoBlender {name}", width=w, height=h, alpha=True, float_buffer=True)
+    if not color:
+        result.colorspace_settings.name = "Non-Color"
+    result.alpha_mode = "PREMUL"
+    result.pixels.foreach_set(values.ravel())
+    result.update()
+    return result
+
+
+def load_layer(path, name):
+    layer = json.loads((path / "summary.json").read_text())
+    if (layer["width"], layer["height"], layer["view_layer"]) != (w, h, name):
+        raise ValueError(f"{name}: mismatched native layer")
+    raw = floats(path / "combined-0.film", (h, w, layer["film_planes"], 4))
+    plan = info["pass_plan"].get(name, {}) if compositing else {}
+    pins = plan.get("passes", []) if compositing else ["Image"]
+    gain = np.float32(layer["film_exposure"])
+    for pin in pins:
+        if pin in {"Image", "Noisy Image"}:
+            pixels = raw[:, :, 0] / spp
+            if pin == "Image" and layer["denoising"]:
+                # Keep coverage from the camera. Only RGB is denoised.
+                pixels[..., :3] = floats(path / "denoised.rgb", (h, w, 3))
+                pixels[pixels[..., 3] <= 0, :3] = 0
+            pixels[..., :3] *= gain
+        elif pin == "Alpha":
+            pixels = raw[:, :, 0, 3] / spp
+        elif pin == "Depth":
+            pixels = raw[:, :, 1, 3]
+        elif pin == "Mist":
+            pixels = raw[:, :, 3, 3] / spp
+        elif pin == "Normal":
+            pixels = raw[:, :, -1, :3] / spp
+        elif pin in {"Denoising Normal", "Denoising Albedo"}:
+            pixels = floats(path / (pin.split()[-1].lower() + ".rgb"), (h, w, 3))
+        else:
+            index = {"Emission": 1, "Ambient Occlusion": 2, "Environment": 3}[pin]
+            pixels = raw[:, :, index, :3] / spp
+            if index != 2:
+                pixels *= gain
+        images[name, pin] = image(pin, pixels, pin in {"Image", "Noisy Image"})
+    for i, selection in enumerate(plan.get("mattes", [])):
+        mask = np.clip(raw[:, :, 4 + i // 4, i % 4] / spp, 0, 1)
+        images[tuple(selection["key"])] = image(selection["kind"], mask)
+
+
 # Read the saved view curves as well as the look, display, exposure and gamma.
 if bpy.ops.wm.open_mainfile(filepath=job["blend"], load_ui=False, use_scripts=False) != {"FINISHED"}:
     raise ValueError("cannot reload project color settings")
@@ -49,13 +93,15 @@ settings.file_format = "PNG"
 settings.color_mode = "RGBA"
 settings.color_depth = "8"
 scene.render.dither_intensity = 0
-image = bpy.data.images.new("NeoBlender Combined", width=w, height=h, alpha=True, float_buffer=True)
-image.alpha_mode = "PREMUL"
-image.pixels.foreach_set(pixels.ravel())
-if info["compositing"]:
+images = {}
+primary = info["view_layer"]
+load_layer(folder, primary)
+if compositing:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from compositor import compose
 
-    compose(scene, scene.view_layers[info["view_layer"]], image, w, h, folder / "result.png")
+    for name, path in job["layer_paths"].items():
+        load_layer(Path(path), name)
+    compose(scene, scene.view_layers[primary], images, w, h, folder / "result.png")
 else:
-    image.save_render(str(folder / "result.png"), scene=scene)
+    images[primary, "Image"].save_render(str(folder / "result.png"), scene=scene)
