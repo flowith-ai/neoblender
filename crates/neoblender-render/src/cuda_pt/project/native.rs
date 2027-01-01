@@ -180,13 +180,9 @@ fn material(
             }
             "constant" | "scalar" | "weight" | "combine" | "channel" | "attribute" | "fresnel" | "channel_data"
             | "gamma" | "brightness" | "ramp" | "window" => (),
-            "image" | "image8" => {
-                if mode & 8 != 0 {
-                    approximations.insert("cubic image filtering (bilinear)");
-                }
-                if mode & 256 != 0 {
-                    approximations.insert("box projection (planar sample)");
-                }
+            "image" | "image8" => (),
+            "noise" if mode & 12 != 0 => {
+                approximations.insert("1D or 2D noise (sampled as a 3D field)");
             }
             "bump" | "normal" | "noise" | "voronoi" | "wave" | "gradient" | "path" | "curves" | "coord" | "hue_sat"
             | "strand" | "mapping" | "mix" | "math" | "vector" | "hosek_sky" | "ridged" | "sphere_uv" | "falloff"

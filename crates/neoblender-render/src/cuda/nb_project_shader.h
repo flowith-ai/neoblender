@@ -116,6 +116,13 @@ NB_INLINE float4 project_texel(const float4 *table, int w, int h, int x, int y, 
 NB_INLINE float decode_channel(float a) {
     return a <= .04045f ? a / 12.92f : powf((a + .055f) / 1.055f, 2.4f);
 }
+NB_INLINE void project_cubic(float t, float w[4]) {
+    float u = 1.f - t;
+    w[0] = u * u * u / 6.f;
+    w[1] = (4.f - 6.f * t * t + 3.f * t * t * t) / 6.f;
+    w[2] = (4.f - 6.f * u * u + 3.f * u * u * u) / 6.f;
+    w[3] = t * t * t / 6.f;
+}
 NB_INLINE float3 project_image(float3 uv, float4 img, unsigned mode) {
     const float4 *table = reinterpret_cast<const float4 *>(project.buf.atlas) + 256u * unsigned(img.x);
     int w = int(img.y), h = int(img.z);
@@ -124,7 +131,15 @@ NB_INLINE float3 project_image(float3 uv, float4 img, unsigned mode) {
     float4 v;
     if (mode & 4)
         v = project_texel(table, w, h, int(floorf(ux + .5f)), int(floorf(uy + .5f)), mode);
-    else {
+    else if (mode & 256u) {
+        float wx[4], wy[4];
+        project_cubic(ux - x, wx);
+        project_cubic(uy - y, wy);
+        v = f4(f3(0.f), 0.f);
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i)
+                v += project_texel(table, w, h, x + i - 1, y + j - 1, mode) * (wx[i] * wy[j]);
+    } else {
         float tx = ux - x, ty = uy - y;
         v = (project_texel(table, w, h, x, y, mode) * (1 - tx) + project_texel(table, w, h, x + 1, y, mode) * tx) *
                 (1 - ty) +
@@ -136,6 +151,47 @@ NB_INLINE float3 project_image(float3 uv, float4 img, unsigned mode) {
     float3 c = xyz(v);
     if ((mode & 32) && v.w > 0) c = c / v.w;
     return (mode & 64) ? f3(decode_channel(c.x), decode_channel(c.y), decode_channel(c.z)) : c;
+}
+// Match the per-face orientation and blend weights of node_box_weights.
+NB_INLINE float3 project_box(float3 n, float blend) {
+    n = max3(n, -n);
+    n = n / fmaxf(n.x + n.y + n.z, 1.e-9f);
+    float axis[3] = {n.x, n.y, n.z}, w[3] = {};
+    float limit = .5f * (1.f + blend);
+    for (int i = 0; i < 3; i++) {
+        int j = (i + 1) % 3, k = (i + 2) % 3;
+        if (axis[i] > limit * (axis[i] + fmaxf(axis[j], axis[k]))) {
+            w[i] = 1.f;
+            return v3(w);
+        }
+    }
+    if (blend == 0.f) return f3(1, 0, 0);
+    for (int i = 0; i < 3; i++) {
+        int j = (i + 1) % 3, k = (i + 2) % 3;
+        if (axis[k] < (1.f - limit) * (axis[i] + axis[j])) {
+            w[i] = sat((axis[i] / (axis[i] + axis[j]) + limit - 1.f) / blend);
+            w[j] = 1.f - w[i];
+            return v3(w);
+        }
+    }
+    return (n * (2.f - limit) + f3(limit - 1.f)) / blend;
+}
+// Channel offsets are part of the noise field, including when a texture
+// drives a transparent layer. Keep the 2-input seed used by node_offset.
+NB_INLINE float project_offset_component(float seed, float lane) {
+    unsigned c = 0xdeadbeefu + 21u, a = c + __float_as_uint(seed), b = c + __float_as_uint(lane);
+    c = (c ^ b) - rotl(b, 14);
+    a = (a ^ c) - rotl(c, 11);
+    b = (b ^ a) - rotl(a, 25);
+    c = (c ^ b) - rotl(b, 16);
+    a = (a ^ c) - rotl(c, 4);
+    b = (b ^ a) - rotl(a, 14);
+    c = (c ^ b) - rotl(b, 24);
+    return 100.f + float(c) * (100.f / 4294967295.f);
+}
+NB_INLINE float3 project_offset(float seed) {
+    return f3(project_offset_component(seed, 0.f), project_offset_component(seed, 1.f),
+              project_offset_component(seed, 2.f));
 }
 NB_INLINE float3 rotate_map(unsigned mode, float3 v, float3 loc, float3 angle, float3 scale) {
     float3 a = f3(cosf(angle.x), cosf(angle.y), cosf(angle.z)), b = f3(sinf(angle.x), sinf(angle.y), sinf(angle.z));
@@ -477,10 +533,23 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
             break;
         }
         case 15:
-            v = project_image(a, *r, mode);
+            if (mode & 8u) {
+                // With the world normal, the transpose of the placement's
+                // linear part recovers the normal in texture space.
+                float3 n = f3(dot(v3(inst), q.n), dot(v3(inst + 3), q.n), dot(v3(inst + 6), q.n));
+                float3 w = project_box(n, r->w);
+                v = f3(0.f);
+                if (w.x > 0) v += project_image(f3(n.x < 0 ? 1.f - a.y : a.y, a.z, 0), *r, mode) * w.x;
+                if (w.y > 0) v += project_image(f3(n.y > 0 ? 1.f - a.x : a.x, a.z, 0), *r, mode) * w.y;
+                if (w.z > 0) v += project_image(f3(n.z > 0 ? 1.f - a.y : a.y, a.x, 0), *r, mode) * w.z;
+            } else
+                v = project_image(a, *r, mode);
             break;
         case 16:
-            v = f3(mode == 2   ? smooth01(a.x)
+            v = f3(mode == 1   ? sat(a.x) * sat(a.x)
+                   : mode == 3 ? sat(.5f * (a.x + a.y))
+                   : mode == 4 ? atan2f(a.y, a.x) / TAU_F + .5f
+                   : mode == 2 ? smooth01(a.x)
                    : mode == 6 ? sat(1.f - length(a))
                    : mode == 5 ? powf(sat(1.f - length(a)), 2.f)
                                : sat(a.x));
@@ -496,10 +565,28 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         case 48: {
             float3 x = a * b.x;
             if (code == 18 && ARG(5).x != 0.f)
-                x += f3(snoise_3d(x), snoise_3d(x + f3(13.f)), snoise_3d(x + f3(57.f))) * ARG(5).x;
-            float det = clampf(c.x, 0.f, 15.f), rough = sat(d.x), lac = ARG(4).x;
+                x += f3(snoise_3d(x + project_offset(0)), snoise_3d(x + project_offset(1)),
+                        snoise_3d(x + project_offset(2))) *
+                     ARG(5).x;
+            float det = clampf(c.x, 0.f, 15.f), rough = fmaxf(0.f, d.x), lac = ARG(4).x;
+            if (code == 18 && (mode & 2u)) {
+                v = f3(0.f);
+                float amp = 1.f;
+                for (int i = 0; i <= int(ceilf(det)); i++) {
+                    float3 z = f3(snoise_3d(x));
+                    if (mode & 1u) {
+                        z.y = snoise_3d(x + project_offset(3));
+                        z.z = snoise_3d(x + project_offset(4));
+                    }
+                    v += z * (amp * sat(det + 1.f - i));
+                    x = x * lac;
+                    amp *= rough;
+                }
+                break;
+            }
             float f = noise_fbm(x, det, rough, lac);
-            v = mode & 1 ? f3(f, noise_fbm(x + f3(17.f), det, rough, lac), noise_fbm(x + f3(7.f), det, rough, lac))
+            v = mode & 1 ? f3(f, noise_fbm(x + project_offset(3), det, rough, lac),
+                              noise_fbm(x + project_offset(4), det, rough, lac))
                          : f3(f);
             if (code == 44) v = f3(1.f - fabsf(2.f * f - 1.f));
             break;
