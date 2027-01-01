@@ -1198,7 +1198,7 @@ def _optic_value(path,value):
 class CameraData(Animated):
     def __init__(self,name,scene):
         super().__init__(name=name,users=0,kind='CAMERA',lens=50.,lens_unit='MILLIMETERS',sensor_fit='AUTO',
-            sensor_width=36.,type='PERSP',clip_start=.1,clip_end=1000.,dof=CameraDOFSettings(self),tracks={},_scene=scene)
+            sensor_width=36.,sensor_height=24.,type='PERSP',clip_start=.1,clip_end=1000.,dof=CameraDOFSettings(self),tracks={},_scene=scene)
 
     def __setattr__(self,key,value):
         if key=='dof':raise Unsupported('camera dof replacement')
@@ -1223,7 +1223,7 @@ class CameraData(Animated):
             setattr(owner,key,_sample_keys(points,frame,self._curve_views[path].extrapolation=='CONSTANT')[0])
 
     def dump(self):
-        if self.lens_unit!='MILLIMETERS' or self.sensor_fit!='AUTO':raise Unsupported('camera lens unit')
+        if self.lens_unit!='MILLIMETERS' or self.sensor_fit not in ('AUTO','HORIZONTAL','VERTICAL'):raise Unsupported('camera lens unit or fit')
         if self.tracks and self._action._fcurves!=list(self._curve_views.values()):
             raise Unsupported('camera action curve removal or replacement')
         tracks={}
@@ -2239,8 +2239,6 @@ def capture(src):
         include_cameras=bool(kwargs.get('export_cameras',False))
         if include_cameras and kwargs.get('use_selection',False) and any(not o.selected for o in data.objects if o.linked and o.type=='CAMERA'):
             raise Unsupported('selection-only export of partial camera set')
-        if include_cameras and any(x['rolled'] for o in data.objects if o.linked and o.type=='CAMERA' for x in camera_samples(o)):
-            raise Unsupported('glTF camera export of a rolling camera')
         if any(e[0]=='--out' and ('--include-cameras-glb' in e[2:])!=include_cameras for e in exports):raise Unsupported('mixed GLB camera export options')
         result=defer('--out',filepath)
         if include_cameras:exports[-1].append('--include-cameras-glb')
@@ -2288,7 +2286,6 @@ def capture(src):
     def save(filepath):
         if any(o.__dict__.get('_auto_smooth') is not None for o in data.objects if o.linked):raise Unsupported('Smooth by Angle modifier in .blend')
         if any_pose_keyed():raise Unsupported('.blend export of pose bone keyframes')
-        if any(x['rolled'] for o in data.objects if o.linked and o.type=='CAMERA' for x in camera_samples(o)):raise Unsupported('.blend export of a rolling camera')
         # The native .blend compiler rebuilds plain Principled materials only.
         if any(o.linked and o.type=='MESH' and o.data.materials and o.data.materials[0] is not None and len(o.data.materials[0].node_tree.links)>1 for o in data.objects):raise Unsupported('.blend export of a node-graph material')
         return defer('--blend',filepath)
