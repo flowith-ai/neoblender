@@ -3698,7 +3698,33 @@ pub(crate) fn smooth_plane(
     normal: &[[f32; 3]],
 ) -> Result<(), String> {
     let dark = neoblender_ir::envvar::var("CORE_DARK").as_deref() == Ok("1");
-    filter_plane(w, h, color, albedo, normal, dark)
+    filter_plane(w, h, color, albedo, normal, dark, Residual::Plane)
+}
+
+// Only the default symmetric OIDN path has the guide contract below.
+// Leave all legacy plane-only callers on the original shader path.
+#[repr(u32)]
+enum Residual {
+    Plane = 0,
+    Opaque = 1,
+    Transmission = 2,
+}
+
+pub(crate) fn smooth_still(
+    w: u32,
+    h: u32,
+    color: &mut [[f32; 3]],
+    albedo: &[[f32; 3]],
+    normal: &[[f32; 3]],
+    transmissive: bool,
+) -> Result<(), String> {
+    let model = if transmissive {
+        Residual::Transmission
+    } else {
+        Residual::Opaque
+    };
+    let dark = neoblender_ir::envvar::var("CORE_DARK").as_deref() == Ok("1");
+    filter_plane(w, h, color, albedo, normal, dark, model)
 }
 
 fn filter_plane(
@@ -3708,6 +3734,7 @@ fn filter_plane(
     albedo: &[[f32; 3]],
     normal: &[[f32; 3]],
     dark: bool,
+    model: Residual,
 ) -> Result<(), String> {
     let len = w.checked_mul(h).ok_or("invalid film size")? as usize;
     if len == 0 || len != color.len() || len != albedo.len() || len != normal.len() {
@@ -3726,7 +3753,7 @@ fn filter_plane(
         let src = buf_with(&g.dev, color).ok_or("residual input")?;
         let a = buf_with(&g.dev, albedo).ok_or("residual albedo")?;
         let n = buf_with(&g.dev, normal).ok_or("residual normals")?;
-        let dim = buf_with(&g.dev, &[w, h, u32::from(dark), 0]).ok_or("residual size")?;
+        let dim = buf_with(&g.dev, &[w, h, u32::from(dark), model as u32]).ok_or("residual size")?;
         let dst = g
             .dev
             .newBufferWithLength_options(std::mem::size_of_val(color), MTLResourceOptions::StorageModeShared)
@@ -3766,6 +3793,36 @@ fn filter_plane(
 }
 
 #[test]
+#[ignore = "requires a Metal ray-tracing GPU"]
+fn still_guided_filter_preserves_texture_and_removes_an_independent_residual() {
+    let w = 19usize;
+    let mid = 9 * w + 9;
+    let normals = vec![[0., 0., 1.]; w * w];
+    // This subtle step would be flattened by an unguided local mean.
+    let albedo: Vec<_> = (0..w * w).map(|i| [if i % w < 9 { 0.32 } else { 0.34 }; 3]).collect();
+    let lit: Vec<_> = albedo.iter().map(|a| [2. * a[0]; 3]).collect();
+    let run = |mut v: Vec<[f32; 3]>, trans| {
+        smooth_still(w as u32, w as u32, &mut v, &albedo, &normals, trans).unwrap();
+        v
+    };
+    for trans in [false, true] {
+        let out = run(lit.clone(), trans);
+        assert!((out[mid][0] - lit[mid][0]).abs() < 1e-6);
+        let mut flat = vec![[0.5; 3]; w * w];
+        flat[0] = [0.45; 3];
+        flat[mid] = [0.51; 3];
+        let out = run(flat, trans);
+        assert_eq!(out[0], [0.45; 3]);
+        assert!((0.5..0.506).contains(&out[mid][0]), "{:?}", out[mid]);
+        let mut edge = lit.clone();
+        edge[mid] = [5.; 3];
+        let out = run(edge, trans);
+        assert!(out[mid][0] > 4.99);
+        assert!(out.iter().flatten().all(|v| v.is_finite() && *v >= 0.));
+    }
+}
+
+#[test]
 #[ignore = "requires an idle Metal ray-tracing GPU"]
 fn core_metal_plane_filter_gradients() {
     let (w, h) = (17usize, 49usize);
@@ -3775,7 +3832,7 @@ fn core_metal_plane_filter_gradients() {
     let a = ramp(0.001);
     let c = ramp(0.00005);
     let run = |mut v: Vec<[f32; 3]>, a: &[[f32; 3]], n: &[[f32; 3]]| {
-        filter_plane(w as u32, h as u32, &mut v, a, n, true).unwrap();
+        filter_plane(w as u32, h as u32, &mut v, a, n, true, Residual::Plane).unwrap();
         v
     };
     let clean = run(c.clone(), &a, &guides);

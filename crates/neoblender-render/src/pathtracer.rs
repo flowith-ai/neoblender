@@ -6000,6 +6000,14 @@ fn try_trace(
     #[cfg(not(target_os = "macos"))]
     let quality_still = false;
     #[cfg(target_os = "macos")]
+    let partial_coverage = directional_still
+        && ctx
+            .mats
+            .iter()
+            .any(|m| m.transparency > 0.0 || m.maps.as_ref().is_some_and(|mp| mp.has_alpha()));
+    #[cfg(not(target_os = "macos"))]
+    let partial_coverage = false;
+    #[cfg(target_os = "macos")]
     if device != RenderDevice::Cpu && !crate::metal_pt::disabled() {
         let cam = crate::metal_pt::Camera {
             eye: eye_f,
@@ -6050,12 +6058,7 @@ fn try_trace(
         // behind partial coverage can shift reflection energy. Keep the
         // sampler and filter improvements in either case.
         let original_directional = ctx.transport.directional;
-        if directional_still
-            && !ctx
-                .mats
-                .iter()
-                .any(|m| m.transparency > 0.0 || m.maps.as_ref().is_some_and(|mp| mp.has_alpha()))
-        {
+        if directional_still && !partial_coverage {
             ctx.transport.directional = 1;
         }
         let traced = crate::metal_pt::render(
@@ -6267,7 +6270,7 @@ fn try_trace(
             output: if single_frame && used_device == "cpu" {
                 Output::CpuStill
             } else if quality_still && used_device == "metal" {
-                Output::MetalQualityStill
+                Output::MetalQualityStill { partial_coverage }
             } else if resident_still && used_device == "metal" {
                 Output::MetalCyclesStill
             } else {
@@ -7532,7 +7535,9 @@ enum Output {
     // movie can otherwise look exactly like a still to the output filter.
     CpuStill,
     MetalCyclesStill,
-    MetalQualityStill,
+    MetalQualityStill {
+        partial_coverage: bool,
+    },
     PinholeMovie,
     // Sparse temporal observations share the still colour network.
     TemporalKey,
@@ -7546,7 +7551,7 @@ impl Output {
     fn is_still(self) -> bool {
         matches!(
             self,
-            Self::Still | Self::CpuStill | Self::MetalCyclesStill | Self::MetalQualityStill
+            Self::Still | Self::CpuStill | Self::MetalCyclesStill | Self::MetalQualityStill { .. }
         )
     }
 
@@ -7592,7 +7597,7 @@ impl Output {
     }
 
     fn filter(self, metal: bool, spp: u32, pixels: usize, transmissive: bool) -> Denoiser {
-        if matches!(self, Self::MetalCyclesStill | Self::MetalQualityStill) {
+        if matches!(self, Self::MetalCyclesStill | Self::MetalQualityStill { .. }) {
             return Denoiser::OidnQuality;
         }
         if matches!(self, Self::Interactive | Self::Quality)
@@ -7686,8 +7691,11 @@ fn resident_oidn_keeps_preview_and_explicit_overrides() {
     assert!(resident_metal_still(true, false, 12, 800 * 600, true, || true));
     assert!(!resident_metal_still(true, false, 11, pixels, true, || true));
     assert!(!resident_metal_still(true, false, 64, 4096 * 2160 + 1, true, || true));
-    assert!(Output::MetalQualityStill.is_still());
-    assert!(Output::MetalQualityStill.filter(true, 32, pixels, false) == Denoiser::OidnQuality);
+    for partial_coverage in [false, true] {
+        let output = Output::MetalQualityStill { partial_coverage };
+        assert!(output.is_still());
+        assert!(output.filter(true, 32, pixels, false) == Denoiser::OidnQuality);
+    }
     assert!(!resident_metal_still(false, true, 32, pixels, true, || true));
     assert!(!resident_metal_still(true, false, 32, pixels, true, || false));
     for glass in [false, true] {
@@ -8188,7 +8196,7 @@ fn finish_hdr<E>(
         if out.is_none() && !matches!(choice, Denoiser::Atrous | Denoiser::Guided) {
             // OIDN on Metal can slow the next trace on an M6. Use a fixed policy per
             // request and keep the existing preview threshold outside dedicated plans.
-            let policy = if output == Output::MetalQualityStill {
+            let policy = if matches!(output, Output::MetalQualityStill { .. }) {
                 OidnDevice::PreferMetalSymmetric
             } else if output == Output::MetalCyclesStill {
                 OidnDevice::PreferMetalBalancedGuides
@@ -8301,12 +8309,25 @@ fn finish_hdr<E>(
                 #[cfg(target_os = "macos")]
                 let v = {
                     let mut v = v;
-                    // This local filter rejects guide boundaries and high
-                    // colour variance. Unlike global mean correction it is
-                    // valid inside a region with a four-pixel halo.
+                    // The two local stencils use the same region halo.
+                    // Lighting residuals are weighted by colour variance
+                    // and agreement with the albedo guide.
                     apply_residual(
                         policy == OidnDevice::PreferMetalSymmetric && on == "metal",
-                        || crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal),
+                        || {
+                            // A partially covered pixel can mix unrelated
+                            // materials. Keep the uniform-guide test there.
+                            if matches!(
+                                output,
+                                Output::MetalQualityStill {
+                                    partial_coverage: false
+                                }
+                            ) {
+                                crate::metal_pt::smooth_still(w, h, &mut v, &albedo, &normal, transmissive)
+                            } else {
+                                crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal)
+                            }
+                        },
                         on_filter_error,
                     )?;
                     if apply_residual(
