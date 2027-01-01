@@ -47,8 +47,11 @@ struct Track {
     radius: f64,
 }
 
-fn speed(previous: &mut Option<f64>, current: f64, frame: u32, id: &str, issues: &mut Findings) {
+fn speed(previous: &mut Option<f64>, current: f64, scale: f64, frame: u32, id: &str, issues: &mut Findings) {
     if let Some(old) = previous.replace(current) {
+        // Compare both intervals in the same units. A dolly past the
+        // object can change apparent scale even at constant world speed.
+        let (old, current) = (old / scale, current / scale);
         let high = old.max(current);
         let low = old.min(current);
         // Ignore sub-pixel ease-in and settling near a hold.
@@ -138,6 +141,7 @@ impl<'a> Motion<'a> {
             speed(
                 &mut self.speed,
                 movement.max(turn).max(zoom),
+                1.,
                 frame,
                 &self.camera,
                 issues,
@@ -147,22 +151,32 @@ impl<'a> Motion<'a> {
             let Some(&m) = pose.object_world.get(*id) else { continue };
             if let Some(old) = t.last.replace(m) {
                 let center = m.transform_point(Vec3::ZERO);
-                let depth = (center - lens.eye).dot(lens.forward);
-                if depth <= 0. {
+                // An off-screen pivot passing the camera plane can have
+                // arbitrarily large apparent speed. Test the four side
+                // planes with the mesh's bounding sphere, or just the pivot
+                // for an animated empty.
+                let (at, radius) = pose
+                    .object_aabb
+                    .get(*id)
+                    .filter(|b| b.is_valid())
+                    .map_or((center, 0.), |b| (b.center(), 0.5 * b.diagonal()));
+                let offset = at - lens.eye;
+                let depth = offset.dot(lens.forward);
+                let outside = |axis, half: f64| offset.dot(axis).abs() > half * depth + radius * half.hypot(1.);
+                if depth <= 0. || outside(lens.right, lens.half_width) || outside(lens.up, lens.half_height) {
                     t.speed = None;
                     continue;
                 }
                 let view = 2. * depth * lens.half_height;
-                let translation = (center - old.transform_point(Vec3::ZERO)).length() / view;
+                let translation = (center - old.transform_point(Vec3::ZERO)).length();
                 // An expanding small accent should not be as disruptive as a
                 // full-frame object changing scale by the same factor.
                 let edge = [Vec3::X, Vec3::Y, Vec3::Z]
                     .map(|axis| (m.transform_vector(axis) - old.transform_vector(axis)).length())
                     .into_iter()
                     .fold(0., f64::max)
-                    * t.radius
-                    / view;
-                speed(&mut t.speed, translation.max(edge), frame, id, issues);
+                    * t.radius;
+                speed(&mut t.speed, translation.max(edge), view, frame, id, issues);
             }
         }
     }

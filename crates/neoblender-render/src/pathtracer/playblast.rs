@@ -227,7 +227,8 @@ impl<'a> Clip<'a> {
             }
         }
         let device = RenderDevice::Auto.resolve();
-        let device = if device != RenderDevice::Cpu && super::validate_gpu_visibility(scene, RenderDevice::Gpu).is_err()
+        let device = if device != RenderDevice::Cpu
+            && (!super::gpu_backend_available() || super::validate_gpu_visibility(scene, RenderDevice::Gpu).is_err())
         {
             RenderDevice::Cpu
         } else {
@@ -329,7 +330,7 @@ impl<'a> Clip<'a> {
             self.counts.denoiser = Some(engine.stats.denoiser);
             // A transient fallback must not poison a later GPU render.
             if let Some(cache) = &self.cache {
-                if !engine.stats.used_gpu || engine.stats.cpu_frames == cpu {
+                if self.device == RenderDevice::Cpu || (engine.stats.used_gpu && engine.stats.cpu_frames == cpu) {
                     cache.write(index, key, &image);
                 }
             }

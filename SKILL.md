@@ -20,9 +20,10 @@ neoblender preview shot.json --aspect 4:5 --accurate --subject ball --out light.
 Watch the MP4, inspect the timed PNG and read the frame ranges in
 `*.checks.json` before paying for a full render. The default outputs are
 `shot.fast.mp4`, `shot.fast.sheet.png`, `shot.fast.checks.json` (or
-`shot.accurate.*`). With MCP, use `nb_render` with `mode: "preview"` after
-`nb_eval`. It returns paths, checks and an inline sheet. Use `accurate: true`,
-`subject: "ball"`, `allow_contact: ["tile*:tile*"]` and `width` / `height` as needed.
+`shot.accurate.*`). With MCP, first build the scene with `nb_eval`.
+Call `nb_render` with `mode: "preview"` for paths, checks and an inline sheet.
+Set `accurate: true`, `subject: "ball"`, `allow_contact: ["tile*:tile*"]`
+and `width` / `height` as needed.
 
 - The fast and accurate modes path trace every frame at 8 and 16 samples with
   denoising, fixed sample positions and no shutter blur. The long edge is 300 or

@@ -182,3 +182,24 @@ fn single_and_short_sheets_keep_the_actual_timeline_endpoints() {
         assert_eq!(*sheet.frames.last().unwrap(), timeline.end_frame);
     }
 }
+
+#[test]
+fn dolly_does_not_accelerate_a_constant_speed_object() {
+    let mut s = fixture();
+    animate(&mut s, "hero", AnimChannel::Translation, [0.; 3]);
+    for (i, key) in s.animations[0].keyframes.iter_mut().enumerate() {
+        key.value[0] = 0.05 * i as f64;
+    }
+    animate(&mut s, "eye", AnimChannel::CameraPos, [0., -0.25, 0.]);
+    let f = inspect(&s, &[]);
+    assert!(f.list.iter().any(|x| x.kind == "camera_jump"));
+    assert!(f.list.iter().all(|x| x.kind != "speed_change" || x.object != "hero"));
+}
+
+#[test]
+fn an_off_camera_speed_change_is_quiet() {
+    let mut s = fixture();
+    s.objects.get_mut("tile").unwrap().transform.translation[0] = 12.;
+    animate(&mut s, "tile", AnimChannel::Translation, [30., 0., 0.]);
+    assert!(inspect(&s, &[]).list.is_empty());
+}
