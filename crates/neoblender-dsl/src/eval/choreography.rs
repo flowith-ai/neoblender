@@ -1,10 +1,11 @@
 //! Author ordinary tracks at edit time. Build the object motion before a
 //! camera that follows it, and a moving camera before its optical effects.
-use super::{EvalArgs, MeshPart, SceneSession, Start, Value};
-use neoblender_ir::{AnimChannel, Easing, Keyframe, Mat4, Material, Vec3};
-use std::collections::{HashMap, HashSet};
+use super::{EvalArgs, SceneSession, Start, Value};
+use neoblender_ir::{AnimChannel, Easing, Keyframe, Vec3};
+use std::collections::HashSet;
 
 mod camera;
+mod domino;
 mod path;
 pub(super) use path::rail_points;
 
@@ -43,7 +44,9 @@ impl SceneSession {
     pub(super) fn choreograph(&mut self, name: &str, a: EvalArgs, argc: usize) -> Result<Value, String> {
         let options: &[&str] = match name {
             "grid" => &["spacing", "center"],
-            "dominoes" => &["size", "pitch", "origin", "yaw", "mat", "prefix"],
+            "dominoes" => &[
+                "size", "pitch", "origin", "yaw", "mat", "prefix", "points", "spiral", "arc", "rows", "delay",
+            ],
             "stagger" => &[
                 "delay", "spread", "order", "origin", "seed", "move", "rot", "scale", "ease",
             ],
@@ -171,81 +174,6 @@ impl SceneSession {
         }
         Ok(())
     }
-
-    fn dominoes(&mut self, a: EvalArgs, start: f64, end: f64) -> Result<(), String> {
-        let n = a.count_or(0, "count", 1)? as usize;
-        let Vec3 { x: d, y: w, z: h } = a.point("size", Vec3::new(0.018, 0.05, 0.10))?;
-        let pitch = a.f64_or(99, "pitch", h * 0.48)?;
-        let origin = a.point("origin", Vec3::ZERO)?;
-        let yaw = a.f64_or(99, "yaw", 0.)?;
-        let prefix = a.str_or(99, "prefix", "tile")?;
-        let mat = a.str_or(99, "mat", "white_ceramic")?;
-        if !(2..=512).contains(&n) || d < 1e-6 || w < 1e-6 || pitch <= d || pitch.hypot(d) >= h {
-            return Err("dominoes: use 2..512 blocks, size=(thickness,width,height), thickness < pitch and hypot(pitch,thickness) < height".into());
-        }
-        if !Material::is_preset(&mat) && !self.scene.materials.contains_key(&mat) {
-            return Err(format!("dominoes: unknown material '{mat}'"));
-        }
-        let (s, c) = yaw.to_radians().sin_cos();
-        let forward = Vec3::new(c, s, 0.);
-        let ids: Vec<_> = (0..n).map(|i| format!("{prefix}_{i}")).collect();
-        // Put the local origin exactly on the leading foot. No interpolated
-        // translations, so every subframe pivots about the same contact edge.
-        let mut block = neoblender_kernel::make_box(d, w, h);
-        block.transform(&Mat4::from_translation(Vec3::new(-0.5 * d, 0., 0.5 * h)));
-        let points = Value::List((0..n).map(|i| vector(origin + forward * (pitch * i as f64))).collect());
-        self.instantiate(EvalArgs {
-            pos: vec![Value::Mesh(MeshPart::from_mesh(block)), points],
-            kw: HashMap::from([
-                ("pivot".into(), Value::String("origin".into())),
-                ("mat".into(), Value::String(mat)),
-                ("prefix".into(), Value::String(prefix)),
-                (
-                    "names".into(),
-                    Value::List(ids.iter().cloned().map(Value::String).collect()),
-                ),
-                ("rot".into(), Value::List(vec![vector(Vec3::Z * yaw); n])),
-            ]),
-        })?;
-
-        let hit = ((pitch - d) / h).asin();
-        let lay = std::f64::consts::FRAC_PI_2;
-        let release = (lay / hit).clamp(2., 8.);
-        let interval = (end - start) / ((n - 1) as f64 + release);
-        // Work backwards. Each row of samples starts with a freely rotating
-        // block and continues on the same time grid as its moving neighbour.
-        let mut next: Vec<(f64, f64)> = Vec::new();
-        for (index, id) in ids.iter().enumerate().rev() {
-            let last = next.is_empty();
-            let steps = if last { 96 } else { 12 };
-            let mut angles = Vec::with_capacity(steps + next.len() + 1);
-            for step in 0..steps {
-                let t = step as f64 / steps as f64;
-                let phase = index as f64 + if last { t * release } else { t };
-                let angle = if last {
-                    lay * t * (0.7 + 0.3 * t)
-                } else {
-                    hit * t * (0.86 + 0.14 * t)
-                };
-                angles.push((start + phase * interval, angle));
-            }
-            if last {
-                angles.push((end, lay));
-            } else {
-                for (i, &(frame, b)) in next.iter().enumerate() {
-                    let after = next.get(i + 1).map_or(b, |&(_, v)| v);
-                    angles.push((frame, contact_angle(b, after, pitch, d, h)));
-                }
-            }
-            let keys = angles
-                .iter()
-                .map(|&(frame, v)| key(frame, Vec3::new(0., v.to_degrees(), yaw)))
-                .collect();
-            self.put_keys(id, AnimChannel::RotationDeg, keys, Start::Explicit);
-            next = angles;
-        }
-        Ok(())
-    }
 }
 
 fn grid(a: EvalArgs) -> Result<Value, String> {
@@ -274,26 +202,4 @@ fn grid(a: EvalArgs) -> Result<Value, String> {
         }
     }
     Ok(Value::List(points))
-}
-
-// The leading foot is fixed. Project the leading tip on the neighbour's
-// back plane until their faces are parallel, H sin(a-b) = p cos(b) - d.
-// Beyond that point the neighbour's trailing foot rests on our front
-// plane, (p - d cos b) cos a = d sin b. Using the tip throughout would
-// drive the last few blocks through each other as the final one lands.
-fn contact_angle(b: f64, after: f64, p: f64, d: f64, h: f64) -> f64 {
-    let limit = if p * b.cos() >= d {
-        b + ((p * b.cos() - d) / h).asin()
-    } else {
-        (p - d * b.cos()).atan2(d * b.sin())
-    };
-    // The tip branch is concave: a chord between safe keys stays safe.
-    // The foot branch is convex. Bound the incoming segment by its tangent
-    // at the right endpoint. This also bounds the chord at the switch.
-    if p * after.cos() >= d {
-        return limit;
-    }
-    let slope = (d * d - p * d * after.cos()) / (p * p + d * d - 2. * p * d * after.cos());
-    let tangent = (p - d * after.cos()).atan2(d * after.sin()) - slope * (after - b);
-    limit.min(tangent)
 }

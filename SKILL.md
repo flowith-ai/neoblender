@@ -404,15 +404,40 @@ stagger([a,b],0..12,delay=3,rot=(0,0,90))
 stagger([a,b],24..36,order="random",seed=7,move=(0,0,1))
 ```
 
-A straight row of 2–512 rigid rectangular tiles tips from one contact to the next.
-The range covers the whole cascade. The origin is the first leading foot. Yaw turns the
-row from +X in degrees. Size is thickness along the row, width across it, then height.
+Each row of 2–512 rigid tiles falls from one contact to the next. The range covers
+one cascade. Size is thickness along the row, width across it, then height. For a
+straight row the origin is the first leading foot and pitch is the step along +X.
 Pitch must exceed thickness and the diagonal of pitch and thickness must be shorter
-than the tile. Give each row its own prefix. Rows do not interact.
+than the tile. Yaw rotates the layout about its origin in degrees.
 
 ```nb
 dominoes(32,0..90,size=(.018,.05,.1),pitch=.048,mat="white_ceramic")
 ```
+
+For a curve, replace pitch with level control points, a circular arc (radius, degrees)
+or a logarithmic spiral (initial radius, final radius, degrees). The first radial
+point is on +X. Negative degrees go clockwise. A full circle reserves space for the
+last landing. Tiles are evenly spaced by arc length. The first touching edge or
+corner triggers the next tile. Its changing angle limits the previous tile's lean.
+
+```nb
+dominoes(13,0..60,points=[(0,0),(.18,.02),(.39,-.02),(.56,0)])
+```
+
+```nb
+dominoes(36,0..120,arc=(.32,360))
+```
+
+```nb
+dominoes(24,0..92,spiral=(1.2,.40,55),rows=12,delay=.25,mat="anodized_aluminum")
+```
+
+`rows` repeats the path around the origin at equal angles, with `delay` frames
+between starts. One call can place up to 4,096 tiles within two million keys.
+For independent paths give each call a distinct `prefix`. At creation, overlapping
+swept bounds across rows raise an error identifying the pair. This conservative
+test includes the landing even when the rows start at different times. Run it
+before applying further transforms. Rows do not trigger each other.
 
 `roll_path` moves the centre of a sphere or the origin of an empty along a rail and
 accumulates rotation by distance / radius. Use the rolling radius in scene units.

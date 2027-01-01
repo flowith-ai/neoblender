@@ -40,6 +40,12 @@ impl Rail {
         Ok(Self { samples, length })
     }
 
+    pub(super) fn is_level(&self) -> bool {
+        self.samples
+            .iter()
+            .all(|(_, p)| (p.z - self.samples[0].1.z).abs() < 1e-8)
+    }
+
     pub(super) fn at(&self, t: f64) -> Vec3 {
         let d = t.clamp(0., 1.) * self.length;
         let i = self.samples.partition_point(|s| s.0 < d).max(1);
