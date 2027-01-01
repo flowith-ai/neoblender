@@ -1698,6 +1698,7 @@ pub(crate) fn render(
     p.quality = match plan {
         OptixStill::Legacy => 0,
         OptixStill::Compact => QUALITY,
+        OptixStill::Refractive => QUALITY | DUAL_FILTER,
         OptixStill::Ordered => QUALITY | ORDERED_ENV | DUAL_FILTER,
         OptixStill::Uniform => {
             QUALITY

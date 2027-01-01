@@ -287,16 +287,63 @@ pub(crate) enum OptixStill {
     Legacy,
     Compact,
     Uniform,
+    Refractive,
     Ordered,
 }
 
 impl OptixStill {
     pub(crate) fn adaptive(self, spp: u32, denoise: bool) -> Option<crate::adaptive::Adaptive> {
-        // A constant world has no rare bright map texels. Allow the first
-        // aligned 16-sample check here. Keep the noise threshold, the
-        // neighbourhood check and every explicit minimum unchanged.
-        let minimum = if denoise && self == Self::Uniform { 8 } else { 0 };
-        crate::adaptive::Adaptive::for_still_with_min(spp, denoise, minimum)
+        use crate::adaptive::Adaptive;
+        if !denoise || matches!(self, Self::Legacy | Self::Compact) {
+            return Adaptive::for_still(spp, denoise);
+        }
+        if self == Self::Uniform {
+            return Adaptive::for_still_with_min(spp, denoise, 8);
+        }
+        // Mapped worlds can have rare, bright texels. Keep the usual
+        // convergence rule for long jobs and explicit sampling settings.
+        if spp > 5 * crate::adaptive::STEP
+            || neoblender_ir::envvar::var_os("ADAPTIVE").is_some()
+            || neoblender_ir::envvar::var("ADAPTIVE_MIN").is_ok_and(|v| v.trim() != "0")
+        {
+            return Adaptive::for_still(spp, denoise);
+        }
+        #[cfg(test)]
+        if crate::adaptive::TEST_THRESHOLD.get().is_some() {
+            return Adaptive::for_still(spp, denoise);
+        }
+        Self::tail(spp)
+    }
+
+    // Check once after at least three whole intervals and 3/4 of the budget.
+    // first_check rounds min+2 up to the next multiple of STEP. A first
+    // check at or beyond the cap never launches a kernel or waits on the host.
+    fn tail(spp: u32) -> Option<crate::adaptive::Adaptive> {
+        let first = (spp - spp / 4).max(3 * crate::adaptive::STEP);
+        let mut a = crate::adaptive::Adaptive::new(spp, crate::adaptive::DEFAULT_THRESHOLD, first - 2)?;
+        // The remaining samples contribute at most 1/4 to the final mean.
+        // Use that weight on the observed half/full discrepancy. This is a
+        // stopping heuristic, not a bound on unseen high-energy paths.
+        a.threshold *= 4.;
+        Some(a)
+    }
+}
+
+#[test]
+fn optix_tail_checks_only_the_last_quarter() {
+    // The automatic short-budget path never changes the sample cap.
+    for spp in 1..=5 * crate::adaptive::STEP {
+        let tail = OptixStill::tail(spp);
+        let expected = match spp {
+            49..=64 => Some(48),
+            65..=80 => Some(64),
+            _ => None,
+        };
+        assert_eq!(tail.map(|a| a.first_check()), expected);
+        if let Some(a) = tail {
+            assert_eq!(a.checks_before(spp), 1);
+            assert!(4 * (spp - a.first_check()) <= spp);
+        }
     }
 }
 
@@ -324,8 +371,20 @@ impl PathTraceOptions {
         let pixels = u64::from(self.width) * u64::from(self.height);
         if self.samples < 32 && pixels.saturating_mul(u64::from(self.samples)) < (64 << 20) {
             OptixStill::Compact
-        } else if scene.environment.preset == neoblender_ir::EnvPreset::Solid && scene.environment.hdri_path.is_none() {
+        } else if scene.environment.strength == 0.
+            || (scene.environment.preset == neoblender_ir::EnvPreset::Solid && scene.environment.hdri_path.is_none())
+        {
+            // A disabled map has no bright texel to discover either.
             OptixStill::Uniform
+        } else if self.denoise
+            && scene
+                .objects
+                .values()
+                .any(|o| o.visible && scene.materials.get(&o.material_id).is_some_and(|m| m.transmission > 0.))
+        {
+            // Refraction scrambles directional strata. Use the cheaper
+            // alias proposal but retain the two denoiser orientations.
+            OptixStill::Refractive
         } else {
             OptixStill::Ordered
         }
@@ -6106,10 +6165,10 @@ fn try_trace(
             // run.
             ((!denoise || gpu_denoise) && scene.environment.bloom.is_none() && !post_wanted)
                 .then_some((opts.view, opts.exposure)),
-            if plan == OptixStill::Uniform {
-                plan.adaptive(spp, denoise_frame)
-            } else {
+            if plan == OptixStill::Legacy {
                 adaptive
+            } else {
+                plan.adaptive(spp, denoise_frame)
             },
             plan,
             opts,
