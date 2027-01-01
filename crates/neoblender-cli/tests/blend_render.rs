@@ -80,7 +80,12 @@ fn fixture(case: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("nb-blend-{case}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let blender = std::env::var_os("NEOBLENDER_BLENDER").unwrap_or_else(|| "blender".into());
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blend_render.py");
+    let name = if case == "shutter" {
+        "shutter.py"
+    } else {
+        "blend_render.py"
+    };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
     assert!(Command::new(blender)
         .args([
             "-b",
@@ -220,5 +225,48 @@ fn extra_pass_is_named_and_the_compositor_is_skipped() {
         .unwrap()
         .iter()
         .any(|n| n.as_str().unwrap().contains("Render Layers.Alpha")));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
+    let dir = fixture("shutter");
+    let output = invoke(&dir, &["shutter.blend", "--out", "view.png", "--samples", "8"], true);
+    let details = &output["artifacts"][0]["details"];
+    assert_eq!(details["frame"], 7);
+    assert_eq!(details["shutter"].as_array().unwrap().len(), 8);
+    assert!(output["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap().contains("EEVEE")));
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("view.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut bytes).unwrap();
+    assert_eq!((info.width, info.height), (192, 144));
+    let pixel = |x: usize, y: usize| &bytes[4 * (192 * y + x)..4 * (192 * y + x + 1)];
+    // Is Camera Ray is red. The green light illuminates the receiver.
+    let background = pixel(11, 12);
+    assert!(background[0] > 85 && background[0] < 110 && background[1] == 0 && background[2] == 0);
+    let green: usize = (66..78)
+        .flat_map(|y| (18..30).map(move |x| (x, y)))
+        .map(|(x, y)| usize::from(pixel(x, y)[1]))
+        .sum();
+    assert!(green > 144 * 100, "receiver {green}");
+    for y in [36, 72, 108] {
+        let line: Vec<_> = (44..132).filter(|&x| pixel(x, y)[2] > 25).collect();
+        let width = line.last().unwrap() - line[0] + 1;
+        let center = (line.last().unwrap() + line[0] + 1) as f32 * 0.5;
+        assert!((center - 84.).abs() < 2., "row {y}: {center}");
+        if y == 72 {
+            assert!((10..=14).contains(&width), "matched motion: {width}");
+        } else {
+            assert!(width > 27, "relative motion at row {y}: {width}");
+        }
+    }
     fs::remove_dir_all(dir).unwrap();
 }

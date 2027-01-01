@@ -192,8 +192,20 @@ def offsets(node, positions, normals, uv, matrix, lo, hi, attribute=None, textur
                 "MAXIMUM": np.maximum,
                 "MINIMUM": np.minimum,
             }
-            require(n.operation in operations, "displacement math " + n.operation)
-            value = operations[n.operation](get(0), get(1))
+            if texture is not None and n.operation in {"POWER", "DIVIDE", "MULTIPLY_ADD", "ABSOLUTE"}:
+                a, b = get(0), get(1) if n.operation != "ABSOLUTE" else None
+                if n.operation == "POWER":
+                    valid = ((a >= 0) | (b == np.trunc(b))) & ((a != 0) | (b >= 0))
+                    value = np.power(a, b, out=np.zeros_like(a, dtype=float), where=valid)
+                elif n.operation == "DIVIDE":
+                    value = np.divide(a, b, out=np.zeros_like(a, dtype=float), where=b != 0)
+                elif n.operation == "MULTIPLY_ADD":
+                    value = a * b + get(2)
+                else:
+                    value = np.abs(a)
+            else:
+                require(n.operation in operations, f"{n.name}: displacement math {n.operation}")
+                value = operations[n.operation](get(0), get(1))
             return np.clip(value, 0, 1) if n.use_clamp else value
         if n.type == "SEPXYZ":
             i = list(n.outputs).index(out)

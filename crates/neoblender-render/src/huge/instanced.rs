@@ -9,6 +9,8 @@ mod adaptive;
 mod archive;
 mod bands;
 mod build_budget;
+mod exposure;
+pub use exposure::Exposure;
 mod features;
 mod footprint;
 mod guides;
@@ -150,6 +152,20 @@ struct Spec {
     project: bool,
     #[serde(default)]
     project_denoise: bool,
+    #[serde(default)]
+    orthographic: bool,
+    #[serde(default)]
+    equidistant: bool,
+    #[serde(default)]
+    round_strands: bool,
+    #[serde(default)]
+    light_links: bool,
+    #[serde(default)]
+    camera_medium: Option<usize>,
+    #[serde(default)]
+    camera_environment: Option<[u32; 3]>,
+    #[serde(default)]
+    fast_gi: Option<[f32; 3]>,
     basis: String,
     width: u32,
     height: u32,
@@ -384,6 +400,38 @@ fn triangle_light_areas(corners: &[u8], basis: [[f32; 3]; 3]) -> impl Iterator<I
 // The light draw knows the surface point and incoming direction, but
 // not the path history. One transparent closure may gate the emission.
 // Scattering mixtures, ray queries and media keep the hit estimator.
+fn principled_emitter(material: &Value) -> bool {
+    // Direct draws construct a new shading point. Only accept opaque
+    // surfaces whose inputs need no path history or intersection queries.
+    let g = &material["node_graph"];
+    material["node_transparent"] != true
+        && material.get("medium_index").is_none()
+        && g["leaves"].as_array().is_some_and(|v| v.len() == 1 && v[0][0] == 0)
+        && g["ops"].as_array().is_some_and(|ops| {
+            ops.iter().all(|op| match op[0].as_str() {
+                Some("coord") => matches!(op[1].as_u64(), Some(0..=3)),
+                Some(
+                    "constant" | "image8" | "image" | "normal" | "mix" | "math" | "scalar" | "mapping" | "ramp"
+                    | "channel" | "combine" | "to_hue" | "from_hue",
+                ) => true,
+                _ => false,
+            })
+        })
+}
+
+fn emitter_strength(material: &Value) -> f64 {
+    let graph = &material["node_graph"];
+    let Some(index) = graph["leaves"][0][2][24].as_u64() else {
+        return 1.;
+    };
+    let op = &graph["ops"][index as usize];
+    if op[0] == "constant" {
+        op[3][0][0].as_f64().unwrap_or(1.).clamp(0.001, 1e6)
+    } else {
+        1.
+    }
+}
+
 fn emitter_program(material: &Value) -> bool {
     let g = &material["node_graph"];
     let Some(leaves) = g["leaves"].as_array() else {
@@ -548,9 +596,17 @@ impl Shadows {
                     && density[0] == "constant"
                     && density[3][0][0].as_f64() == Some(0.)
             });
+            let spatial_emission = m["integrate_emission"] == true;
+            let clear = clear && !spatial_emission;
             self.scattering |= !clear;
             self.varying_medium |= !homogeneous(m);
-            return if clear { 8 } else { 0 };
+            return if clear {
+                8
+            } else if spatial_emission {
+                8192
+            } else {
+                0
+            };
         }
         if !program.transparent || opaque_for_shadow(m) {
             return 4;
@@ -783,7 +839,7 @@ pub fn render(dir: &Path, spp: u32, seed: u32, runs: u32, tag: &str) -> Result<V
     {
         return Err("invalid render request".into());
     }
-    std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, runs, tag)))
+    std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, runs, tag, None)))
 }
 fn render_inner<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
@@ -792,6 +848,7 @@ fn render_inner<'scope>(
     seed: u32,
     runs: u32,
     tag: &str,
+    mut exposure: Option<&mut Exposure>,
 ) -> Result<Value> {
     let launch = Instant::now();
     let staged = std::env::var("NB_PROJECT_STAGED").as_deref() == Ok("1");
@@ -905,6 +962,38 @@ fn render_inner<'scope>(
             "#define NB_PROJECT_CAPTURE 1\n#define NB_CONTACT_BASE {WALK_WORDS}u\n"
         ));
     }
+    if let Some(id) = spec.camera_medium {
+        if !spec.project || id >= spec.stats.placements as usize {
+            return Err("invalid camera medium placement".into());
+        }
+        debug.push_str(&format!("#define NB_CAMERA_MEDIUM {id}u\n"));
+    }
+    let linked = spec.project && spec.light_links;
+    if linked {
+        debug.push_str("#define NB_LIGHT_LINKS 1\n");
+    }
+    let round_strands = spec.project && spec.round_strands && spec.stats.strands > 0;
+    if round_strands {
+        debug.push_str("#define NB_CYLINDERS 1\n");
+    }
+    if spec.project && spec.equidistant {
+        debug.push_str("#define NB_EQUIDISTANT 1\n");
+    }
+    if spec.project && spec.orthographic {
+        debug.push_str("#define NB_ORTHOGRAPHIC 1\n");
+    }
+    if let Some([bounces, distance, gain]) = spec.fast_gi {
+        if !spec.project || bounces < 1. || bounces.fract() != 0. || distance < 0. || gain < 0. {
+            return Err("invalid Fast GI settings".into());
+        }
+        debug.push_str("#define NB_FAST_GI 1\n");
+    }
+    if spec.camera_environment.is_some() {
+        if !spec.project || spec.environment.is_none() {
+            return Err("camera environment requires a lighting environment".into());
+        }
+        debug.push_str("#define NB_CAMERA_WORLD 1\n");
+    }
     if debug_interval {
         debug.push_str("#define NB_DEBUG_INTERVAL 1\n");
     }
@@ -919,6 +1008,16 @@ fn render_inner<'scope>(
     };
     let mut debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
     let project_denoise = spec.project && spec.project_denoise;
+    if exposure.is_some()
+        && (!spec.project
+            || extended_film
+            || staged
+            || profile
+            || runs != 1
+            || std::env::var_os("NB_FILM_FD").is_some())
+    {
+        return Err("shutter integration requires an independent project film".into());
+    }
     // OIDN assumes independent pixel noise. Keep the saved camera filter
     // but draw from its inverse CDF, so a noisy path never enters neighbouring
     // pixels. Keep the per-group film and its interruption recovery.
@@ -952,6 +1051,9 @@ fn render_inner<'scope>(
     };
     let light_code = lamp_defines(&spec.lamps);
     let mut debug = format!("{debug}{light_code}");
+    if spec.project && spec.materials.iter().any(|m| m["integrate_emission"] == true) {
+        debug.push_str("#define NB_RADIANT_MEDIA 1\n");
+    }
     let non_tree_clamp = !spec.light_tree
         && !spec.lamps.is_empty()
         && spec.environment.is_none()
@@ -960,13 +1062,23 @@ fn render_inner<'scope>(
         debug.push_str("#define NB_CLAMP_LAMPS 1\n");
     }
     let ranged = !spec.lamp_ranges.is_empty();
+    let mut profiles = spec.lamp_ranges.clone();
     if ranged
         && (spec.lamp_ranges.len() != spec.lamps.len()
             || spec.lamp_ranges.iter().any(|v| {
-                !v.iter().all(|x| x.is_finite()) || (v[1] < 0. && (v[0] < 0. || ![-1., -2., -3.].contains(&v[1])))
+                !v.iter().all(|x| x.is_finite()) || (v[1] < 0. && (v[0] < 0. || ![-1., -2., -3., -4.].contains(&v[1])))
             }))
     {
         return Err("invalid light distance ranges".into());
+    }
+    if profiles.iter().any(|v| v[1] == -4.) {
+        if !spec.project || profiles.iter().filter(|v| v[1] == -4.).count() > 256 {
+            return Err("invalid directional light map budget".into());
+        }
+        debug.push_str("#define NB_LAMP_MAP 1\n");
+        for (i, p) in profiles.iter_mut().enumerate().filter(|(_, p)| p[1] == -4.) {
+            p[0] = world::append_map(&dir.join(format!("lamp-{i}.rgb")), 128 * 64, &mut shading)? as f32;
+        }
     }
     let debug = if ranged {
         format!("{debug}#define NB_LAMP_RANGE 1\n")
@@ -974,6 +1086,7 @@ fn render_inner<'scope>(
         debug
     };
     let world = world::append(dir, spec.environment, spec.environment_bsdf_only, &mut shading)?;
+    let visible_world = world::camera(dir, spec.camera_environment, &mut shading)?;
     let c = &spec.stats;
     if spec.basis != "catmull_rom"
         || w == 0
@@ -987,7 +1100,7 @@ fn render_inner<'scope>(
         || c.placements > 2000000
         || c.placements == 0
         || c.strands > 10000000
-        || c.extra > 64000000
+        || (c.extra > 64000000 && (!spec.project || !stream_fits(c.extra, 16, d.maxBufferLength())))
     {
         return Err("asset budget".into());
     }
@@ -997,8 +1110,8 @@ fn render_inner<'scope>(
         .filter_map(|m| m["node_graph"]["ops"].as_array().map(Vec::len))
         .max()
         .unwrap_or(0);
-    if !(1..=384).contains(&registers) {
-        return Err("register count".into());
+    if !(1..=if spec.project { 1024 } else { 384 }).contains(&registers) {
+        return Err("node instruction count".into());
     }
     // Node images are also uploaded as Metal textures and filtered by the
     // sampler hardware. NB_INSTANCED_TEXTURES=0 keeps the software filter.
@@ -1055,7 +1168,13 @@ fn render_inner<'scope>(
             program.rows[11][3] as u32,
         ));
         // Shadow slicing above relies on the original DAG numbering.
-        max_regs = max_regs.max(registers::compact(&mut program));
+        // Bump derivatives can triple the instruction count. The Metal
+        // array only needs space for values that are live together.
+        let live = registers::compact(&mut program);
+        if live > 384 {
+            return Err(format!("{} exceeds 384 live node registers", m["name"]));
+        }
+        max_regs = max_regs.max(live);
         layouts.observe(&mut program);
         code.extend(program.rows);
         if pending {
@@ -1093,6 +1212,21 @@ fn render_inner<'scope>(
     if noise_target.is_some() && (profile || !with_guides) {
         return Err("adaptive trace requires the guided camera path".into());
     }
+    // In projects lit entirely by emissive geometry and the world,
+    // include small emitters in the direct proposal. Keep the complete
+    // BSDF estimator for materials that cannot be sampled directly.
+    let mesh_only = spec.project
+        && spec.lamps.is_empty()
+        && !shadows.scattering
+        && spec
+            .materials
+            .iter()
+            .any(|m| mesh_emission(m) && (emitter_program(m) || principled_emitter(m)));
+    let debug = if mesh_only {
+        format!("{debug}#define NB_MESH_LIGHTS 1\n")
+    } else {
+        debug
+    };
     let generator = pipeline::Generator {
         layer_offset,
         spp,
@@ -1105,6 +1239,7 @@ fn render_inner<'scope>(
     // Studio R5 is a transport probe, isolated from the scoring build.
     // Never run two reconstructions over the same Combined pass.
     let optical_tree = cfg!(feature = "huge-optical-probe")
+        && !linked
         && !detail
         && noise_target.is_some()
         && plan.wave
@@ -1166,9 +1301,17 @@ fn render_inner<'scope>(
     let mut arcs = stream("arcs.bin", c.points, 4)?;
     let mut channels = stream("channels.bin", c.extra, 16)?;
     let mut placements = stream("instances.bin", c.placements, 64)?;
-    let draw_mesh = non_tree_clamp && wave && !shadows.scattering && !optical_tree;
+    let area_distribution = non_tree_clamp || mesh_only;
+    let draw_mesh = (mesh_only || (non_tree_clamp && wave)) && !shadows.scattering && !optical_tree;
     let mut area_lights = motion::AreaLights::new(draw_mesh, shading.len());
-    let can_draw: Vec<_> = spec.materials.iter().map(|m| draw_mesh && emitter_program(m)).collect();
+    if mesh_only {
+        area_lights.strength = spec.materials.iter().map(emitter_strength).collect();
+    }
+    let can_draw: Vec<_> = spec
+        .materials
+        .iter()
+        .map(|m| draw_mesh && (emitter_program(m) || (mesh_only && principled_emitter(m))))
+        .collect();
     let mut descriptors = Vec::new();
     let data = region(&mut placements, 0, c.placements, 64)?;
     for (idx, xyz) in locations {
@@ -1177,15 +1320,29 @@ fn render_inner<'scope>(
             out.copy_from_slice(&value.to_le_bytes());
         }
     }
-    for item in data.chunks_exact(64) {
+    // Six visibility bits followed by 16 optional light-link exclusions.
+    let mask_end = if linked { 4194304. } else { 64. };
+    for (index, item) in data.chunks_exact(64).enumerate() {
         let f = |i: usize| f32::from_le_bytes(item[i * 4..i * 4 + 4].try_into().unwrap());
         let v = |i| [f(i), f(i + 1), f(i + 2)];
-        if !(0.0..spec.assets.len() as f32).contains(&f(12)) || f(12).fract() != 0. || !(0.0..64.).contains(&f(13)) {
+        if !(0.0..spec.assets.len() as f32).contains(&f(12)) || f(12).fract() != 0. || !(0.0..mask_end).contains(&f(13))
+        {
             return Err("bad instanced geometry index".into());
         }
+        if spec.camera_medium == Some(index) {
+            let asset = &spec.assets[f(12) as usize];
+            if !matches!(offsets.get(asset.mat), Some((_, flags, _)) if flags & 2 != 0)
+                && !spec
+                    .materials
+                    .get(asset.mat)
+                    .is_some_and(|m| m.get("medium_index").is_some())
+            {
+                return Err("camera medium is not a volume".into());
+            }
+        }
         let mut inst = instance(f(12) as u32, v(9), [v(0), v(3), v(6)]);
-        inst.mask = f(13) as u32;
-        if non_tree_clamp && inst.mask & 46 != 0 {
+        inst.mask = f(13) as u32 & 63;
+        if area_distribution && inst.mask & 46 != 0 {
             let asset = &spec.assets[f(12) as usize];
             let material = spec.materials.get(asset.mat).ok_or("material index")?;
             if asset.stride == 0 && mesh_emission(material) {
@@ -1265,7 +1422,8 @@ fn render_inner<'scope>(
     // work per path even on small meshes. Preserve the single-row minimum
     // on wide images and leave the existing hard limits above in effect.
     let row_limit = if spec.project {
-        row_limit.min((8192 / w / dispatch_lanes).max(1))
+        let rays = if dense_scene { 4096 } else { 8192 };
+        row_limit.min((rays / w / dispatch_lanes).max(1))
     } else {
         row_limit
     };
@@ -1303,7 +1461,7 @@ fn render_inner<'scope>(
             ribbons::Channels::packed,
         );
         let mut flags = flags;
-        if non_tree_clamp && stride == 0 && mesh_emission(&spec.materials[s.mat]) {
+        if area_distribution && stride == 0 && mesh_emission(&spec.materials[s.mat]) {
             if can_draw[s.mat] {
                 flags |= 4096;
             }
@@ -1330,7 +1488,7 @@ fn render_inner<'scope>(
             {
                 return Err("invalid interior shader".into());
             }
-            flags |= 256 | (u32::from(homogeneous(&spec.materials[id])) << 9);
+            flags |= 256 | (u32::from(homogeneous(&spec.materials[id])) << 9) | (domain & 8192);
             extra = u32::try_from(start).map_err(|_| "interior offset")?;
         } else if flags & 2 != 0 && homogeneous(&spec.materials[s.mat]) {
             flags |= 512;
@@ -1388,7 +1546,7 @@ fn render_inner<'scope>(
     }
     let lamps = if ranged {
         let mut rows = Vec::with_capacity(lights.len() * 7);
-        for (lamp, range) in lights.iter().zip(&spec.lamp_ranges) {
+        for (lamp, range) in lights.iter().zip(&profiles) {
             rows.extend_from_slice(lamp);
             rows.push(*range);
         }
@@ -1401,8 +1559,16 @@ fn render_inner<'scope>(
     camera.push([left as f32, top as f32, full.0 as f32, full.1 as f32]);
     camera.push(world);
     camera.push(spec.camera_passes.unwrap_or_default());
-    if depth_cutoff.is_some() || non_tree_clamp {
+    if depth_cutoff.is_some() || area_distribution {
         camera.push([depth_cutoff.unwrap_or_default(), lamp_share, inv_area, mesh_table]);
+    }
+    if let Some(meta) = visible_world {
+        camera.resize(14, [0.; 4]);
+        camera.push(meta);
+    }
+    if let Some([bounces, distance, gain]) = spec.fast_gi {
+        camera.resize(15, [0.; 4]);
+        camera.push([bounces, distance, gain, 0.]);
     }
     let mut cam = buf_with(d, &camera).ok_or("camera")?;
     let output_size = (w * h) as usize * if extended_film { 64 } else { 48 };
@@ -1531,7 +1697,11 @@ fn render_inner<'scope>(
             Retained::into_super(tri)
         } else {
             let curve = MTLAccelerationStructureCurveGeometryDescriptor::descriptor();
-            curve.setCurveType(MTLCurveType::Flat);
+            curve.setCurveType(if round_strands {
+                MTLCurveType::Round
+            } else {
+                MTLCurveType::Flat
+            });
             curve.setCurveBasis(MTLCurveBasis::CatmullRom);
             curve.setCurveEndCaps(MTLCurveEndCaps::None);
             curve.setIndexType(MTLIndexType::UInt32);
@@ -2782,6 +2952,8 @@ fn render_inner<'scope>(
                     );
                 }
             }
+        } else if let Some(acc) = exposure.as_deref_mut() {
+            acc.add(w, h, spp, pixels, project_denoise)?;
         } else {
             File::create(dir.join(format!("{tag}-{i}.film")))
                 .and_then(|mut f| f.write_all(pixels))
@@ -2807,7 +2979,13 @@ fn render_inner<'scope>(
             } else {
                 None
             };
+            if let Some(acc) = exposure.as_deref_mut() {
+                acc.add_guides(spp, aux.as_ref().ok_or("missing shutter guides")?)?;
+            }
             for (offset, buffer) in [(0, clean.as_ref()), (32, clean_ao.as_ref())] {
+                if exposure.is_some() {
+                    break;
+                }
                 if buffer.is_none() && !(project_denoise && offset == 0) {
                     continue;
                 }
@@ -3527,6 +3705,13 @@ mod tests {
         let mut spec = Spec {
             project: false,
             project_denoise: false,
+            orthographic: false,
+            equidistant: false,
+            round_strands: false,
+            light_links: false,
+            camera_medium: None,
+            camera_environment: None,
+            fast_gi: None,
             environment: None,
             environment_bsdf_only: false,
             camera_passes: None,

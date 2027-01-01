@@ -33,6 +33,7 @@ scene = bpy.context.scene
 if job["frame"] is not None:
     scene.frame_set(info["frame"])
 settings = scene.render.image_settings
+settings.media_type = "IMAGE"
 settings.file_format = "PNG"
 settings.color_mode = "RGBA"
 settings.color_depth = "8"

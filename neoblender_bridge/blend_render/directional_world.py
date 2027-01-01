@@ -33,10 +33,15 @@ def ramp_color(ramp, factor):
 
 
 class WorldGraph:
-    def __init__(self, camera):
+    def __init__(self, camera, ortho=False):
         self.camera = camera
         self.images = {}
         self.textures = set()
+        self.issues = set()
+        self.skies = {}
+        self.ortho = ortho
+        self.separate = self.screen = self.check_only = self.primary = False
+        self.uv = None
 
     def value(self, socket, depth=0):
         if not socket.is_linked:
@@ -51,6 +56,8 @@ class WorldGraph:
         if out not in self.cache:
             self.cache[out] = self.evaluate(node, out, depth)
         v = self.cache[out]
+        if out.type == "VALUE" and socket.type in {"RGBA", "VECTOR", "SHADER"}:
+            return np.repeat(np.asarray(v)[..., None], 3, axis=-1)
         if socket.type == "VALUE" and out.type == "RGBA":
             return v @ np.array([0.2126, 0.7152, 0.0722], np.float32)
         return v
@@ -66,30 +73,134 @@ class WorldGraph:
         if t.startswith("TEX_") or t == "VALTORGB":
             self.textures.add(node.name)
         label = f"{node.name} ({t})"
+        if t == "LIGHT_PATH" and output.name == "Is Camera Ray":
+            self.separate = True
+            return float(self.primary)
+        if t == "VALUE":
+            return output.default_value
+        if t == "RGB":
+            return np.asarray(output.default_value[:3], np.float32)
+        if t == "GROUP" and node.node_tree and not node.inputs:
+            for end in node.node_tree.nodes:
+                if end.type == "GROUP_OUTPUT" and end.is_active_output:
+                    for socket in end.inputs:
+                        if socket.identifier == output.identifier:
+                            return self.value(socket, depth + 1)
+        if t == "BLACKBODY" and not node.inputs[0].is_linked:
+            from material_inputs import blackbody
+
+            return np.asarray(blackbody(read(0)), np.float32)
+        if t == "ADD_SHADER":
+            return read(0) + read(1)
         if t == "BACKGROUND":
             return read(0) * np.asarray(read(1))[..., None]
-        if t == "MIX_SHADER":
-            f = factor(0)
-            return read(1) * (1 - f) + read(2) * f
-        if t == "MIX" and node.data_type == "RGBA" and node.blend_type == "MIX":
-            f = factor(0) if node.clamp_factor else np.asarray(read(0))[..., None]
-            value = read(6) * (1 - f) + read(7) * f
-            return np.clip(value, 0, 1) if node.clamp_result else value
+        if t == "MIX_SHADER" or (t == "MIX" and node.data_type == "RGBA"):
+            f = factor(0) if t == "MIX_SHADER" or node.clamp_factor else np.asarray(read(0))[..., None]
+            mode = "MIX" if t == "MIX_SHADER" else node.blend_type
+            a, b = (1, 2) if t == "MIX_SHADER" else (6, 7)
+            if mode == "MIX" and f.size == 1 and float(f.item()) in (0, 1):
+                value = read(b if f.item() else a)
+            else:
+                left, right = read(a), read(b)
+                if mode == "MULTIPLY":
+                    right = left * right
+                elif mode == "DIFFERENCE":
+                    right = np.abs(left - right)
+                elif mode == "DARKEN":
+                    right = np.minimum(left, right)
+                elif mode != "MIX":
+                    raise Unsupported(f"{label}: unsupported color mix {mode}")
+                value = left * (1 - f) + right * f
+            return np.clip(value, 0, 1) if t == "MIX" and node.clamp_result else value
+        if t == "SEPXYZ":
+            return read(0)[..., "XYZ".index(output.name)]
+        if t == "COMBXYZ":
+            return np.stack(np.broadcast_arrays(read(0), read(1), read(2)), axis=-1)
+        if t == "VECT_MATH":
+            if node.operation == "DOT_PRODUCT":
+                return (read(0) * read(1)).sum(axis=-1)
+            if node.operation == "LENGTH":
+                return np.linalg.norm(read(0), axis=-1)
+        if t == "NEW_GEOMETRY" and output.name == "Incoming":
+            return -self.direction
+        if (
+            t == "MAP_RANGE"
+            and node.data_type == "FLOAT"
+            and node.interpolation_type in {"LINEAR", "SMOOTHSTEP", "SMOOTHERSTEP"}
+        ):
+            x, lo, hi, a, b = (read(i) for i in range(5))
+            u = np.divide(
+                x - lo,
+                hi - lo,
+                where=np.asarray(hi) != lo,
+                out=np.zeros(np.broadcast(x, lo, hi).shape, np.float32),
+            )
+            if node.clamp or node.interpolation_type != "LINEAR":
+                u = np.clip(u, 0, 1)
+            if node.interpolation_type == "SMOOTHSTEP":
+                u = u * u * (3 - 2 * u)
+            if node.interpolation_type == "SMOOTHERSTEP":
+                u = u**3 * (10 + u * (6 * u - 15))
+            return a + (b - a) * u
+        if t == "HUE_SAT" and not any(s.is_linked for s in node.inputs[:4]):
+            return hue_sat(read(4), read(0), read(1), read(2), read(3))
         if t == "VALTORGB" and output.name == "Color":
             return ramp_color(node.color_ramp, read(0))
         if t == "TEX_COORD" and not node.object and not node.from_instancer:
-            if output.name == "Window" and self.camera is not None:
+            if output.name == "Window":
+                if self.primary:
+                    self.screen = self.separate = True
+                    if self.uv is not None:
+                        return self.uv
+                if self.check_only:
+                    return self.direction
+                if self.ortho and not self.primary:
+                    self.issues.add(f"{node.name}.Window: indirect orthographic rays use the frame center")
+                    return np.array([0.5, 0.5, 0.0], np.float32)
                 return window(self.direction, self.camera)
             if output.name in {"Object", "Generated"}:
                 return self.direction
-        if t == "MAPPING" and node.vector_type == "POINT":
+        if t == "MAPPING" and node.vector_type in {"POINT", "VECTOR"}:
             from mathutils import Euler
 
             require(not node.inputs[2].is_linked, f"{label}: linked world rotation")
             matrix = np.asarray(Euler(node.inputs[2].default_value).to_matrix(), np.float32)
-            return (read(0) * read(3)) @ matrix.T + read(1)
-        if t == "TEX_SKY" and node.sky_type == "PREETHAM" and not node.inputs[0].is_linked:
-            return preetham(self.direction, node.sun_direction, node.turbidity)
+            loc = read(1) if node.vector_type == "POINT" else 0
+            return (read(0) * read(3)) @ matrix.T + loc
+        if t == "TEX_SKY":
+            direction = unit(read(0)) if node.inputs[0].is_linked else self.direction
+            if node.sky_type not in {"PREETHAM", "HOSEK_WILKIE", "SINGLE_SCATTERING", "MULTIPLE_SCATTERING"}:
+                raise Unsupported(f"{label}: unsupported sky {node.sky_type}")
+            if self.check_only:
+                return direction
+            if node.sky_type == "PREETHAM":
+                return preetham(direction, node.sun_direction, node.turbidity)
+            from atmosphere import SkyAtmosphere, hosek
+
+            if node.sky_type == "HOSEK_WILKIE":
+                return hosek(direction, node)
+            if node not in self.skies:
+                self.skies[node] = SkyAtmosphere(node)
+                method = (
+                    "angular mean multiple scattering"
+                    if node.sky_type == "MULTIPLE_SCATTERING"
+                    else "spectral single scattering"
+                )
+                self.issues.add(f"{label}: {method} and filtered solar disc are approximate")
+            return self.skies[node].radiance(direction)
+        if t == "TEX_ENVIRONMENT" and output.name == "Color":
+            require(
+                node.image and node.projection == "EQUIRECTANGULAR" and node.interpolation == "Linear",
+                f"{label}: expected a linear-filtered equirectangular texture",
+            )
+            direction = unit(read(0)) if node.inputs[0].is_linked else self.direction
+            if self.check_only:
+                return direction
+            if node.image not in self.images:
+                self.images[node.image] = read_image(node.image)
+            u = 0.5 - np.arctan2(direction[..., 1], direction[..., 0]) / math.tau
+            v = 0.5 + np.arcsin(np.clip(direction[..., 2], -1, 1)) / math.pi
+            return repeat_image(self.images[node.image], np.stack((u, v), axis=-1), poles=True)
         if t == "TEX_IMAGE" and output.name == "Color":
             require(
                 node.image
@@ -99,6 +210,8 @@ class WorldGraph:
                 and node.inputs[0].is_linked,
                 f"{label}: expected mapped flat, repeating image with linear filtering",
             )
+            if self.check_only:
+                return read(0)
             if node.image not in self.images:
                 self.images[node.image] = read_image(node.image)
             return repeat_image(self.images[node.image], read(0))
@@ -116,15 +229,64 @@ class WorldGraph:
             return np.repeat(f[..., None], 3, axis=-1) if output.type == "RGBA" else f
         raise Unsupported(f"{label}.{output.name}: unsupported directional world input")
 
-    def export(self, socket, folder, width=2048, height=1024):
-        with (folder / "world.rgb").open("wb") as data:
+    def validate(self, socket):
+        self.check_only = True
+        self.direction = directions(0, 1, 1, 1)
+        for self.primary in (False, True):
+            self.cache = {}
+            self.value(socket)
+        self.check_only = self.primary = False
+
+    def export_map(self, socket, path, screen):
+        # Constant branches (often a flat camera background) need one texel.
+        width, height = 2048, 1024
+        with path.open("wb") as data:
             for start in range(0, height, 64):
-                self.direction = directions(start, min(start + 64, height), width, height)
                 self.cache = {}
-                rgb = np.broadcast_to(self.value(socket), self.direction.shape)
+                if screen:
+                    basis, bounds = self.camera
+                    u = (np.arange(width) + 0.5) / width
+                    v = 1 - (np.arange(start, start + 64)[:, None] + 0.5) / height
+                    self.uv = np.stack(np.broadcast_arrays(u, v, 0.0), axis=-1).astype(np.float32)
+                    plane = bounds[:2] + (bounds[2:] - bounds[:2]) * self.uv[..., :2]
+                    self.direction = np.broadcast_to(-basis[:, 2], self.uv.shape)
+                    if not self.ortho:
+                        self.direction = unit(self.direction + plane @ basis[:, :2].T)
+                else:
+                    self.direction = directions(start, start + 64, width, height)
+                rgb = np.asarray(self.value(socket), dtype="<f4")
                 require(np.isfinite(rgb).all(), "nonfinite directional world radiance")
-                rgb.astype("<f4", copy=False).tofile(data)
-        return [0.0] * 3, [width, height]
+                rgb.tofile(data)
+                if rgb.shape == (3,):
+                    return [1, 1]
+                require(rgb.shape == self.direction.shape, "unexpected world channel count")
+        return [width, height]
+
+    def export(self, socket, folder, metadata=None):
+        self.validate(socket)
+        lighting = self.export_map(socket, folder / "world.rgb", False)
+        if self.separate:
+            require(metadata is not None, "missing camera environment destination")
+            self.primary = True
+            size = self.export_map(socket, folder / "camera-world.rgb", self.screen)
+            metadata["camera_environment"] = [*size, int(self.screen)]
+        return [0.0] * 3, lighting
+
+
+def unit(v):
+    return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-20)
+
+
+def hue_sat(rgb, hue, saturation, value, factor):
+    # HSV rotation on scene-linear RGB, preserving HDR values.
+    peak = rgb.max(axis=-1, keepdims=True)
+    span = peak - rgb.min(axis=-1, keepdims=True)
+    d = (np.roll(rgb, -1, axis=-1) - np.roll(rgb, 1, axis=-1)) / np.maximum(span, 1e-20)
+    h = np.take_along_axis(d + [0, 2, 4], rgb.argmax(axis=-1)[..., None], axis=-1)
+    h = h + (hue - 0.5) * 6
+    weight = np.clip(np.abs((h + [0, 4, 2]) % 6 - 3) - 1, 0, 1)
+    changed = value * (peak - np.minimum(peak, span * saturation) * (1 - weight))
+    return np.maximum(rgb + (changed - rgb) * factor, 0)
 
 
 def preetham(direction, sun, turbidity):
@@ -194,7 +356,7 @@ def read_image(image):
     space = image.colorspace_settings.name
     require(
         image.source == "FILE"
-        and 0 < w * h <= 24_000_000
+        and 0 < w * h <= 33_554_432
         and space in {"sRGB", "Linear Rec.709", "Raw", "Non-Color"},
         f"{image.name}: missing, oversized or unsupported world texture {space}",
     )
@@ -209,7 +371,7 @@ def read_image(image):
     return rgb
 
 
-def repeat_image(rgb, uv):
+def repeat_image(rgb, uv, poles=False):
     h, w = rgb.shape[:2]
     xy = uv[..., :2] * [w, h] - 0.5
     base = np.floor(xy).astype(np.int64)
@@ -219,4 +381,6 @@ def repeat_image(rgb, uv):
     def row(i):
         return (1 - u) * rgb[i, x % w] + u * rgb[i, (x + 1) % w]
 
+    if poles:
+        return (1 - v) * row(np.clip(y, 0, h - 1)) + v * row(np.clip(y + 1, 0, h - 1))
     return (1 - v) * row(y % h) + v * row((y + 1) % h)

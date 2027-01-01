@@ -32,6 +32,35 @@ pub(super) fn append(dir: &Path, size: Option<[u32; 2]>, bsdf_only: bool, table:
     Ok([offset as f32, w as f32, h as f32, projected])
 }
 
+/// Camera-only radiance has neither a CDF nor a competing MIS density.
+/// Store the offset in float4 units so it stays exact after the lighting map.
+pub(super) fn camera(dir: &Path, size: Option<[u32; 3]>, table: &mut Vec<f32>) -> Result<Option<[f32; 4]>> {
+    let Some([w, h, screen]) = size else { return Ok(None) };
+    let count = w as usize * h as usize;
+    if !(1..=8_388_608).contains(&count) || screen > 1 || table.len() >= (1 << 26) - 4 {
+        return Err("invalid camera environment size".into());
+    }
+    let offset = append_map(&dir.join("camera-world.rgb"), count, table)?;
+    Ok(Some([offset as f32, w as f32, h as f32, screen as f32]))
+}
+
+pub(super) fn append_map(path: &Path, count: usize, table: &mut Vec<f32>) -> Result<usize> {
+    if table.len() >= (1 << 26) - 4 {
+        return Err("radiance map offset overflow".into());
+    }
+    let mut input = File::open(path).map_err(|e| e.to_string())?;
+    if input.metadata().map_err(|e| e.to_string())?.len() != (count * 12) as u64 {
+        return Err("invalid radiance map stream".into());
+    }
+    let mut bytes = vec![0; count * 12];
+    input.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    validate_positions(&bytes)?;
+    table.resize(table.len().next_multiple_of(4), 0.);
+    let offset = table.len() / 4;
+    append_texels(&bytes, table, false);
+    Ok(offset)
+}
+
 fn luminance(r: f32, g: f32, b: f32) -> f32 {
     (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.)
 }
