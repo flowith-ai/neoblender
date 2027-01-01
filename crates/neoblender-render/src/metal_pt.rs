@@ -3543,6 +3543,21 @@ fn gpu() -> Result<&'static Gpu, String> {
     G.get_or_init(init).as_ref().map_err(|e| e.clone())
 }
 
+// Room for the first opaque wave or a transmission wave after it has
+// earned the same grant. Budget::wave and pressure still cap each strip.
+const QUALITY_QUEUE_PATHS: usize = 1 << 20;
+
+#[test]
+fn still_queue_allows_the_opaque_grant_without_bypassing_transmission_ramp() {
+    use crate::metal_budget::Budget;
+    use crate::metal_still::queue_capacity;
+    let pixels = 3840 * 2160;
+    let capacity = queue_capacity(3840, pixels, 8, QUALITY_QUEUE_PATHS);
+    assert_eq!(capacity, Budget::wave(false).paths(1));
+    assert!(Budget::wave(true).paths(3840 * 8) < capacity);
+    assert_eq!(queue_capacity(960, 960 * 540, 1, QUALITY_QUEUE_PATHS), 960 * 540);
+}
+
 // Leave space for the film, OIDN weights and work buffers, the scene
 // and the display. Metal's recommendation is for this device, not a
 // fixed assumption about how much unified memory the Mac has.
@@ -4368,6 +4383,10 @@ fn still_bound_rejects_layer_overflow_and_unknown_inputs() {
         ([0.1, f32::NAN, 0., 0.], 0, 0),
         ([0., 1.4, f32::NAN, 0.], 0, 0),
         (glass.0, 2, 0),
+        (glass.0, 32, 0),
+        (glass.0, 256, 0),
+        (glass.0, 512, 0),
+        (glass.0, 4096, 0),
         (glass.0, 0, 7),
     ] {
         assert_eq!(still_lobe_limit([glass, bad].into_iter()), 0);
@@ -7522,6 +7541,8 @@ fn render_attempt(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(if need_paths <= 393_216 {
                     0
+                } else if quality && !track_emitters && !has_transparent && !progress.backed_off {
+                    QUALITY_QUEUE_PATHS
                 } else {
                     crate::metal_still::TRACE_PATHS
                 })
@@ -9059,17 +9080,17 @@ fn render_attempt(
             }
         }
         // Keep the original film coordinates and sample sequence. Only skip
-        // empty margins of ordinary full-frame direct glass guide passes.
+        // empty full-frame margins. Both direct and compact passes test
+        // the pinhole center before any lens or filter displacement.
         let mut region = GuideTile { x: 0, y: 0, w, h };
         if native_input
-            && nn
+            && (quality || (nn && pass.lanes == 0))
             && plan.is_none()
             && has_transmission
             && !has_transparent
             && !has_volume
             && !raster
             && pass.mode == 0
-            && pass.lanes == 0
             && params.has_cam_motion == 0
             && win == crate::pathtracer::Window::full(w, h)
         {
