@@ -60,8 +60,11 @@ pub mod tonemap;
 // No dlopen on wasm32: the stub always reports OIDN unavailable, so the A-Trous fallback is used.
 #[cfg(all(feature = "huge-scenes", target_os = "macos"))]
 pub mod huge;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(feature = "cuda", nb_cuda_built)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod material_nodes;
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub use cuda_pt::project as optix_project;
 #[cfg_attr(target_arch = "wasm32", path = "oidn_wasm.rs")]
 pub mod oidn;
 pub mod outline;

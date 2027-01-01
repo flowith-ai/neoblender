@@ -1,0 +1,320 @@
+// One ray per path through an instance AS over object-local triangle/curve
+// GASes. Use the renderer's Owen-Sobol stream, BSDFs and microfacet tables.
+#include <optix.h>
+#include "nb_math.h"
+#include "nb_project.h"
+
+extern "C" {
+__constant__ ProjectLaunch project;
+}
+#define params project.core
+#include "nb_device.h"
+#include "nb_project_shader.h"
+
+extern "C" __global__ void __miss__project() {
+    optixSetPayload_0(~0u);
+}
+NB_INLINE void save_hit(float u, float v) {
+    optixSetPayload_0(optixGetInstanceId());
+    optixSetPayload_1(optixGetPrimitiveIndex());
+    optixSetPayload_2(__float_as_uint(optixGetRayTmax()));
+    optixSetPayload_3(__float_as_uint(u));
+    optixSetPayload_4(__float_as_uint(v));
+}
+extern "C" __global__ void __closesthit__mesh() {
+    float2 uv = optixGetTriangleBarycentrics();
+    save_hit(uv.x, uv.y);
+}
+extern "C" __global__ void __closesthit__strand() {
+    save_hit(optixGetCurveParameter(), 0.f);
+}
+
+NB_INLINE ProjectHit nearest(float3 o, float3 d, float start, float end, unsigned mask) {
+    unsigned i = ~0u, j = 0, t = 0, u = 0, v = 0;
+    optixTrace(project.scene, o, d, start, end, 0.f, OptixVisibilityMask(mask), OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0,
+               i, j, t, u, v);
+    return {i, j, __uint_as_float(t), __uint_as_float(u), __uint_as_float(v)};
+}
+NB_INLINE float3 environment_pixel(unsigned w, unsigned h, int x, int y, unsigned offset) {
+    unsigned k = offset + unsigned(tile_index(x, w, 0)) + w * unsigned(tile_index(y, h, 1));
+    return v3(project.buf.world + 3 * k);
+}
+NB_INLINE float3 environment_radiance(float3 d, bool camera, float2 uv) {
+    const auto &info = project.info;
+    unsigned w = info.world_w, h = info.world_h;
+    if (!w) return v3(info.camera[5]);
+    bool visible = camera && (info.flags & 2);
+    unsigned offset = visible ? w * h : 0;
+    float2 st = dir_to_uv(d);
+    if (visible && (info.flags & 4)) st = uv;
+    float ux = st.x * w - .5f, uy = (1.f - st.y) * h - .5f;
+    int x = int(floorf(ux)), y = int(floorf(uy));
+    return mix3(mix3(environment_pixel(w, h, x, y, offset), environment_pixel(w, h, x + 1, y, offset), ux - x),
+                mix3(environment_pixel(w, h, x, y + 1, offset), environment_pixel(w, h, x + 1, y + 1, offset), ux - x),
+                uy - y);
+}
+NB_INLINE float3 shift_origin(float3 p, float3 ng, float3 d) {
+    return offset_ray(p, dot(ng, d) < 0.f ? -ng : ng, 0.f);
+}
+NB_INLINE float3 visibility(float3 o, float3 d, float limit, unsigned depth, float2 window) {
+    float3 throughput = f3(1.f);
+    float start = 0.f;
+    for (unsigned k = 0; k <= unsigned(project.info.camera[7][0]) && k < 256; ++k) {
+        if (start >= limit) return throughput;
+        ProjectHit h = nearest(o, d, start, limit, 16u);
+        if (h.inst == ~0u) return throughput;
+        ProjectMesh m = project_mesh(h.inst);
+        if (!(m.flags & 1)) return f3(0.f);
+        SurfacePoint q = project_point(h, o + d * h.t, -d, m);
+        Surface s = project_surface(h, q, 2u, depth, 0.f, window);
+        throughput *= s.pass;
+        if (maxc(throughput) < .0001f) return f3(0.f);
+        start = h.t + fmaxf(1.e-6f, h.t * 2.e-6f);
+    }
+    return f3(0.f);
+}
+
+struct ProjectLight {
+    float3 dir, energy;
+    float distance, pdf;
+    bool shadow;
+};
+NB_INLINE float2 project_disk(float u, float v) {
+    float r = sqrtf(u);
+    return make_float2(r * cosf(TAU_F * v), r * sinf(TAU_F * v));
+}
+NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth) {
+    unsigned flags = unsigned(l[4].w), limit = flags >> 7;
+    if (limit && depth >= limit) return 0;
+    unsigned kind = unsigned(l[0].w);
+    float power = maxc(xyz(l[4]));
+    if (kind == 2) return power;
+    float3 delta = xyz(l[0]) - p;
+    float size = l[1].w;
+    bool point = kind == 1 || kind == 5;
+    float r2 = dot(delta, delta);
+    float scale = point ? .25f : fmaxf(.02f, dot(-safe_normalize(delta), xyz(l[3])));
+    return power * scale * INV_PI_F / fmaxf(.000001f, r2 + size * (point ? size : l[2].w));
+}
+NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
+    ProjectLight sample = {};
+    const float4 *lights = reinterpret_cast<const float4 *>(project.buf.lights);
+    float total = 0.f;
+    for (unsigned i = 0; i < project.info.lamps; i++)
+        total += lamp_weight(lights + 6 * i, p, depth);
+    if (total <= 0.f) return sample;
+    float draw = u.x * total;
+    for (unsigned i = 0; i < project.info.lamps; ++i) {
+        const float4 *l = lights + 6 * i;
+        float mass = lamp_weight(l, p, depth);
+        draw -= mass;
+        if (mass <= 0 || draw > 0.f) continue;
+        sample.energy = xyz(l[4]) * (total / mass);
+        sample.shadow = l[3].w > 0.f;
+        unsigned kind = unsigned(l[0].w);
+        float3 x = xyz(l[1]), y = xyz(l[2]), z = xyz(l[3]);
+        float2 disk = project_disk(u.y, u.z);
+        if (kind == 2) {
+            sample.dir = safe_normalize(-z + (x * disk.x + y * disk.y) * tanf(.5f * l[2].w));
+            sample.distance = 1.e20f;
+        } else {
+            float3 delta = xyz(l[0]) - p;
+            float factor;
+            if (kind == 1 || kind == 5) {
+                make_frame(safe_normalize(delta), x, y);
+                float r = length(delta);
+                delta += (x * disk.x + y * disk.y) * l[1].w;
+                factor = .25f * r;
+            } else {
+                float a = kind == 4 ? .5f * disk.x : u.y - .5f;
+                float b = kind == 4 ? .5f * disk.y : u.z - .5f;
+                delta += x * (l[1].w * a) + y * (l[2].w * b);
+                factor = fmaxf(0.f, -dot(z, delta));
+            }
+            sample.distance = fmaxf(.000001f, length(delta));
+            sample.dir = delta / sample.distance;
+            if (kind == 5) {
+                float v = dot(-sample.dir, z) - l[1].x;
+                factor *= l[1].y > 0 ? smooth01(v / l[1].y) : float(v > 0);
+            }
+            sample.energy *= factor * INV_PI_F / (sample.distance * sample.distance * sample.distance);
+        }
+        break;
+    }
+    return sample;
+}
+
+// Matching solid-angle densities for a light draw and a BSDF hit. The
+// emitter list is ordered both by cumulative mass and (instance,primitive).
+NB_INLINE float mesh_pdf(unsigned i, float distance, float cosine) {
+    const auto *e = project.buf.emitter;
+    float mass = e[i].cdf - (i ? e[i - 1].cdf : 0.f);
+    return mass * distance * distance / fmaxf(1.e-18f, e[i].area * fabsf(cosine));
+}
+NB_INLINE float mesh_competitor(ProjectHit h, float cosine) {
+    unsigned lo = 0, hi = project.info.emitters;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        auto e = project.buf.emitter[mid];
+        if (e.placement < h.inst || (e.placement == h.inst && e.primitive < h.prim))
+            lo = mid + 1;
+        else if (e.placement == h.inst && e.primitive == h.prim)
+            return mesh_pdf(mid, h.t, cosine);
+        else
+            hi = mid;
+    }
+    return 0.f;
+}
+NB_INLINE float power_mis(float a, float b) {
+    if (b <= 0.f) return 1.f;
+    float q = b / fmaxf(a, 1.e-20f);
+    return 1.f / (1.f + q * q);
+}
+NB_INLINE ProjectLight draw_emitter(float3 p, unsigned depth, float4 u, float2 window) {
+    ProjectLight sample = {};
+    unsigned lo = 0, hi = project.info.emitters;
+    while (lo + 1 < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (project.buf.emitter[mid - 1].cdf <= u.x)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    auto e = project.buf.emitter[lo];
+    ProjectMesh m = project_mesh(e.placement);
+    const float *a = project.buf.instance[e.placement].a;
+    const float *v = project.buf.corners + 8 * (m.base + 3 * e.primitive);
+    float t = sqrtf(u.y), b = t * (1.f - u.z), c = t * u.z;
+    float3 target = position(a, v3(v) * (1.f - t) + v3(v + 8) * b + v3(v + 16) * c);
+    sample.distance = length(target - p);
+    if (sample.distance < 1.e-5f) return sample;
+    sample.dir = (target - p) / sample.distance;
+    ProjectHit h = {e.placement, e.primitive, sample.distance, b, c};
+    SurfacePoint q = project_point(h, target, -sample.dir, m);
+    sample.pdf = mesh_pdf(lo, h.t, dot(q.ng, q.wi));
+    if (sample.pdf <= 0.f) return sample;
+    Surface s = project_surface(h, q, 36u, depth + 1, u.w, window);
+    sample.energy = s.emission / sample.pdf;
+    sample.shadow = true;
+    return sample;
+}
+NB_INLINE float3 project_clamp(float3 v, float limit) {
+    float value = avg3(v);
+    return limit > 0.f && value > limit ? v * (limit / value) : v;
+}
+NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
+    const auto &info = project.info;
+    const auto &cam = info.camera;
+    float4 r = next4(rng);
+    float2 window = make_float2((x + r.x) / info.width, 1.f - (y + r.y) / info.height);
+    float3 plane =
+        v3(cam[2]) * mixf(cam[4][0], cam[4][2], window.x) + v3(cam[3]) * mixf(cam[4][1], cam[4][3], window.y);
+    float2 disk = project_disk(r.z, r.w);
+    float3 lens = (v3(cam[2]) * disk.x + v3(cam[3]) * disk.y) * cam[2][3];
+    float3 o = v3(cam[0]) + lens, d = v3(cam[1]) - lens / fmaxf(.0001f, cam[1][3]);
+    if (info.flags & 1)
+        o += plane;
+    else
+        d += plane;
+    d = safe_normalize(d);
+    float camera_scale = 1.f / fmaxf(.0001f, dot(d, v3(cam[1])));
+    float start = cam[0][3] * camera_scale, end = cam[3][3] * camera_scale;
+    float3 tp = f3(1.f), radiance = f3(0.f);
+    unsigned depth = 0, mask = 1, ray = 1, transparent = 0, counts[3] = {};
+    float previous = 0.f, coverage = 1.f;
+    for (unsigned step = 0; step < 512; ++step) {
+        ProjectHit hit = nearest(o, d, start, end, mask);
+        if (hit.inst == ~0u) {
+            if (mask == 1 && cam[5][3] > 0)
+                coverage = 0.f;
+            else
+                radiance += project_clamp(tp * environment_radiance(d, mask == 1, window), cam[8][depth > 1 ? 1 : 0]);
+            break;
+        }
+        ProjectMesh m = project_mesh(hit.inst);
+        SurfacePoint q = project_point(hit, o + d * hit.t, -d, m);
+        Surface s = project_surface(hit, q, ray, depth, next1(rng), window);
+        if (!is_zero(s.emission)) {
+            float weight = previous > 0.f ? power_mis(previous, mesh_competitor(hit, dot(q.ng, q.wi))) : 1.f;
+            radiance += project_clamp(tp * s.emission * weight, cam[8][depth > 1 ? 1 : 0]);
+        }
+        float pass = maxc(s.pass);
+        if (pass > 0.f) {
+            float probability = pass / (pass + s.weight);
+            if (next1(rng) < probability) {
+                if (++transparent > unsigned(cam[7][0])) break;
+                tp *= s.pass / probability;
+                // Keep the predecessor and its PDF at a null interface.
+                start = hit.t + fmaxf(hit.t * 1.e-6f, 1.e-6f);
+                continue;
+            }
+            tp *= 1.f / (1.f - probability);
+        }
+        if (s.weight <= 0.f || depth >= unsigned(cam[6][0]) + 1) break;
+        tp *= s.weight;
+        NbMatG mat = {};
+        mat.p1[1] = s.eta;
+        mat.p1[2] = s.trans;
+        mat.p1[3] = s.coat;
+        mat.p2[0] = s.coat_rough;
+        Aov aux;
+        aov_clear(aux);
+        Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, 0.f, false, aux, s.metal, f3(0.f),
+                                   false, f3(1.f));
+        for (unsigned light = 0; light < 2; light++) {
+            if (!(light ? info.emitters : info.lamps)) continue;
+            float4 u = next4(rng);
+            ProjectLight l = light ? draw_emitter(q.p, depth, u, window) : draw_lamp(q.p, depth, u);
+            if (is_zero(l.energy)) continue;
+            float4 f = eval_closure(cl, q.wi, s.translucent ? -l.dir : l.dir);
+            if (is_zero(xyz(f))) continue;
+            float3 contribution = tp * xyz(f) * l.energy * (light ? power_mis(l.pdf, f.w) : 1.f);
+            if (l.shadow) {
+                float3 org = shift_origin(q.p, q.ng, l.dir);
+                float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
+                contribution *= visibility(org, l.dir, limit, depth, window);
+            }
+            radiance += project_clamp(contribution, cam[8][depth ? 1 : 0]);
+        }
+        if (depth >= unsigned(cam[6][0])) break;
+        float3 f, wo;
+        float pdf;
+        unsigned label;
+        if (!sample_closure(cl, q.wi, next4(rng), wo, f, pdf, label)) break;
+        if (s.translucent) {
+            wo = -wo;
+            label = L_TRANSMIT;
+        }
+        if (++counts[label] > unsigned(cam[6][label + 1])) break;
+        tp *= f / pdf;
+        if (!finite3(tp) || maxc(tp) < 1.e-7f) break;
+        if (++depth >= 3) {
+            float survive = clampf(sqrtf(maxc(tp)), .05f, 1.f);
+            if (next1(rng) >= survive) break;
+            tp *= 1.f / survive;
+        }
+        previous = pdf;
+        mask = label == L_DIFFUSE ? 2 : label == L_GLOSSY ? 4 : 8;
+        ray = mask == 2 ? 36 : mask == 4 ? 40 : 64;
+        d = wo;
+        o = shift_origin(q.p, q.ng, d);
+        start = 0;
+        end = 1.e20f;
+    }
+    return f4(radiance, coverage);
+}
+extern "C" __global__ void __raygen__project() {
+    uint3 id = optixGetLaunchIndex();
+    unsigned x = id.x, y = id.y + project.first;
+    ProjectFilm &film = project.film[y * project.info.width + x];
+    if (!project.sample) film = {};
+    float4 sum = f4(v3(film.rgba), film.rgba[3]);
+    for (unsigned i = 0; i < project.batch; i++) {
+        Sampler rng = sampler_new(x, y, project.info.seed, project.sample + i);
+        sum += project_path(x, y, rng);
+    }
+    film.rgba[0] = sum.x;
+    film.rgba[1] = sum.y;
+    film.rgba[2] = sum.z;
+    film.rgba[3] = sum.w;
+}

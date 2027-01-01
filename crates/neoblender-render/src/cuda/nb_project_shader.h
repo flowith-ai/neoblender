@@ -1,0 +1,628 @@
+// Interpreter for a bounded subset of material_nodes.rs. Program offsets are
+// in float4s, image offsets in 256-row pages. No project code is compiled.
+#pragma once
+
+struct ProjectHit {
+    unsigned inst, prim;
+    float t, u, v;
+};
+struct SurfacePoint {
+    float3 p, local, n, ng, wi, uv, tangent, bitangent, bary;
+    float4 strand, color;
+    float pixel;
+    bool back;
+};
+
+NB_INLINE float3 direction(const float *a, float3 v) {
+    return v3(a) * v.x + v3(a + 3) * v.y + v3(a + 6) * v.z;
+}
+NB_INLINE float3 position(const float *a, float3 p) {
+    return direction(a, p) + v3(a + 9);
+}
+
+NB_INLINE ProjectMesh project_mesh(unsigned inst) {
+    return project.buf.mesh[unsigned(project.buf.instance[inst].a[12])];
+}
+
+NB_INLINE SurfacePoint project_point(ProjectHit h, float3 p, float3 wi, const ProjectMesh &m) {
+    SurfacePoint q = {};
+    q.p = p;
+    q.wi = wi;
+    q.pixel = fmaxf(1.e-6f, h.t * (project.info.camera[4][2] - project.info.camera[4][0]) / project.info.width);
+    const float *a = project.buf.instance[h.inst].a;
+    if (m.stride) {
+        unsigned strand = h.prim / (m.stride - 1), seg = h.prim % (m.stride - 1);
+        const float *v = project.buf.points + 4 * (m.base + strand * m.stride + seg);
+        const float *r = project.buf.roots + 8 * (m.channel + strand);
+        q.local = mix3(v3(v), v3(v + 4), h.u);
+        q.tangent = safe_normalize(direction(a, v3(v + 4) - v3(v)));
+        q.n = q.ng = safe_normalize(p - position(a, q.local));
+        if (dot(q.n, wi) < 0.f) q.n = q.ng = -q.n;
+        q.bitangent = cross(q.n, q.tangent);
+        q.uv = f3(r[0], r[1], 0);
+        q.color = (m.flags & 4u) ? f4(q.uv, 1) : f4(v3(r + 4), r[7]);
+        q.strand = make_float4((seg + h.u) / (m.stride - 1), r[2], 2 * mixf(v[3], v[7], h.u),
+                               to_unit(hash_u32(unsigned(fabsf(r[3])))));
+        return q;
+    }
+    const float *v = project.buf.corners + 8 * (m.base + 3 * h.prim);
+    q.bary = f3(1.f - h.u - h.v, h.u, h.v);
+    float3 w = q.bary;
+    q.local = v3(v) * w.x + v3(v + 8) * w.y + v3(v + 16) * w.z;
+    q.p = position(a, q.local);
+    q.uv = f3(v[6] * w.x + v[14] * w.y + v[22] * w.z, v[7] * w.x + v[15] * w.y + v[23] * w.z, 0);
+    float3 e = direction(a, v3(v + 8) - v3(v)), f = direction(a, v3(v + 16) - v3(v));
+    float3 u0 = cross(v3(a + 3), v3(a + 6)), u1 = cross(v3(a + 6), v3(a)), u2 = cross(v3(a), v3(a + 3));
+    float sign = dot(v3(a), u0) < 0.f ? -1.f : 1.f;
+    q.ng = safe_normalize(cross(e, f)) * sign;
+    q.back = dot(q.ng, wi) < 0.f;
+    if (q.back) {
+        q.ng = -q.ng;
+        sign = -sign;
+    }
+    float3 n = v3(v + 3) * w.x + v3(v + 11) * w.y + v3(v + 19) * w.z;
+    q.n = safe_normalize(u0 * n.x + u1 * n.y + u2 * n.z) * sign;
+    if (dot(q.n, wi) <= 0.f || is_zero(n)) q.n = q.ng;
+    float det = (v[14] - v[6]) * (v[23] - v[7]) - (v[15] - v[7]) * (v[22] - v[6]);
+    if (fabsf(det) > 1.e-12f) {
+        q.tangent = safe_normalize((e * (v[23] - v[7]) - f * (v[15] - v[7])) / det);
+        q.bitangent = safe_normalize((f * (v[14] - v[6]) - e * (v[22] - v[6])) / det);
+    } else
+        make_frame(q.n, q.tangent, q.bitangent);
+    return q;
+}
+
+NB_INLINE float sat(float v) {
+    return clampf(v, 0.f, 1.f);
+}
+NB_INLINE float frac1(float x) {
+    return x - floorf(x);
+}
+NB_INLINE float div0(float a, float b) {
+    return b != 0.f ? a / b : 0.f;
+}
+NB_INLINE float3 divide3(float3 a, float3 b) {
+    return f3(div0(a.x, b.x), div0(a.y, b.y), div0(a.z, b.z));
+}
+NB_INLINE float smooth01(float f) {
+    f = sat(f);
+    return f * f * (3.f - 2.f * f);
+}
+NB_INLINE int tile_index(int x, int n, unsigned mode) {
+    if ((mode & 3) == 0) return (x % n + n) % n;
+    if ((mode & 3) == 2) {
+        x = (x % (2 * n) + 2 * n) % (2 * n);
+        return x >= n ? 2 * n - 1 - x : x;
+    }
+    return max(0, min(n - 1, x));
+}
+NB_INLINE float4 project_texel(const float4 *table, int w, int h, int x, int y, unsigned mode) {
+    if ((mode & 3) == 3 && (x < 0 || y < 0 || x >= w || y >= h)) return f4(f3(0.f), 0.f);
+    unsigned i = tile_index(x, w, mode) + unsigned(w) * tile_index(y, h, mode);
+    if ((mode & 128) == 0) return table[i];
+    uchar4 v = reinterpret_cast<const uchar4 *>(table)[i];
+    return make_float4(v.x, v.y, v.z, v.w) * (1.f / 255.f);
+}
+NB_INLINE float decode_channel(float a) {
+    return a <= .04045f ? a / 12.92f : powf((a + .055f) / 1.055f, 2.4f);
+}
+NB_INLINE float3 project_image(float3 uv, float4 img, unsigned mode) {
+    const float4 *table = reinterpret_cast<const float4 *>(project.buf.atlas) + 256u * unsigned(img.x);
+    int w = int(img.y), h = int(img.z);
+    float ux = clampf(uv.x, -16384, 16384) * w - .5f, uy = clampf(uv.y, -16384, 16384) * h - .5f;
+    int x = int(floorf(ux)), y = int(floorf(uy));
+    float4 v;
+    if (mode & 4)
+        v = project_texel(table, w, h, int(floorf(ux + .5f)), int(floorf(uy + .5f)), mode);
+    else {
+        float tx = ux - x, ty = uy - y;
+        v = (project_texel(table, w, h, x, y, mode) * (1 - tx) + project_texel(table, w, h, x + 1, y, mode) * tx) *
+                (1 - ty) +
+            (project_texel(table, w, h, x, y + 1, mode) * (1 - tx) +
+             project_texel(table, w, h, x + 1, y + 1, mode) * tx) *
+                ty;
+    }
+    if (mode & 16) return f3(v.w);
+    float3 c = xyz(v);
+    if ((mode & 32) && v.w > 0) c = c / v.w;
+    return (mode & 64) ? f3(decode_channel(c.x), decode_channel(c.y), decode_channel(c.z)) : c;
+}
+NB_INLINE float3 rotate_map(unsigned mode, float3 v, float3 loc, float3 angle, float3 scale) {
+    float3 a = f3(cosf(angle.x), cosf(angle.y), cosf(angle.z)), b = f3(sinf(angle.x), sinf(angle.y), sinf(angle.z));
+    float3 x = f3(a.z * a.y, b.z * a.y, -b.y),
+           y = f3(a.z * b.y * b.x - b.z * a.x, b.z * b.y * b.x + a.z * a.x, a.y * b.x);
+    float3 z = cross(x, y);
+    if (mode == 1) return divide3(f3(dot(v - loc, x), dot(v - loc, y), dot(v - loc, z)), scale);
+    v = mode == 3 ? divide3(v, scale) : v * scale;
+    float3 p = x * v.x + y * v.y + z * v.z;
+    return mode == 3 ? safe_normalize(p) : mode == 0 ? p + loc : p;
+}
+NB_INLINE float3 project_coord(unsigned mode, const float4 *g, const SurfacePoint &q, const float *inst, float width) {
+    float3 shift = mode < 32 ? f3(0.f) : (mode < 64 ? q.tangent : q.bitangent) * q.pixel * width;
+    switch (mode % 32) {
+    case 0: {
+        float3 s = xyz(g[4]), p = (q.local + shift - xyz(g[3])) * s;
+        return f3(s.x == 0 ? .5f : p.x, s.y == 0 ? .5f : p.y, s.z == 0 ? .5f : p.z);
+    }
+    case 1:
+        return q.local + shift;
+    case 2:
+        return q.uv + f3(dot(shift, q.tangent), dot(shift, q.bitangent), 0);
+    case 3:
+        return q.p + shift;
+    case 4:
+        return q.n;
+    case 5:
+        return q.ng;
+    case 6:
+        return q.wi;
+    case 7:
+        return f3(float(q.back));
+    case 8:
+        return q.tangent;
+    case 9:
+        return q.n * (2.f * dot(q.n, q.wi)) - q.wi;
+    case 10:
+        return v3(inst + 9);
+    case 11:
+        return xyz(g[5]);
+    case 12:
+        return f3(g[5].w);
+    case 13:
+        return f3(g[6].w);
+    case 14:
+        return f3(g[7].x);
+    case 15:
+        return f3(inst[14]);
+    default:
+        return q.n;
+    }
+}
+NB_INLINE float scalar_math(unsigned code, float a, float b, float c) {
+    switch (code & 127) {
+    case 0:
+        return a + b;
+    case 1:
+        return a - b;
+    case 2:
+        return a * b;
+    case 3:
+        return div0(a, b);
+    case 4:
+        return a * b + c;
+    case 5:
+        return a < 0 && floorf(b) != b ? 0.f : powf(a, b);
+    case 6:
+        return a > 0 && b > 0 ? div0(logf(a), logf(b)) : 0.f;
+    case 7:
+        return sqrtf(fmaxf(0, a));
+    case 8:
+        return a > 0 ? rsqrtf(a) : 0.f;
+    case 9:
+        return fabsf(a);
+    case 10:
+        return expf(a);
+    case 11:
+        return fminf(a, b);
+    case 12:
+        return fmaxf(a, b);
+    case 13:
+        return float(a < b);
+    case 14:
+        return float(a > b);
+    case 15:
+        return float((a > 0) - (a < 0));
+    case 16:
+        return float(fabsf(a - b) <= fmaxf(1.e-7f, c));
+    case 17:
+        return floorf(a + .5f);
+    case 18:
+        return floorf(a);
+    case 19:
+        return ceilf(a);
+    case 20:
+        return truncf(a);
+    case 21:
+        return frac1(a);
+    case 22:
+        return b != 0 ? fmodf(a, b) : 0.f;
+    default:
+        return a;
+    }
+}
+NB_INLINE float3 project_mix(unsigned mode, float t, float3 x, float3 y) {
+    if (mode & 32) t = sat(t);
+    switch (mode & 31) {
+    case 1:
+        y = x + y;
+        break;
+    case 2:
+        y = x * y;
+        break;
+    case 3:
+        y = x - y;
+        break;
+    case 4:
+        y = x + y - x * y;
+        break;
+    case 5:
+        y = divide3(x, y);
+        break;
+    case 6:
+        y = max3(x - y, y - x);
+        break;
+    case 7:
+        y = min3(x, y);
+        break;
+    case 8:
+        y = max3(x, y);
+        break;
+    case 9: {
+        float3 a = x * y * 2.f, b = f3(1.f) - (f3(1.f) - x) * (f3(1.f) - y) * 2.f;
+        y = f3(x.x < .5f ? a.x : b.x, x.y < .5f ? a.y : b.y, x.z < .5f ? a.z : b.z);
+        break;
+    }
+    }
+    float3 p = mix3(x, y, t);
+    return mode & 64 ? clamp3(p, 0, 1) : p;
+}
+NB_INLINE float hue_val(float h) {
+    return sat(fabsf(frac1(h) * 6.f - 3.f) - 1.f);
+}
+NB_INLINE float3 project_hsv(float hue, float satmul, float val, float factor, float3 rgb) {
+    float hi = maxc(rgb), span = hi + maxc(-rgb);
+    float angle = span == 0.f   ? 0.f
+                  : hi == rgb.x ? (rgb.y - rgb.z) / span
+                  : hi == rgb.y ? 2.f + (rgb.z - rgb.x) / span
+                                : 4.f + (rgb.x - rgb.y) / span;
+    float h = angle / 6.f + hue - .5f;
+    float3 p = f3(hue_val(h), hue_val(h + 2.f / 3), hue_val(h + 1.f / 3));
+    return max3(f3(0.f), mix3(rgb, mix3(f3(1.f), p, sat(satmul * div0(span, hi))) * (val * hi), factor));
+}
+NB_INLINE float3 project_sky(float3 dir, const float4 *r) {
+    dir = safe_normalize(dir);
+    float ct = fmaxf(dir.z, .001f), cg = clampf(dot(dir, xyz(r[0])), -1.f, 1.f);
+    float3 g = xyz(r[9]), den = max3(f3(1.f) + g * g - g * (2.f * cg), f3(1.e-8f));
+    float3 mie = f3(1.f + cg * cg) / (den * sqrt3(den));
+    float3 grad = f3(1.f) + xyz(r[1]) * exp3(xyz(r[2]) / (ct + .01f));
+    float3 v = grad * xyz(r[10]) *
+               (xyz(r[3]) + xyz(r[4]) * exp3(xyz(r[5]) * acosf(cg)) + xyz(r[6]) * (cg * cg) + xyz(r[7]) * mie +
+                xyz(r[8]) * sqrtf(ct));
+    return max3(f3(0.f), f3(dot(v, f3(3.240970f, -1.537383f, -.498611f)), dot(v, f3(-.969244f, 1.875968f, .041555f)),
+                            dot(v, f3(.055630f, -.203977f, 1.056972f))));
+}
+NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
+    const float4 *v = values + 3 * prim;
+    return v[0] * w.x + v[1] * w.y + v[2] * w.z;
+}
+struct Surface {
+    float3 base, n, emission, pass;
+    float rough, metal, eta, trans, coat, coat_rough, weight;
+    bool translucent;
+};
+
+// The checked graph is topologically sorted. Evaluate once per hit and
+// sample one closure from the weighted sum; transparent shadow queries
+// instead use the sum of null components.
+NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned ray, unsigned depth, float draw,
+                                float2 window) {
+    ProjectMesh m = project_mesh(hit.inst);
+    const float *inst = project.buf.instance[hit.inst].a;
+    const float4 *g = reinterpret_cast<const float4 *>(project.buf.nodes) + m.shader;
+    const float4 *op = g + 12;
+    float4 regs[192];
+    for (unsigned i = 0; i < unsigned(g[11].x); i++) {
+        const float4 *r = op + 4;
+        unsigned code = unsigned(op[0].x), mode = unsigned(op[0].y), len = unsigned(op[0].z);
+        const float *in = reinterpret_cast<const float *>(op + 1);
+        op = r + len;
+        if (code == 0) {
+            regs[i] = *r;
+            continue;
+        }
+#define ARG(k) regs[unsigned(in[k])]
+        float3 a = xyz(ARG(0)), b = xyz(ARG(1)), c = xyz(ARG(2)), d = xyz(ARG(3));
+        float3 v = a;
+        switch (code) {
+        case 1:
+            v = project_coord(mode, g, q, inst, len ? r[0].x : .1f);
+            break;
+        case 2:
+            v = f3(mode ? lum3(a) : avg3(a));
+            break;
+        case 3:
+            v = f3(a.x * (mode ? sat(b.x) : 1.f - sat(b.x)));
+            break;
+        case 4: {
+            float s = scalar_math(mode, a.x, b.x, c.x);
+            v = f3(mode & 128 ? sat(s) : s);
+            break;
+        }
+        case 5:
+            switch (mode) {
+            case 0:
+                v = a + b;
+                break;
+            case 1:
+                v = a - b;
+                break;
+            case 2:
+                v = a * b;
+                break;
+            case 3:
+                v = divide3(a, b);
+                break;
+            case 4:
+                v = a * b + c;
+                break;
+            case 5:
+                v = cross(a, b);
+                break;
+            case 6:
+                v = b * div0(dot(a, b), dot(b, b));
+                break;
+            case 7:
+                v = a - safe_normalize(b) * (2.f * dot(a, safe_normalize(b)));
+                break;
+            case 8:
+                v = f3(dot(a, b));
+                break;
+            case 9:
+                v = f3(length(a - b));
+                break;
+            case 10:
+                v = f3(length(a));
+                break;
+            case 11:
+                v = a * d.x;
+                break;
+            case 12:
+                v = safe_normalize(a);
+                break;
+            case 13:
+                v = max3(a, -a);
+                break;
+            case 14:
+                v = min3(a, b);
+                break;
+            case 15:
+                v = max3(a, b);
+                break;
+            }
+            break;
+        case 6:
+            v = project_mix(mode, a.x, b, c);
+            break;
+        case 7:
+            v = f3(mode == 0 ? a.x : mode == 1 ? a.y : mode == 2 ? a.z : ARG(0).w);
+            break;
+        case 8:
+            v = f3(a.x, b.x, c.x);
+            break;
+        case 9:
+            v = rotate_map(mode, a, b, c, d);
+            break;
+        case 10: {
+            float4 value = r[1];
+            for (unsigned j = 2; j < len; j += 2) {
+                float f = sat(div0(a.x - r[j - 2].x, r[j].x - r[j - 2].x));
+                if ((mode & 3) == 1) f = float(a.x >= r[j].x);
+                if ((mode & 3) == 2) f = smooth01(f);
+                value = r[j - 1] * (1.f - f) + r[j + 1] * f;
+                if (a.x < r[j].x) break;
+            }
+            v = mode & 4 ? f3(value.w) : xyz(value);
+            break;
+        }
+        case 11: {
+            float mu = sat(fabsf(dot(safe_normalize(b), q.wi))), blend = clampf(a.x, 0, .99999f);
+            float eta = mode ? 1.f / (1.f - blend) : fmaxf(a.x, .00001f);
+            v = f3(mode == 2 ? 1.f - powf(mu, blend < .5f ? 2.f * blend : .5f / (1.f - blend))
+                             : fresnel_dielectric(mu, q.back ? 1.f / eta : eta).x);
+            break;
+        }
+        case 12:
+        case 42: {
+            float4 x = q.color;
+            if (code == 12)
+                x = value_at(g + unsigned(g[11].z), hit.prim, q.bary);
+            else if (!m.stride)
+                x = value_at(reinterpret_cast<const float4 *>(project.buf.channels) + m.channel +
+                                 (mode / 8) * m.count * 3,
+                             hit.prim, q.bary);
+            unsigned field = mode % 8;
+            v = field == 3 ? f3(x.w) : (field == 2 || field == 4) ? f3(avg3(xyz(x))) : xyz(x);
+            break;
+        }
+        case 13: {
+            float step = fmaxf(1.e-8f, q.pixel * (len ? r[0].x : .1f));
+            float3 grad = (q.tangent * (b.x - a.x) + q.bitangent * (c.x - a.x)) / step;
+            float3 nr = is_zero(d) ? q.n : d;
+            v = safe_normalize(
+                mix3(nr, safe_normalize(nr - grad * (ARG(5).x * (mode & 1 ? -1.f : 1.f))), sat(ARG(4).x)));
+            break;
+        }
+        case 14: {
+            float3 n = a * 2.f - f3(1.f);
+            float strength = fmaxf(0, b.x);
+            v = safe_normalize(mode ? mix3(q.n, n, strength)
+                                    : q.n * mixf(1.f, n.z, sat(strength)) +
+                                          (q.tangent * n.x + q.bitangent * n.y) * strength);
+            break;
+        }
+        case 15:
+            v = project_image(a, *r, mode);
+            break;
+        case 16:
+            v = f3(mode == 2   ? smooth01(a.x)
+                   : mode == 6 ? sat(1.f - length(a))
+                   : mode == 5 ? powf(sat(1.f - length(a)), 2.f)
+                               : sat(a.x));
+            break;
+        case 17: {
+            float3 p = a * b.x;
+            float t = float((int(floorf(p.x)) ^ int(floorf(p.y)) ^ int(floorf(p.z))) & 1);
+            v = mode ? mix3(d, c, t) : f3(t);
+            break;
+        }
+        case 18:
+        case 44:
+        case 48: {
+            float3 x = a * b.x;
+            if (code == 18 && ARG(5).x != 0.f)
+                x += f3(snoise_3d(x), snoise_3d(x + f3(13.f)), snoise_3d(x + f3(57.f))) * ARG(5).x;
+            float det = clampf(c.x, 0.f, 15.f), rough = sat(d.x), lac = ARG(4).x;
+            float f = noise_fbm(x, det, rough, lac);
+            v = mode & 1 ? f3(f, noise_fbm(x + f3(17.f), det, rough, lac), noise_fbm(x + f3(7.f), det, rough, lac))
+                         : f3(f);
+            if (code == 44) v = f3(1.f - fabsf(2.f * f - 1.f));
+            break;
+        }
+        case 19:
+        case 45: {
+            float3 p = a * b.x, cell = f3(floorf(p.x), floorf(p.y), floorf(p.z)), color = f3(0.f);
+            float best = 16.f;
+            for (int k = 0; k < 27; k++) {
+                float3 t = cell + f3(float(k % 3 - 1), float(k / 3 % 3 - 1), float(k / 9 - 1));
+                unsigned id = hash_uint3(unsigned(int(t.x)), unsigned(int(t.y)), unsigned(int(t.z)));
+                float3 jitter = f3(to_unit(id), to_unit(hash_u32(id)), to_unit(hash_u32(id + 1)));
+                float dist = length(t + jitter * c.x - p);
+                if (dist < best) {
+                    best = dist;
+                    color = jitter;
+                }
+            }
+            v = mode & 1 ? color : f3(best);
+            break;
+        }
+        case 20:
+            v = f3(wave_sin(mode & 8 ? 0 : 1, a * b.x, c.x, d.x, ARG(4).x, ARG(5).x));
+            break;
+        case 22: {
+            float3 t = a * ARG(4).x;
+            float row = floorf(t.y * 4.f);
+            bool grout = frac1(2.f * t.x + .5f * row) < .05f || frac1(4.f * t.y) < .1f;
+            v = mode ? f3(float(grout)) : grout ? d : mix3(b, c, .5f);
+            break;
+        }
+        case 23:
+        case 51:
+            v = f3(to_unit(hash_uint3(__float_as_uint(a.x), __float_as_uint(a.y), __float_as_uint(a.z))));
+            break;
+        case 24: {
+            float3 x = clamp3(b, 0, 1) * 256.f;
+            int u = min(int(x.x), 255), y = min(int(x.y), 255), z = min(int(x.z), 255);
+            v = mix3(b,
+                     f3(mixf(r[u].x, r[u + 1].x, x.x - u), mixf(r[y].y, r[y + 1].y, x.y - y),
+                        mixf(r[z].z, r[z + 1].z, x.z - z)),
+                     a.x);
+            break;
+        }
+        case 25:
+            v = project_hsv(a.x, b.x, c.x, d.x, xyz(ARG(4)));
+            break;
+        case 26:
+            v = max3(f3(0.f), a * b.x);
+            break;
+        case 27:
+            v = max3(f3(0.f), a * (1.f + c.x) + f3(b.x - .5f * c.x));
+            break;
+        case 28:
+            v = b.x == 0 ? f3(1.f)
+                         : f3(a.x > 0 ? powf(a.x, b.x) : a.x, a.y > 0 ? powf(a.y, b.x) : a.y,
+                              a.z > 0 ? powf(a.z, b.x) : a.z);
+            break;
+        case 29:
+            v = d + divide3(a - b, c - b) * (xyz(ARG(4)) - d);
+            break;
+        case 30:
+            v = max3(b, min3(a, c));
+            break;
+        case 32:
+            v = mode ? f3(hit.t) : q.wi;
+            break;
+        case 33:
+            v = a;
+            break;
+        case 36:
+            v = f3(mode < 8 ? float((ray >> mode) & 1) : mode == 8 ? hit.t : float(depth));
+            break;
+        case 40:
+            v = mode == 4 ? q.n
+                          : f3(mode == 0   ? float(m.stride != 0)
+                               : mode == 1 ? q.strand.x
+                               : mode == 2 ? q.strand.y
+                               : mode == 3 ? q.strand.z
+                                           : q.strand.w);
+            break;
+        case 41:
+            v = f3(window.x, window.y, 0);
+            break;
+        case 43:
+            v = project_sky(a, r);
+            break;
+        case 46:
+            v = b + rotate_map(2, a - b, f3(0.f), c, f3(1.f));
+            break;
+        case 47: {
+            float3 n = safe_normalize(a * 2.f - f3(1.f));
+            v = f3(.5f - atan2f(n.x, n.y) / TAU_F, 1.f - acosf(clampf(n.z, -1, 1)) / PI_F, 0);
+            break;
+        }
+        }
+        regs[i] = f4(v, 1.f);
+#undef ARG
+    }
+    Surface s = {};
+    s.n = q.n;
+    float total = 0.f;
+    const float *choice = nullptr;
+    unsigned kind = 0;
+    for (unsigned i = 0; i < unsigned(g[11].y); ++i, op += 8) {
+        unsigned k = unsigned(op->x);
+        const float *in = reinterpret_cast<const float *>(op + 1);
+#define SOCKET(k) regs[unsigned(in[k])]
+        float w = fmaxf(0, SOCKET(0).x);
+        float3 base = max3(f3(0.f), xyz(SOCKET(1)));
+        if (k == 6 || (k >= 10 && k <= 13)) {
+            s.pass += (k == 6 ? base : f3(1.f)) * w;
+            continue;
+        }
+        if (k == 7) {
+            s.emission += base * (w * SOCKET(24).x);
+            continue;
+        }
+        if (k == 0) {
+            float alpha = sat(SOCKET(7).x);
+            s.pass += f3(w * (1.f - alpha));
+            w *= alpha;
+            s.emission += xyz(SOCKET(23)) * (w * SOCKET(24).x);
+        }
+        if (w <= 0) continue;
+        total += w;
+        // Reservoir selection with a remapped uniform variate.
+        if (draw * total < w) {
+            choice = in;
+            kind = k;
+            draw = draw * total / w;
+        } else
+            draw = (draw * total - w) / fmaxf(total - w, 1.e-10f);
+#undef SOCKET
+    }
+    s.weight = total;
+    if (choice) {
+#define SOCKET(k) regs[unsigned(choice[k])]
+        s.base = max3(f3(0.f), xyz(SOCKET(1)));
+        s.rough = sat(SOCKET(3).x);
+        s.metal = kind == 2 ? 1.f : kind == 0 ? sat(SOCKET(5).x) : 0.f;
+        s.eta = kind == 0 || kind == 3 || kind == 4 ? fmaxf(.01f, SOCKET(4).x) : 1.f;
+        s.trans = kind == 3 || kind == 4 ? 1.f : kind == 0 ? sat(SOCKET(6).x) : 0.f;
+        s.coat = kind == 0 ? sat(SOCKET(8).x) : 0.f;
+        s.coat_rough = sat(SOCKET(9).x);
+        float3 n = xyz(SOCKET(2));
+        if (!is_zero(n) && dot(n, q.wi) > 0.f && dot(n, q.ng) > 0.f) s.n = safe_normalize(n);
+        s.translucent = kind == 5;
+#undef SOCKET
+    }
+    return s;
+}

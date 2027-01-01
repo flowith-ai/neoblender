@@ -66,16 +66,16 @@ fn never_replace_an_existing_output() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3 and a supported Metal or OptiX device"]
 fn evaluated_geometry_and_camera_roll() {
     let dir = fixture("camera");
     check_geometry(&dir);
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn fixture(case: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("nb-blend-{case}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -106,7 +106,7 @@ fn fixture(case: &str) -> std::path::PathBuf {
     dir
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn check_geometry(dir: &Path) {
     let source = fs::read(dir.join("rolled camera.blend")).unwrap();
     let invalid = invoke(
@@ -133,7 +133,14 @@ fn check_geometry(dir: &Path) {
     );
     assert_eq!(fs::read(dir.join("rolled camera.blend")).unwrap(), source);
     let details = &out["artifacts"][0]["details"];
-    assert_eq!(details["engine"], "neoblender-metal");
+    assert_eq!(
+        details["engine"],
+        if cfg!(target_os = "macos") {
+            "neoblender-metal"
+        } else {
+            "neoblender-optix"
+        }
+    );
     assert_eq!(details["frame"], 7);
     assert_eq!(details["denoising"], false);
     assert_eq!(details["compositing"], false);
@@ -175,14 +182,21 @@ fn check_geometry(dir: &Path) {
         .all(|p| !p.unwrap().file_name().to_string_lossy().starts_with(".neoblender-")));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3, OpenImageDenoise and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3, OpenImageDenoise and a supported Metal or OptiX device"]
 fn native_combined_passes_through_the_saved_compositor() {
     let dir = fixture("composite");
     let result = invoke(&dir, &["graded.blend", "--samples", "4", "--out", "negative.png"], true);
     let details = &result["artifacts"][0]["details"];
-    assert_eq!(details["engine"], "neoblender-metal");
+    assert_eq!(
+        details["engine"],
+        if cfg!(target_os = "macos") {
+            "neoblender-metal"
+        } else {
+            "neoblender-optix"
+        }
+    );
     assert_eq!(details["denoising"], true);
     assert_eq!(details["shared_filter"], false);
     assert!(details["denoiser"].as_str().unwrap().starts_with("oidn_"));
