@@ -10623,11 +10623,6 @@ impl GpuAnimSession {
         }
         ae.endEncoding();
         crate::metal_work::commit(&cb)?;
-        // Do not let a trace consume a failed refit. A subsequent buffer
-        // can look successful and even produce the expected sample count
-        // for rays which missed the entire scene.
-        wait_anim_command(&cb, "build/refit")?;
-        self.epoch.check()?;
         self.pending_as = Some((cb, do_rebuild));
         Ok(())
     }
@@ -10894,6 +10889,18 @@ impl GpuAnimSession {
             }
             params.adaptive_threshold = 0.;
         }
+        // Prepare parameters and encode the first trace on the CPU while
+        // the refit runs. Never submit a ray against an unchecked refit:
+        // even a miss against a broken AS can increment the sample count.
+        let mut refit = self.pending_as.as_ref();
+        let epoch = self.epoch;
+        let mut before_trace = || -> Result<(), String> {
+            if let Some((cb, _)) = refit.take() {
+                wait_anim_command(cb, "build/refit")?;
+                epoch.check()?;
+            }
+            Ok(())
+        };
         let mut cbs = TraceCommands::default();
         let moving = !self.moving_glass.swept.is_empty();
         let eligible = self.allow_sample_reuse
@@ -11272,6 +11279,7 @@ impl GpuAnimSession {
                     },
                 );
                 enc.endEncoding();
+                before_trace()?;
                 if recover {
                     if !self
                         .movie_film
@@ -11440,6 +11448,7 @@ impl GpuAnimSession {
                     );
                 }
                 enc.endEncoding();
+                before_trace()?;
                 if recover {
                     if !self
                         .movie_film
