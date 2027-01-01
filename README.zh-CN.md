@@ -3,10 +3,14 @@
 <p align="center"><strong>写一份脚本，生成 3D 模型、渲染图和动画。</strong><br>
 为 AI Agent 和批量任务设计。一个 Rust 程序，支持命令行、MCP 和 HTTP。</p>
 
-<p align="center"><a href="README.md">English</a> · <a href="#快速上手">复现封面</a> · <a href="#跑分">和 Blender 对比</a> · <a href="#作品展">作品展</a> · <a href="SKILL.md">Agent 指南</a> · <a href="#适用边界">适用边界</a></p>
+<p align="center"><a href="README.md">English</a> · <a href="#快速上手">复现封面</a> · <a href="#跑分">和 Blender 对比</a> · <a href="#nvidia-渲染">NVIDIA 跑分</a> · <a href="#作品展">作品展</a> · <a href="SKILL.md">Agent 指南</a> · <a href="#适用边界">适用边界</a></p>
 
 <p align="center">
   <a href="docs/images/readme/scenes/solstice.nb"><img src="docs/images/readme/solstice.png" width="100%" alt="《至日》金色浑仪环抱着青绿色大理石星球，拱廊和灯光倒映在水面上。点击查看完整场景源码。"></a><br>
+  <a href="docs/benchmarks/2026-12-31-windows-nvidia/EXR.zh-CN.md"><picture>
+    <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-31-windows-nvidia/speed-zh-mobile.svg">
+    <img src="docs/benchmarks/2026-12-31-windows-nvidia/speed-zh.svg" width="100%" alt="NVIDIA RTX 5090 Laptop GPU 与 Cycles 同等画质对比。4K 玻璃最高达 9.7 倍。1080p 九景赢八景，胜场几何平均 3.96 倍。4K 五景赢四景，胜场几何平均 5.35 倍。">
+  </picture></a><br>
   <a href="#跑分"><picture>
     <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-28/speed-zh-mobile.svg">
     <img src="docs/benchmarks/2026-12-28/speed-zh.svg" width="100%" alt="六个支持的 bpy 脚本每次新启动导出 GLB，速度为 Blender 的 21.7–26.7 倍。三张 CPU 静帧采样上限为 128，速度为 Cycles 的 1.58–1.81 倍，峰值内存降低 50.6%–51.4%。">
@@ -14,7 +18,8 @@
 </p>
 
 <p align="center"><sub><a href="docs/images/readme/scenes/solstice.nb">《至日》场景源码</a> · NeoBlender 直接渲染 · 1600 × 640 · 96 spp · 无需外部素材<br>
-图下数字来自 M4 Pro 上与 Blender 5.3.0 的<a href="docs/benchmarks/2026-12-28/README.zh-CN.md">独立测试</a>。<a href="https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#zh">拖动分隔线对比三景原图</a>。</sub></p>
+<a href="docs/benchmarks/2026-12-31-windows-nvidia/EXR.zh-CN.md">NVIDIA 完整结果</a> · 倍速取胜出场景的几何平均。两个分辨率下都只有转台未达标。<br>
+<a href="docs/benchmarks/2026-12-28/README.zh-CN.md">M4 Pro 测试</a> · 与 Blender 5.3.0 对比 GLB 导出、CPU 渲染和峰值内存。<a href="https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#zh">拖动分隔线对比 CPU 三景原图</a>。</sub></p>
 
 ## 为什么用 NeoBlender
 

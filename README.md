@@ -3,10 +3,14 @@
 <p align="center"><strong>Build, check and render 3D from one script.</strong><br>
 Models, images and animations for AI agents and pipelines. One Rust CLI with MCP and HTTP.</p>
 
-<p align="center"><a href="README.zh-CN.md">简体中文</a> · <a href="#quickstart">Render the cover</a> · <a href="#benchmarks">Compare with Blender</a> · <a href="#gallery">Gallery</a> · <a href="SKILL.md">Agent guide</a> · <a href="#limitations">Limits</a></p>
+<p align="center"><a href="README.zh-CN.md">简体中文</a> · <a href="#quickstart">Render the cover</a> · <a href="#benchmarks">Compare with Blender</a> · <a href="#nvidia-rendering">NVIDIA</a> · <a href="#gallery">Gallery</a> · <a href="SKILL.md">Agent guide</a> · <a href="#limitations">Limits</a></p>
 
 <p align="center">
   <a href="docs/images/readme/scenes/solstice.nb"><img src="docs/images/readme/solstice.png" width="100%" alt="Solstice. A gold armillary surrounds a teal marble globe in a flooded observatory. Reflections of the arches and lamps ripple across the water. Open the scene source."></a><br>
+  <a href="docs/benchmarks/2026-12-31-windows-nvidia/EXR.md"><picture>
+    <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-31-windows-nvidia/speed-en-mobile.svg">
+    <img src="docs/benchmarks/2026-12-31-windows-nvidia/speed-en.svg" width="100%" alt="NVIDIA RTX 5090 Laptop GPU at matched quality vs Cycles. Peak speedup of 9.7× on 4K glass. Geometric means over wins were 3.96× at 1080p (8 of 9 scenes) and 5.35× at 4K (4 of 5).">
+  </picture></a><br>
   <a href="#benchmarks"><picture>
     <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-28/speed-en-mobile.svg">
     <img src="docs/benchmarks/2026-12-28/speed-en.svg" width="100%" alt="Six supported bpy jobs ran at 21.7–26.7× Blender’s speed with fresh processes. At a 128 spp cap three CPU renders ran at 1.58–1.81× Cycles speed with 50.6–51.4% lower peak RSS.">
@@ -14,7 +18,8 @@ Models, images and animations for AI agents and pipelines. One Rust CLI with MCP
 </p>
 
 <p align="center"><sub><a href="docs/images/readme/scenes/solstice.nb">Solstice</a> · rendered in NeoBlender at 1600 × 640, 96 spp · no external assets<br>
-Figures come from <a href="docs/benchmarks/2026-12-28/README.md">separate tests</a> against Blender 5.3.0 on an M4 Pro. <a href="https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en">Drag to compare all three scenes</a>.</sub></p>
+<a href="docs/benchmarks/2026-12-31-windows-nvidia/EXR.md">All NVIDIA results</a> · Geometric means include wins only. The turntable missed the quality target at both resolutions.<br>
+<a href="docs/benchmarks/2026-12-28/README.md">M4 Pro tests</a> · GLB export, CPU rendering and peak memory vs Blender 5.3.0. <a href="https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en">Drag to compare three CPU renders</a>.</sub></p>
 
 ## Why NeoBlender
 
