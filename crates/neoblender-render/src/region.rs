@@ -229,6 +229,7 @@ fn settings(scene: &Scene, frame: &EvaluatedFrame, opts: &PathTraceOptions, back
         "render_settings": (scene.cycles.is_none() && !scene.render_settings.is_default())
             .then_some(scene.render_settings),
         "denoise": denoise,
+        "optix_quality": opts.use_optix_quality(),
         // A later process may have unset the flag when it opens this still.
         "guided_chroma": guided_chroma_requested().then_some(true),
         "view": format!("{:?}", opts.view),
@@ -363,6 +364,10 @@ fn same_value(a: Option<&Value>, b: Option<&Value>) -> bool {
 /// Differences between the last render's settings and this render's (empty when they agree).
 fn setting_mismatches(last: &Value, now: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    // Older records predate per-render sampler selection.
+    if last["device"] == "optix" && (last["optix_quality"] == true) != (now["optix_quality"] == true) {
+        out.push("OptiX sampler (--optix-quality)".to_string());
+    }
     if last["device"] == "cpu"
         && (now["has_bump"] == true || last["has_bump"] == true)
         && last["bump_revision"] != now["bump_revision"]
@@ -765,6 +770,19 @@ pub fn revert(out: &Path) -> Result<PixelRect, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_same_optix_sampler_for_region() {
+        let legacy = json!({"device": "optix"});
+        let standard = json!({"device": "optix", "optix_quality": false});
+        let quality = json!({"device": "optix", "optix_quality": true});
+        assert!(setting_mismatches(&legacy, &standard).is_empty());
+        assert!(setting_mismatches(&quality, &quality).is_empty());
+        for (a, b) in [(&legacy, &quality), (&quality, &standard), (&standard, &quality)] {
+            assert_eq!(setting_mismatches(a, b), ["OptiX sampler (--optix-quality)"]);
+        }
+        assert!(setting_mismatches(&json!({"device": "cpu"}), &quality).is_empty());
+    }
 
     fn img(w: u32, h: u32, seed: u8) -> ImageBuffer {
         let mut i = ImageBuffer::new(w, h, [0, 0, 0, 255]);

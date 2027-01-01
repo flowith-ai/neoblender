@@ -2,6 +2,18 @@
 
 Follow the [NVIDIA build guide](NVIDIA.md) for CUDA and the OptiX headers. The commands below use PowerShell from the repository root.
 
+## Render a still
+
+Use a CUDA build of the CLI. Start at 64 samples on a noisy product shot or an architectural still.
+
+```powershell
+neoblender eval examples/03_robot_arm_ik.nb --pathtrace arm.png --optix-quality -s 64 -W 1920 -H 1080
+```
+
+`--optix-quality` selects GPU tracing for this still, including when you set a seed. It leaves the sample cap under the control of `-s` or `--quality`. A missing CUDA build or unavailable GPU is an error. Use the same sampling mode for a subsequent `--region` patch. For CPU renders, transparent film, LightMix and animations, omit the flag.
+
+The flag is off by default. The existing `NB_OPTIX_QUALITY=1` environment variable remains available to the benchmark programs. Unset it to return to the default sampler. The two-pass filter runs only with OptiX denoising.
+
 ## Compare a still
 
 ```powershell
@@ -26,7 +38,26 @@ The opt-in mode changes the CUDA still sampler. The default sampler and the resi
 
 With OptiX denoising, the renderer reuses the same noisy image and guides in two orientations and averages in linear light. The extra output takes 12 bytes per pixel, about 95 MiB at 3840 × 2160. The ordered environment proposal uses about 10 bytes per texel for wide maps, versus 8 in the alias sampler. Expect more work at equal sample counts. Compare the time to reach a quality target.
 
+In homogeneous fog the equiangular distance proposal uses the part of the ray inside a spotlight cone. Sampling and density evaluation share that interval. A mixture with exponential sampling retains full support for area lights, finite light radii and mesh emitters. If all finite emitters are point spots their cones cover all direct scattering. On smooth convex faces the renderer also estimates a curved shadow origin from the vertex tangent planes at grazing angles. This approximation is limited to direct lights without a competing BSDF hit. Transmissive surfaces and contact pairs keep their usual shadow origins.
+
 Use the [lossless environment protocol](benchmarks/2026-12-31-windows-nvidia/EXR.md) with seeds 211, 3187, 11213, 29873 and 51047. Compare each image to the corresponding undenoised 2,048-sample Cycles reference. Require both RGB PSNR and SSIM to meet the same-seed Cycles 64 scores. Check the three- and five-decimal scores and the underlying values. Alternate render order and measure through PNG output using the median of the three warm runs. Report the median of paired ratios. Disable temporal reuse.
+
+## Independent checks on an RTX 5090 Laptop GPU
+
+The first holdout used 8829741, 8090572, 5445891, 16676905 and 4908652. At 64 samples all five seeds passed in Robot arm, Flange, Pavilion, Zephyr and Relay at 1080p and in Robot arm, Flange and Relay at 4K. Pavilion had less than 0.05 dB of headroom. Disabling the second denoiser pass lost all five Pavilion matches. On transmissive scenes, skipping the second pass still left 1080p glass more than 2% slower than main and raised the 4K glass sample floor from 16 to 24. Use the default for low-sample previews.
+
+The first holdout also included three additional 1080p scenes. All three initially missed. After improving spot scattering and smooth shadows, a second set of seeds (6142091, 14636891, 14481158, 3381238 and 1572607) checked the changes and repeated Pavilion.
+
+| Scene at 64 samples | Initial mode | Revised mode | Independent repeat of revised mode |
+|---|---:|---:|---:|
+| Pavilion | 5/5 | 5/5 | 5/5 |
+| [Beam](../bench/volume/beam.nb) | 0/5 | 5/5 | 5/5 |
+| [Interior](images/readme/scenes/interior.nb) | 0/5 | 0/5 | 0/5 |
+| [Solstice](images/readme/scenes/solstice.nb) | 0/5 | 0/5 | 0/5 |
+
+Interior has persistent differences around the window and sunlit floor. Solstice includes native camera haze and ground fog that are absent from its Cycles export. Both misses remain in the results. Keep the original scene effects when scoring.
+
+For a matched timing comparison, sweep **both** builds from 8 samples in steps of 8. Choose the first cap that passes for all five seeds in each build, then time fresh pairs at those caps. Use a new process per side, one warm-up plus three complete renders per process, and the time through PNG write. The [PR results](https://github.com/flowith-ai/neoblender/pull/95) include the regressions.
 
 ## Preview an existing production benchmark snapshot
 

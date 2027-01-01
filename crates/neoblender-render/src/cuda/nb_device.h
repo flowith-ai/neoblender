@@ -1107,8 +1107,8 @@ NB_INLINE float4 eval_slot(const Closure &c, int slot, float3 wi, float3 wo, boo
     return f4(c.wt[S_GLASS] * (is_trans ? tr : refl) * g, pdf);
 }
 
-NB_INLINE float4 eval_closure(const Closure &c, float3 wi, float3 wo) {
-    bool geo_trans = dot(c.ng, wo) < 0.0f;
+NB_INLINE float4 eval_closure(const Closure &c, float3 wi, float3 wo, bool smooth_front = false) {
+    bool geo_trans = !smooth_front && dot(c.ng, wo) < 0.0f;
     float3 f = f3(0.0f);
     float pdf = 0.0f;
 #pragma unroll
@@ -1727,15 +1727,45 @@ NB_INLINE float3 source_fog(const NbParams &P, float3 c, float z) {
     return c + (v3(P.fog_color) - c) * a;
 }
 
-NB_INLINE float vol_eq_pdf(float3 o, float3 d, float t_geo, float3 lp, float t) {
-    float3 to_l = lp - o;
-    float delta = dot(to_l, d);
-    float d_sq = fmaxf(dot(to_l, to_l) - delta * delta, 1e-8f);
-    float big_d = sqrtf(d_sq);
-    float ta = atan2f(-delta, big_d);
-    float tb = isfinite(t_geo) ? atan2f(t_geo - delta, big_d) : (0.5f * PI_F);
+// Use one interval for the equiangular draw and its density. The
+// direction from the source to the ray is v*cos(theta) + d*sin(theta),
+// with v pointing to the nearest point on the ray's line. Intersect
+// this arc with the spot cone. Return true only for a restricted arc.
+NB_INLINE bool vol_eq_range(float3 o, float3 d, float t_geo, const NbLightG &l, float &delta,
+                            float &d_sq, float &big_d, float &ta, float &tb) {
+    float3 to_l = v3(l.a) - o;
+    delta = dot(to_l, d);
+    bool spot = PP().quality && l.kind == 1u && l.has_spot && l.b[3] > 0.0f;
+    // Avoid cancellation when the ray nearly intersects the light.
+    float3 perp = d * delta - to_l;
+    d_sq = fmaxf(spot ? dot(perp, perp) : dot(to_l, to_l) - delta * delta, 1e-8f);
+    big_d = sqrtf(d_sq);
+    ta = atan2f(-delta, big_d);
+    tb = isfinite(t_geo) ? atan2f(t_geo - delta, big_d) : (0.5f * PI_F);
+    if (!spot || d_sq <= 1e-8f) return false;
+    const float3 axis = v3(l.b);
+    const float x = dot(perp / big_d, axis);
+    const float y = dot(d, axis);
+    const float r2 = x * x + y * y;
+    if (r2 <= l.b[3] * l.b[3]) return false;
+    const float mid = atan2f(y, x);
+    const float half_angle = acosf(fminf(1.0f, l.b[3] * rsqrtf(r2)));
+    const float lo = fmaxf(ta, mid - half_angle);
+    const float hi = fminf(tb, mid + half_angle);
+    if (hi - lo <= 1e-5f) return false;
+    ta = lo;
+    tb = hi;
+    return true;
+}
+
+NB_INLINE float vol_eq_pdf(float3 o, float3 d, float t_geo, const NbLightG &l, float t, float p_exp) {
+    float delta, d_sq, big_d, ta, tb;
+    if (vol_eq_range(o, d, t_geo, l, delta, d_sq, big_d, ta, tb)) {
+        float theta = atan2f(t - delta, big_d);
+        if (theta < ta || theta > tb) return 0.0f;
+    }
     float dt = tb - ta;
-    if (dt <= 1e-6f) return 0.0f;
+    if (dt <= 1e-6f) return PP().quality ? p_exp : 0.0f;
     float dist_sq = d_sq + (t - delta) * (t - delta);
     return big_d / (dt * dist_sq);
 }
@@ -1750,33 +1780,41 @@ NB_INLINE bool sample_vol_distance(float3 o, float3 d, float t_geo, float u0, fl
     if (c_exp <= 1e-7f) return false;
 
     uint32_t n_fin = 0u;
+    // Only finite emitters contribute in a homogeneous world medium.
+    // Point spots have zero support outside their cones, so the angular
+    // proposals alone cover the integrand if all emitters are point spots.
+    // For finite sources and mixed lights retain full exponential support.
+    bool cones_only = P.quality && P.mesh_entry < 0;
     for (uint32_t li = 0u; li < P.n_lights; li++) {
-        uint32_t k = LIGHT(li).kind;
-        if (k == 0u || k == 1u) n_fin += 1u;
+        const NbLightG &l = LIGHT(li);
+        if (l.kind == 0u || l.kind == 1u) {
+            ++n_fin;
+            cones_only = cones_only && l.kind == 1u && l.has_spot && l.a[3] == 0.0f;
+        }
     }
     float t_cap = isfinite(t_geo) ? (t_geo * (1.0f - 1e-5f)) : 1e9f;
-    float t;
-    if (n_fin == 0u || u0 < 0.5f) {
-        t = clampf(-logf(fmaxf(1.0f - u1 * c_exp, 1e-7f)) / d_guide, fminf(1e-6f, t_cap), t_cap);
-    } else {
-        uint32_t pick = min((uint32_t)(((u0 - 0.5f) * 2.0f) * (float)n_fin), n_fin - 1u);
+    float t = 0.0f;
+    bool exponential = n_fin == 0u || (!cones_only && u0 < 0.5f);
+    if (!exponential) {
+        float choice = cones_only ? u0 : (u0 - 0.5f) * 2.0f;
+        uint32_t pick = min((uint32_t)(choice * (float)n_fin), n_fin - 1u);
         uint32_t idx = 0u;
-        float3 lp = f3(0.0f);
+        uint32_t selected = 0u;
         for (uint32_t li = 0u; li < P.n_lights; li++) {
             const NbLightG &l = LIGHT(li);
             if (l.kind == 0u || l.kind == 1u) {
-                if (idx == pick) { lp = v3(l.a); break; }
+                if (idx == pick) { selected = li; break; }
                 idx += 1u;
             }
         }
-        float3 to_l = lp - o;
-        float delta = dot(to_l, d);
-        float d_sq = fmaxf(dot(to_l, to_l) - delta * delta, 1e-8f);
-        float big_d = sqrtf(d_sq);
-        float ta = atan2f(-delta, big_d);
-        float tb = isfinite(t_geo) ? atan2f(t_geo - delta, big_d) : (0.5f * PI_F);
-        t = clampf(delta + big_d * tanf(ta + u1 * (tb - ta)), fminf(1e-6f, t_cap), t_cap);
+        float delta, d_sq, big_d, ta, tb;
+        vol_eq_range(o, d, t_geo, LIGHT(selected), delta, d_sq, big_d, ta, tb);
+        // A collapsed arc cannot define a density. Fall back for this
+        // mixture component, also accounted for in vol_eq_pdf.
+        exponential = P.quality && tb - ta <= 1e-6f;
+        if (!exponential) t = clampf(delta + big_d * tanf(ta + u1 * (tb - ta)), fminf(1e-6f, t_cap), t_cap);
     }
+    if (exponential) t = clampf(-logf(fmaxf(1.0f - u1 * c_exp, 1e-7f)) / d_guide, fminf(1e-6f, t_cap), t_cap);
     float p_exp = d_guide * expf(-d_guide * t) / c_exp;
     float pdf_t;
     if (n_fin == 0u) {
@@ -1785,9 +1823,9 @@ NB_INLINE bool sample_vol_distance(float3 o, float3 d, float t_geo, float u0, fl
         float eq_sum = 0.0f;
         for (uint32_t li = 0u; li < P.n_lights; li++) {
             const NbLightG &l = LIGHT(li);
-            if (l.kind == 0u || l.kind == 1u) eq_sum += vol_eq_pdf(o, d, t_geo, v3(l.a), t);
+            if (l.kind == 0u || l.kind == 1u) eq_sum += vol_eq_pdf(o, d, t_geo, l, t, p_exp);
         }
-        pdf_t = 0.5f * p_exp + 0.5f * (eq_sum / (float)n_fin);
+        pdf_t = cones_only ? eq_sum / (float)n_fin : 0.5f * p_exp + 0.5f * (eq_sum / (float)n_fin);
     }
     if (!(pdf_t > 1e-12f)) return false;
     out_t = t;
@@ -1868,6 +1906,23 @@ NB_INLINE void gen_camera_ray(uint32_t px, uint32_t py, uint32_t si, Sampler &s,
 }
 
 struct HitG { bool hit; float t; float u; float v; uint32_t tri; };
+
+// At the terminator a smooth convex surface can face a light below its
+// triangle plane. Estimate the height of the curved patch by projecting
+// onto its three tangent planes. For a quadratic surface the weighted
+// mean of those heights is twice the displacement from the triangle.
+NB_INLINE float convex_lift(const HitG &h, const NbTriG &tri, float3 ng, float3 dir) {
+    float3 a = half3_to_float3(tri.n0), b = half3_to_float3(tri.n1), c = half3_to_float3(tri.n2);
+    float u = h.u, v = h.v, w = 1.0f - u - v;
+    // Exclude sharp or inverted normals, concavities and bump-only detail.
+    if (dot(ng, a) < 0.9f || dot(ng, b) < 0.9f || dot(ng, c) < 0.9f ||
+        dot(a * w + b * u + c * v, dir) <= 0.0f) return 0.0f;
+    float3 r = v3(TRIV(h.tri).e1), q = v3(TRIV(h.tri).e2);
+    float3 dp = r * u + q * v;
+    float wa = dot(-dp, a), wb = dot(r - dp, b), wc = dot(q - dp, c);
+    if (wa < 0.0f || wb < 0.0f || wc < 0.0f) return 0.0f;
+    return 0.5f * (w * wa + u * wb + v * wc);
+}
 
 // A next-event-estimation shadow ray: opaque blockers are tested from `o` (offset from the surface), alpha-
 // transparent ones from `p` skipping `skip`; the caller adds `c * visibility`, clamped with `bclamp`. `transp` is
@@ -2135,12 +2190,21 @@ NB_INLINE bool shade_step(PathState &st, Sampler &s, const HitG &h, ShadowReq &s
         LightSample ls;
         if (sample_light(p, u_light, ls, P.quality ? decode_receiver(st.receiver) : f3(0.0f))) {
             if (ls.pdf > 0.0f && !is_zero(ls.le)) {
-                float4 fe = eval_closure(cl, wi, ls.dir);
+                // Only lights sampled exclusively by NEE. Leave the two MIS
+                // techniques, transmission and exact contact surfaces alone.
+                float side = dot(ng, ls.dir);
+                float lift = 0.0f;
+                if (P.quality && !ls.mis && !backfacing && !cflag && m.p1[2] <= WEIGHT_CUTOFF &&
+                    side < 0.0f && dot(n, ls.dir) > 0.0f) {
+                    lift = convex_lift(h, tri, ng, ls.dir);
+                }
+                float4 fe = eval_closure(cl, wi, ls.dir, lift > 0.0f);
                 if (!is_zero(xyz(fe))) {
                     float3 tr_med = has_vol ? (isfinite(ls.dist) ? exp3(-sigma_t * ls.dist) : f3(0.0f)) : f3(1.0f);
                     if (maxc(tr_med) > 1e-6f) {
                         float w = ls.mis && !direct_only ? power_heuristic(ls.pdf, fe.w) : 1.0f;
-                        ss.o = offset_ray(p, dot(ng, ls.dir) >= 0.0f ? ng : -ng, tri.gn[3]);
+                        ss.o = lift > 0.0f ? offset_ray(p + ng * lift, ng, tri.gn[3])
+                                           : offset_ray(p, side >= 0.0f ? ng : -ng, tri.gn[3]);
                         ss.p = p;
                         ss.d = ls.dir;
                         ss.tmax = isfinite(ls.dist) ? ls.dist * (1.0f - 1e-4f) : NB_INF;

@@ -44,6 +44,12 @@ neoblender eval out/shot.nb --pathtrace out/final.png --quality final -W 1920 -H
    `--mp4-pathtrace`. MCP pathtrace and relight take `samples: 12, glass_samples: 24`. The second
    number is the total for directly visible transmissive surfaces. Keep the base high enough for
    fine texture elsewhere. See the [CPU guide](docs/CPU_RENDERING.md#more-samples-on-visible-glass).
+   For a noisy NVIDIA still on a CUDA build, try
+   `neoblender eval out/shot.nb --pathtrace out/final.png --optix-quality -s 64 -W 1920 -H 1080`.
+   The flag selects the GPU and changes sampling. With OptiX denoising it filters the same samples
+   twice to improve fine edges and reflections. Keep the flag on `--region` edits. Omit it for
+   fast previews or low-sample glass and caustics, where the extra work can cost more than it saves.
+   See the [OptiX still measurements](docs/optix-stills.md).
    For more stable CPU path-traced movies, try `--seed 42` to repeat the pixel sample pattern
    across frames. Check for stationary noise. Omit it to retain the four-phase sampler.
    For a denoised CPU movie at zero shutter, `--temporal-filter` checks the previous frame

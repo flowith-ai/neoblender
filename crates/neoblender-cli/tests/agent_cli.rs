@@ -121,6 +121,31 @@ fn invalid_arguments_are_actionable_and_machine_readable() {
         .contains("--pathtrace"));
 }
 #[test]
+fn optix_quality_is_a_still_option_and_rejects_cpu_paths() {
+    let help = run(&["eval", "--help", "--json"], true);
+    assert!(help["help"].as_str().unwrap().contains("--optix-quality"));
+    for flags in [
+        &[][..],
+        &["--pathtrace", "out.png", "--device", "cpu"],
+        &["--pathtrace", "out.png", "--transparent"],
+        &["--pathtrace", "out.png", "--glass-samples", "96"],
+        &["--pathtrace", "out.png", "--lightmix", "mix.exr"],
+        &["--pathtrace", "out.png", "--revert"],
+    ] {
+        let mut args = vec!["eval", "--json", "--optix-quality"];
+        args.extend_from_slice(flags);
+        let v = run(&args, false);
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("--optix-quality"),
+            "{v}"
+        );
+    }
+    if !cfg!(all(feature = "cuda", not(target_os = "macos"))) {
+        let v = run(&["eval", "--json", "--optix-quality", "--pathtrace", "out.png"], false);
+        assert!(v["error"]["message"].as_str().unwrap().contains("CUDA build"), "{v}");
+    }
+}
+#[test]
 fn dsl_errors_are_distinct_from_cli_flags() {
     let p = std::env::temp_dir().join(format!("nb-dsl-error-{}.nb", std::process::id()));
     for script in ["plate = boxx(1,1,1)", "plate = box("] {

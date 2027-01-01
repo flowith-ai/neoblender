@@ -449,6 +449,7 @@ fn eval_argument_error(flag: &str) -> String {
             [
                 "--lint",
                 "--no-denoise",
+                "--optix-quality",
                 "--transparent",
                 "--mp4-pathtrace",
                 "--no-temporal",
@@ -711,6 +712,7 @@ fn eval_with_sheet(
     let mut samples: Option<u32> = None; // default: PREVIEW_SPP for the path tracer, BLENDER_SPP for Cycles/EEVEE
     let mut frame: Option<f64> = None;
     let mut no_denoise = false;
+    let mut optix_quality = false;
     let mut transparent = false;
     let mut look = ViewTransform::AgX;
     let mut exposure = 0.0f32;
@@ -861,6 +863,10 @@ fn eval_with_sheet(
             }
             "--no-denoise" => {
                 no_denoise = true;
+                i += 1;
+            }
+            "--optix-quality" => {
+                optix_quality = true;
                 i += 1;
             }
             "--agx-lut" | "--contact-shadow" => i += 2, // validated with the output plan below
@@ -1023,6 +1029,20 @@ fn eval_with_sheet(
     if revert && args.iter().any(|arg| arg == "--mp4-range") {
         return Err("--mp4-range cannot be combined with --revert".into());
     }
+    if optix_quality {
+        use neoblender_render::RenderDevice;
+        if pathtrace_out.is_none() || revert || lightmix_out.is_some() || lights_out.is_some() || mp4_pathtrace {
+            return Err("--optix-quality requires a --pathtrace still without --revert, --lightmix, --lights or --mp4-pathtrace".into());
+        }
+        if device == RenderDevice::Cpu || transparent || glass_samples.is_some() {
+            return Err("--optix-quality requires NVIDIA GPU tracing and cannot be combined with --device cpu, --transparent or --glass-samples".into());
+        }
+        if !cfg!(all(feature = "cuda", not(target_os = "macos"))) {
+            return Err("--optix-quality requires a CUDA build and an NVIDIA OptiX device".into());
+        }
+        // Make this a strict GPU request before resolving explicit seeds.
+        device = RenderDevice::Gpu;
+    }
     let background = requests::film_background(
         transparent,
         requests::contact_arg(args)?,
@@ -1030,6 +1050,9 @@ fn eval_with_sheet(
         &mut device,
     )?;
     let film_details = |mut details: serde_json::Value| {
+        if optix_quality {
+            details["optix_quality"] = serde_json::json!(true);
+        }
         if let Some(shadow) = background.contact_shadow() {
             details["contact_shadow"] = serde_json::json!(shadow);
         }
@@ -1479,6 +1502,7 @@ fn eval_with_sheet(
             height,
             samples: pt_samples,
             glass_samples,
+            optix_quality,
             seed,
             denoise: !no_denoise,
             view: look,
@@ -1561,6 +1585,7 @@ fn eval_with_sheet(
             height,
             samples,
             glass_samples,
+            optix_quality,
             seed,
             denoise: !no_denoise,
             view: look,
@@ -2006,6 +2031,8 @@ USAGE:
       --contact-shadow <z,radius,opacity>  Add ambient contact to --transparent on a horizontal plane
       --glass-samples N      CPU total spp on glass, at least --samples (pathtrace, LightMix or traced video)
       --device auto|cpu|gpu  Path-tracer device (default auto: GPU when available; env HB_DEVICE)
+      --optix-quality        NVIDIA stills (CUDA build). Improve sampling and average two OptiX denoiser passes.
+                             Try -s 64 for noisy edges or reflections. Low-sample glass can be slower.
     --draw <out.svg>       Dimensioned 4-view technical SVG blueprint
     --mp4 <out.mp4>        Render animation video (--mp4-pathtrace for path-traced video)
       --mp4-range START:END  Inclusive scene frames for MP4 or GIF. CPU sampling stays aligned.

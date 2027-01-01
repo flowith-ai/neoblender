@@ -13,6 +13,53 @@ fn quality_preserves_the_default_sampler_and_transmitted_light() {
     std::env::set_var("NB_ADAPTIVE_MIN", "0");
     switch_quality_and_restore_the_alias_table();
     check_transmitted_light();
+    std::env::set_var("NB_OPTIX_QUALITY", "0");
+    check_spot_scattering();
+}
+
+fn check_spot_scattering() {
+    // The upper half of the frame sees only homogeneous fog. A point
+    // spot has compact support there. Adding an area light also exercises
+    // the mixture with a full-range exponential distance proposal.
+    let source = r#"
+        env("dark_studio", strength=0, fog=0.09, fog_color=#ffffff)
+        floor = plane(20,20) | mat("ceramic")
+        light_spot("cone",pos=(0,0,4),target=(0,0,0),spot=22,energy=1600)
+        cam("view",pos=(0,-5,1),target=(0,0,1),lens=55)
+    "#;
+    for fill in [
+        "",
+        "light_area(\"fill\",pos=(2,-1,4),target=(0,0,0),size=(2,2),energy=100)",
+    ] {
+        let mut session = neoblender_dsl::SceneSession::new();
+        session.eval_script(&format!("{source}\n{fill}"), true).unwrap();
+        let frame = neoblender_kernel::evaluate_frame(&session.scene, 0.0);
+        let render = |samples, optix_quality| {
+            let opts = PathTraceOptions {
+                width: 192,
+                height: 108,
+                samples,
+                optix_quality,
+                denoise: false,
+                device: RenderDevice::Gpu,
+                ..Default::default()
+            };
+            let (image, _) = render_pathtrace_gpu_only(&session.scene, &frame, &opts).unwrap();
+            image.rgba[..192 * 54 * 4]
+                .chunks_exact(4)
+                .map(|p| f64::from(p[1]))
+                .collect::<Vec<_>>()
+        };
+        let reference = render(512, false);
+        let mean = |a: &[f64]| a.iter().sum::<f64>() / a.len() as f64;
+        let error = |a: &[f64]| a.iter().zip(&reference).map(|(x, y)| (x - y).powi(2)).sum::<f64>();
+        let quality = render(32, true);
+        assert!(mean(&reference) > 1.0);
+        assert!((mean(&quality) - mean(&reference)).abs() < 1.0);
+        if fill.is_empty() {
+            assert!(error(&quality) < error(&render(32, false)));
+        }
+    }
 }
 
 fn switch_quality_and_restore_the_alias_table() {
@@ -45,6 +92,12 @@ fn switch_quality_and_restore_the_alias_table() {
     assert!(quality != baseline);
     assert!(render("1") == quality);
     assert!(render("0") == baseline);
+    let mut explicit = opts.clone();
+    explicit.optix_quality = true;
+    let (image, _) = render_pathtrace_gpu_only(scene, &frame, &explicit).unwrap();
+    assert!(image.rgba == quality);
+    let (restored, _) = render_pathtrace_gpu_only(scene, &frame, &opts).unwrap();
+    assert!(restored.rgba == baseline);
 }
 
 fn check_transmitted_light() {

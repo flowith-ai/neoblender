@@ -1585,6 +1585,7 @@ pub(crate) fn render(
     denoise: bool,
     display: Option<(crate::tonemap::ViewTransform, f32)>,
     adaptive: Option<crate::adaptive::Adaptive>,
+    quality: bool,
 ) -> Result<GpuImage, String> {
     ctx.validate_cuda_visibility()?;
     if ctx.fog_box.is_some() || (ctx.volume_bounces > 0 && ctx.fog_density > 0.) {
@@ -1614,7 +1615,6 @@ pub(crate) fn render(
     let mats: Vec<MatG> = ctx.mats.iter().map(mat_g).collect();
     let lights: Vec<LightG> = ls.analytic.iter().map(light_g).collect();
     // The sampling table's layout is part of the resident scene's identity.
-    let quality = neoblender_ir::envvar::var("OPTIX_QUALITY").as_deref() == Ok("1");
     let key = fnv1a_128(&[
         &[quality as u8],
         &geometry_key(&ctx.tris).to_le_bytes(),
