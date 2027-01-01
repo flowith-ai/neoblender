@@ -289,7 +289,8 @@ struct Globals {
     std::string_view ptx_pt, ptx_g, ptx_mk;  // OptiX modules: wavefront trace programs, guides, megakernel (diagnostic)
     struct KMod {
         CUmodule mod = nullptr;
-        CUfunction resolve = nullptr, pack3 = nullptr, wf_shade = nullptr, wf_resolve = nullptr,
+        CUfunction resolve = nullptr, pack3 = nullptr, rotate_guides = nullptr, average_rotated = nullptr,
+                    wf_shade = nullptr, wf_resolve = nullptr,
                    display = nullptr, temporal = nullptr, temporal_keep = nullptr, adapt_check = nullptr,
                    adapt_dilate = nullptr;
         CUdeviceptr params = 0;  // the module's `params` constant
@@ -557,6 +558,8 @@ Globals::KMod &kmod(unsigned v) {
         CK(cu.cuModuleLoadData(&k.mod, pk.c_str()));
     }
     CK(cu.cuModuleGetFunction(&k.resolve, k.mod, "nb_resolve"));
+    CK(cu.cuModuleGetFunction(&k.rotate_guides, k.mod, "nb_rotate_guides"));
+    CK(cu.cuModuleGetFunction(&k.average_rotated, k.mod, "nb_average_rotated"));
     CK(cu.cuModuleGetFunction(&k.pack3, k.mod, "nb_pack3"));
     CK(cu.cuModuleGetFunction(&k.wf_shade, k.mod, "wf_shade"));
     CK(cu.cuModuleGetFunction(&k.wf_resolve, k.mod, "wf_resolve"));
@@ -1362,10 +1365,11 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
             bool want3 = rd->want_raw != 0 || want_oidn || (disp && !want_dn) || temporal;
             bool want_depth = rd->want_depth || temporal;
             OptixWorkspace work{g.wf_rays, g.wf_states, g.wf_hits, g.wf_outs, g.wf_shadows};
-            if (want_oidn) g.out3.reserve(npx * 12);
+            const bool dual = want_dn && rd->P.quality;
+            if (want_oidn || dual) g.out3.reserve(npx * 12);
             if (want_dn) work.reserve_images(npx);
-            // Once OptiX consumes its input, pack the result back into that slot.
-            CUdeviceptr filtered = want_dn ? work.color.ptr : g.out3.ptr;
+            // A second pass still needs the input color after the first pack.
+            CUdeviceptr filtered = want_dn && !dual ? work.color.ptr : g.out3.ptr;
             if (want3) {
                 g.col3.reserve(npx * 12);
                 g.alb3.reserve(npx * 12);
@@ -1393,6 +1397,12 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
                 run_optix_denoiser(w, h, work);
                 void *pargs[] = {&work.output.ptr, &filtered, &npx32};
                 launch_kernel(km.pack3, npx32, pargs);
+                if (dual) {
+                    void *targs[] = {&c4, &a4, &n4, &npx32};
+                    launch_kernel(km.rotate_guides, npx32, targs);
+                    run_optix_denoiser(w, h, work);
+                    launch_kernel(km.average_rotated, npx32, pargs);
+                }
             }
             if (want_oidn) {
                 const char *pf = getenv("HB_OIDN_PREFILTER");

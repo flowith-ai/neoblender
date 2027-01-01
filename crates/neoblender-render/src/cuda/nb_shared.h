@@ -35,7 +35,7 @@ typedef struct NbParams {
     uint32_t has_transparent, n_opaque;
     float fog_color_density[4];
     float adaptive_threshold;
-    uint32_t adaptive_min_spp, has_cam_motion, pad_a1;
+    uint32_t adaptive_min_spp, has_cam_motion, quality;  // NB_OPTIX_QUALITY for still renders
     // End-of-shutter xyz bases, w = aperture, focus, half_w and half_h respectively.
     float eye1[4], fwd1[4], right1[4], up1[4];
     // Captured three.js scenes (docs/PBR_PARITY.md rounds 8-9; read only by the extended kernels, fc_ext):

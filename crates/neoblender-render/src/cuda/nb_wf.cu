@@ -495,3 +495,26 @@ extern "C" __global__ void nb_temporal_keep(const float *__restrict__ alb, const
     prev_nrm[3 * i] = n.x; prev_nrm[3 * i + 1] = n.y; prev_nrm[3 * i + 2] = n.z;
     prev_depth[i] = depth[i];
 }
+
+// A 180-degree rotation is an in-place permutation, including for odd
+// dimensions. Camera-space normals rotate with the image, not the scene.
+extern "C" __global__ void nb_rotate_guides(float4 *color, float4 *albedo, float4 *normal, uint32_t size) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size + 1) / 2) return;
+    uint32_t j = size - 1 - i;
+    float4 c = color[i], a = albedo[i], n = normal[i], m = normal[j];
+    color[i] = color[j]; color[j] = c;
+    albedo[i] = albedo[j]; albedo[j] = a;
+    normal[i] = make_float4(-m.x, -m.y, m.z, m.w);
+    normal[j] = make_float4(-n.x, -n.y, n.z, n.w);
+}
+
+// Undo the rotation and average in linear HDR, before any display transform.
+extern "C" __global__ void nb_average_rotated(const float4 *src, float *dst, uint32_t size) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    float4 v = src[size - 1 - i];
+    dst[3 * i] = (dst[3 * i] + v.x) * 0.5f;
+    dst[3 * i + 1] = (dst[3 * i + 1] + v.y) * 0.5f;
+    dst[3 * i + 2] = (dst[3 * i + 2] + v.z) * 0.5f;
+}

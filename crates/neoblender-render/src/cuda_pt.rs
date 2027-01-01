@@ -153,7 +153,7 @@ pub(crate) struct Params {
     adaptive_threshold: f32,
     adaptive_min_spp: u32,
     has_cam_motion: u32,
-    pad_a1: u32,
+    quality: u32,
     eye1: [f32; 4],
     fwd1: [f32; 4],
     right1: [f32; 4],
@@ -1398,9 +1398,15 @@ fn pack(ctx: &Ctx, refittable: bool) -> Packed {
     }
 }
 
-fn create_scene(ctx: &Ctx, pk: &Packed, allow_update: bool) -> Result<(Scene, f64), String> {
+fn create_scene(ctx: &Ctx, pk: &Packed, allow_update: bool, quality: bool) -> Result<(Scene, f64), String> {
     let ls = &ctx.lights;
     let env = &ctx.env;
+    // Reuse the environment sampling allocation. Both encodings have 8-byte records.
+    let cdf = if quality && !env.alias.is_empty() {
+        Some(super::cuda_env::distribution(env.width, &env.alias))
+    } else {
+        None
+    };
     let env_px: Vec<[f32; 4]> = env.pixels.iter().map(|p| v4(*p, 0.0)).collect();
     let desc = SceneDesc {
         tris: pk.tri_g.as_ptr(),
@@ -1428,8 +1434,12 @@ fn create_scene(ctx: &Ctx, pk: &Packed, allow_update: bool) -> Result<(Scene, f6
         n_group_tris: [pk.n_opaque, pk.n_transp],
         env_px: env_px.as_ptr() as *const f32,
         n_env_px: env_px.len() as u32,
-        env_alias: env.alias.as_ptr(),
-        n_env_alias: env.alias.len() as u32,
+        env_alias: cdf.as_ref().map_or(env.alias.as_ptr(), |v| v.as_ptr().cast()),
+        n_env_alias: cdf
+            .as_ref()
+            .map_or(env.alias.len(), Vec::len)
+            .try_into()
+            .map_err(|_| "CUDA environment table too large")?,
         allow_update: allow_update as u32,
         tex_px: pk.tex.as_ref().map_or(std::ptr::null(), |t| t.px.as_ptr()),
         n_tex_px: pk.tex.as_ref().map_or(0, |t| t.px.len() as u32),
@@ -1601,7 +1611,10 @@ pub(crate) fn render(
     let (maps, images) = maps_key(ctx);
     let mats: Vec<MatG> = ctx.mats.iter().map(mat_g).collect();
     let lights: Vec<LightG> = ls.analytic.iter().map(light_g).collect();
+    // The sampling table's layout is part of the resident scene's identity.
+    let quality = neoblender_ir::envvar::var("OPTIX_QUALITY").as_deref() == Ok("1");
     let key = fnv1a_128(&[
+        &[quality as u8],
         &geometry_key(&ctx.tris).to_le_bytes(),
         slice_bytes(&mats),
         slice_bytes(&ctx.obj_inv),
@@ -1622,7 +1635,7 @@ pub(crate) fn render(
     if !hit {
         *guard = None;
         let pk = pack(ctx, false);
-        let (scene, build_ms) = create_scene(ctx, &pk, false)?;
+        let (scene, build_ms) = create_scene(ctx, &pk, false, quality)?;
         if dbg {
             eprintln!("hb: cuda AS build {build_ms:7.2} ms ({} tris)", pk.tri_g.len());
         }
@@ -1663,6 +1676,7 @@ pub(crate) fn render(
         sc.n_opaque,
         sc.has_transparent,
     );
+    p.quality = quality as u32;
     p.tex_bg = sc.tex_bg;
     if windowed {
         p.win_xy = win.x | (win.y << 16);
@@ -1866,7 +1880,7 @@ impl GpuAnimSession {
             return Err("empty scene".into());
         }
         let pk = pack(ctx, true);
-        let (scene, build_ms) = create_scene(ctx, &pk, true)?;
+        let (scene, build_ms) = create_scene(ctx, &pk, true, false)?;
         let ls = &ctx.lights;
         let env = &ctx.env;
         let textured = ctx.mats.iter().any(|m| m.maps.is_some() || m.m.thickness.is_some())
@@ -2132,7 +2146,7 @@ impl GpuAnimSession {
             adaptive_threshold: 0.0,
             adaptive_min_spp: total_spp,
             has_cam_motion: cam1.is_some() as u32,
-            pad_a1: 0,
+            quality: 0,
             // Pack the end-of-shutter optics in the unused w lanes (NbParams).
             eye1: cam1.map_or([0.0; 4], |c| v4(c.eye, c.aperture)),
             fwd1: cam1.map_or([0.0; 4], |c| v4(c.fwd, c.focus)),
