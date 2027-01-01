@@ -88,7 +88,7 @@ def configure(req):
         if cy.denoiser != "OPENIMAGEDENOISE" or cy.denoising_input_passes != "RGB_ALBEDO_NORMAL":
             notes.add(
                 f"{scene.name} / {layer.name}: using OpenImageDenoise with native albedo and normal guides "
-                f"for {cy.denoiser} / {cy.denoising_input_passes}"
+                f"for {cy.denoiser or 'automatic'} / {cy.denoising_input_passes}"
             )
     if r.use_sequencer and scene.sequence_editor and scene.sequence_editor.strips:
         notes.add(f"{scene.name}: rendering the camera, skipping the video sequencer")
@@ -133,6 +133,17 @@ def diagnostics(material):
         if m:
             for issue in m["node_graph"]["limits"]:
                 notes.add(f"{current_object} / {m['name']} / {issue}")
+
+
+def strand_diagnostics(material, system):
+    # This is a property of the binding. The same diffuse or glossy graph
+    # on an ordinary mesh does not depend on the native strand frame.
+    if any(kind in (0, 1, 2) for kind, _, _ in material["node_graph"]["leaves"]):
+        notes.add(
+            f"{material['project_object']} / {material['name']} / {material['surface_node']} "
+            f"({system}): surface BSDF on particle hair uses the native curve normal, "
+            "fur highlights and self-shadowing can be too dark"
+        )
 
 
 def missing_channel(material, kind, name, layer):

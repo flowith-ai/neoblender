@@ -561,6 +561,8 @@ def paths(o, ps, emitter_start):
     md, parents, first, n, mat = source
     s = ps.settings
     m = bind(mat, np.zeros(3), np.ones(3), o)
+    if project:
+        project.strand_diagnostics(m, s.name)
     step = (1 << s.render_step) + 1
     stride = step + 2  # Endpoint padding for cubic Catmull-Rom segments.
     if n * stride + stats["points"] > 44000000:
