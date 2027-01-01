@@ -43,6 +43,9 @@ def detect_gpu_info():
     return dict(gpu_available=False, gpu_backend="CPU", gpu_devices=[])
 def compile_scene(scene, out_blend, output):
     path = Path(out_blend)
+    if os.environ.get("TRACE_TRANSPORT"):
+        with (path.parent / "transport").open("a") as log:
+            print("file" if list(path.parent.glob("hb_scene_*.json")) else "inline", file=log)
     if path.stem == "slow":
         path.with_suffix(".busy").touch()
         until = time.monotonic() + 15
@@ -80,7 +83,7 @@ class Bridge(unittest.TestCase):
         shutil.copy(WORKER, self.src)
         for name, text in [("bpy", BPY), ("compiler", COMPILER), ("mathutils", ""), ("inspector", "")]:
             (self.src / (name + ".py")).write_text(text)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("NEOBLENDER_", "HYPERBLEND_"))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("NEOBLENDER_", "HYPERBLEND_", "NB_DUMP_", "HB_DUMP_"))}
         self.env.update(TMPDIR=str(self.root), TEMP=str(self.root), TMP=str(self.root),
                         NEOBLENDER_DAEMON="0", NB_DISABLE_METAL="1", RAYON_NUM_THREADS="1",
                         NEOBLENDER_BLENDER_MODE="daemon", NEOBLENDER_BLENDER_IDLE="10",
@@ -129,6 +132,22 @@ class Bridge(unittest.TestCase):
         self.assertEqual(len(self.sockets()), 1)
         wait_for(lambda: not self.sockets() and len(list(self.root.glob("*.exited"))) == 1)
         self.assertNotEqual(self.export("again"), results[0])
+
+    @unittest.skipUnless(UNIX, "Unix sockets")
+    def test_warm_inline_large_and_debug_exports(self):
+        self.env["TRACE_TRANSPORT"] = "1"
+        first = self.export("cold")
+        self.assertEqual(self.export("warm"), first)
+        large = self.root / "cylinder.nb"
+        large.write_text("part = cyl(1,1,segs=512)\n")
+        out = large.with_suffix(".blend")
+        self.cli("eval", large, "--out", out)
+        self.assertEqual(json.loads(out.read_text())[2], ["part"])
+        dump = self.root / "debug.json"
+        self.assertEqual(self.export("debug", NB_DUMP_SCENE_JSON=str(dump)), first)
+        self.assertIn("debug", json.loads(dump.read_text())["objects"])
+        self.assertEqual((self.root / "transport").read_text().split(), ["file", "inline", "file", "file"])
+        self.assertFalse(list(self.root.glob("hb_scene_*.json")))
 
     @unittest.skipUnless(UNIX, "Unix sockets")
     def test_replaced_socket_survives_old_exit_and_rejects_foreign_jobs(self):

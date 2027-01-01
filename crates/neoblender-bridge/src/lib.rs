@@ -438,6 +438,51 @@ impl<'a> BlenderScene<'a> {
     }
 }
 
+#[cfg(unix)]
+#[derive(Serialize)]
+struct RpcRequest<'a, P> {
+    id: u64,
+    method: &'a str,
+    params: P,
+}
+
+#[cfg(unix)]
+fn request<P>(method: &str, params: P) -> RpcRequest<'_, P> {
+    RpcRequest {
+        id: NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed),
+        method,
+        params,
+    }
+}
+
+#[cfg(unix)]
+fn inline_compile(scene: &Scene, output: &BlenderOutput, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    #[derive(Serialize)]
+    struct Compile<'a> {
+        scene: BlenderScene<'a>,
+        output: &'a BlenderOutput,
+        out_blend: std::borrow::Cow<'a, str>,
+    }
+    // Bound the attempt independently of mesh size. The existing file transport
+    // streams anything larger, including baked rig animation.
+    let params = Compile {
+        scene: BlenderScene::new(scene)?,
+        output,
+        out_blend: path.to_string_lossy(),
+    };
+    let mut payload = vec![0; 32 * 1024];
+    let mut dest = payload.as_mut_slice();
+    match serde_json::to_writer(&mut dest, &request("compile_scene", params)) {
+        Ok(()) => {
+            let remaining = dest.len();
+            payload.truncate(payload.len() - remaining);
+            Ok(Some(payload))
+        }
+        Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => Ok(None),
+        Err(e) => Err(format!("Failed to serialize inline Blender scene: {e}")),
+    }
+}
+
 struct TempFileGuard {
     path: PathBuf,
 }
@@ -624,6 +669,8 @@ fn find_blender_runtime(bridge_dir: &Path) -> Result<(PathBuf, bool), String> {
             .to_string(),
     )
 }
+
+const SOCKET_LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 fn normalize_socket_path(path: PathBuf) -> PathBuf {
     // The Python worker resolves its socket path. Normalize an existing parent
@@ -895,8 +942,7 @@ impl BlenderBridge {
         if !cfg!(unix) {
             return Err(WINDOWS_UNSUPPORTED.into());
         }
-        let max_len = if cfg!(target_os = "macos") { 103 } else { 107 };
-        if self.socket_path.as_os_str().len() > max_len {
+        if self.socket_path.as_os_str().len() > SOCKET_LIMIT {
             return Err(format!(
                 "Blender socket path is too long; set NEOBLENDER_BLENDER_SOCKET to a short path under /tmp: {}",
                 self.socket_path.display()
@@ -1009,20 +1055,47 @@ impl BlenderBridge {
         serde_json::from_value(val).map_err(|e| format!("Failed to deserialize BlenderInfo from ping: {e}"))
     }
 
+    #[cfg(unix)]
+    fn warm_compile(&self, scene: &Scene, path: &Path, timeout: Duration) -> Result<Option<Value>, String> {
+        if !self.managed || self.is_oneshot() || bridge_mode() == "oneshot"
+            || !scene.rigs.is_empty() // never bake poses twice
+            || neoblender_ir::envvar::var("DUMP_SCENE_JSON").is_ok()
+        {
+            return Ok(None);
+        }
+        let bridge = self.current()?;
+        if !bridge.socket_path.exists() {
+            return Ok(None);
+        }
+        let Some(payload) = inline_compile(scene, &self.output, path)? else {
+            return Ok(None);
+        };
+        match bridge.rpc_bytes("compile_scene", &payload, timeout) {
+            Ok(val) => Ok(Some(val)),
+            Err(e) if e.starts_with("CONNECT_ERR:") => Ok(None), // nothing sent yet
+            Err(e) => Err(e),
+        }
+    }
+
     /// Compile an `neoblender_ir::Scene` into native Blender datablocks and save to `out_blend`.
     ///
-    /// Serializes the scene to a temporary JSON file (`scene_json_path`) to avoid socket
-    /// buffering overhead on large meshes, and always cleans up the temporary file.
+    /// Small warm exports can send the scene inline. Large scenes stream through
+    /// a temporary JSON file (`scene_json_path`) that is removed after the request.
     pub fn compile_to_blend(&self, scene: &Scene, out_blend: &Path) -> Result<CompileStats, String> {
         let abs_blend = absolutize_path(out_blend)?;
+        let timeout = Duration::from_secs(300);
+        let decode = |val| serde_json::from_value(val).map_err(|e| format!("Failed to deserialize CompileStats: {e}"));
+        #[cfg(unix)]
+        if let Some(val) = self.warm_compile(scene, &abs_blend, timeout)? {
+            return decode(val);
+        }
         let temp_guard = TempFileGuard::write_scene_json(scene)?;
         let params = json!({
             "scene_json_path": temp_guard.path().to_string_lossy(),
             "output": self.output,
             "out_blend": abs_blend.to_string_lossy(),
         });
-        let val = self.rpc_with_autostart("compile_scene", params, Duration::from_secs(300))?;
-        serde_json::from_value(val).map_err(|e| format!("Failed to deserialize CompileStats: {e}"))
+        decode(self.rpc_with_autostart("compile_scene", params, timeout)?)
     }
 
     /// Render a single frame to PNG using Cycles, EEVEE, or Workbench.
@@ -1321,6 +1394,13 @@ impl BlenderBridge {
 
     #[cfg(unix)]
     fn rpc_once(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let payload =
+            serde_json::to_vec(&request(method, params)).map_err(|e| format!("Failed to encode request: {e}"))?;
+        self.rpc_bytes(method, &payload, timeout)
+    }
+
+    #[cfg(unix)]
+    fn rpc_bytes(&self, method: &str, payload: &[u8], timeout: Duration) -> Result<Value, String> {
         if self.managed {
             self.prepare_parent()
                 .map_err(|e| format!("Cannot access Blender worker directory: {e}"))?;
@@ -1337,29 +1417,20 @@ impl BlenderBridge {
         if self.managed {
             // Negotiate on the very connection that will carry the job. An idle exit
             // racing connect is retryable here, but never after the job was sent.
-            let hello = Self::exchange(&mut stream, "hello", json!({}))
+            let hello = Self::exchange(&mut stream, "hello", br#"{"id":0,"method":"hello","params":{}}"#)
                 .map_err(|e| format!("CONNECT_ERR: Blender handshake failed: {e}"))?;
             if hello["worker_id"].as_str() != self.socket_path.file_stem().and_then(|s| s.to_str()) {
                 return Err("Blender worker identity mismatch".into());
             }
         }
-        Self::exchange(&mut stream, method, params)
+        Self::exchange(&mut stream, method, payload)
     }
 
     #[cfg(unix)]
-    fn exchange(stream: &mut UnixStream, method: &str, params: Value) -> Result<Value, String> {
-        let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
-        let req = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let mut payload = serde_json::to_string(&req).map_err(|e| format!("Failed to encode JSON-RPC request: {e}"))?;
-        payload.push('\n');
-
+    fn exchange(stream: &mut UnixStream, method: &str, payload: &[u8]) -> Result<Value, String> {
         stream
-            .write_all(payload.as_bytes())
-            .and_then(|_| stream.flush())
+            .write_all(payload)
+            .and_then(|_| stream.write_all(b"\n"))
             .map_err(|e| format!("Failed to send JSON-RPC request '{method}': {e}"))?;
 
         let mut reader = BufReader::new(stream);
@@ -1893,6 +1964,28 @@ mod tests {
         scene.animations.clear();
         scene.timeline.start_frame = 0;
         assert!(BlenderScene::prepare(&scene, false).unwrap().baked_rig_poses.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_export_uses_the_file_payload_and_has_a_hard_limit() {
+        let mut scene = Scene::new();
+        scene.meshes.insert("cube".into(), make_unit_cube(0.5));
+        let output = BlenderOutput {
+            width: Some(320),
+            ..Default::default()
+        };
+        let path = Path::new("small.blend");
+        let message = inline_compile(&scene, &output, path).unwrap().unwrap();
+        let req: Value = serde_json::from_slice(&message).unwrap();
+        let file = TempFileGuard::write_scene_json(&scene).unwrap();
+        let from_file: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(req["method"], "compile_scene");
+        assert_eq!(req["params"]["scene"], from_file);
+        assert_eq!(req["params"]["output"]["width"], 320);
+        assert_eq!(req["params"]["out_blend"], "small.blend");
+        scene.external_blends.push("x".repeat(32 * 1024));
+        assert!(inline_compile(&scene, &output, path).unwrap().is_none());
     }
 
     #[test]

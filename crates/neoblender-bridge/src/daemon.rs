@@ -6,6 +6,7 @@ use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 fn executable(path: &Path, h: &mut impl Hasher) -> io::Result<()> {
     // Keep the invocation path too: two venvs can symlink the same interpreter.
@@ -24,10 +25,21 @@ fn executable(path: &Path, h: &mut impl Hasher) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn socket_path(dir: &Path, runtime: &Path, bpy: bool) -> io::Result<PathBuf> {
+// A running CLI (including an MCP server) belongs to its original build even
+// if an upgrade later replaces the executable on disk.
+fn build_id() -> io::Result<u64> {
+    static BUILD: OnceLock<u64> = OnceLock::new();
+    if let Some(&id) = BUILD.get() {
+        return Ok(id);
+    }
     let mut h = foldhash::fast::FixedState::default().build_hasher();
     env!("CARGO_PKG_VERSION").hash(&mut h);
     executable(&std::env::current_exe()?, &mut h)?;
+    Ok(*BUILD.get_or_init(|| h.finish()))
+}
+
+pub(super) fn socket_path(dir: &Path, runtime: &Path, bpy: bool) -> io::Result<PathBuf> {
+    let mut h = foldhash::fast::FixedState::with_seed(build_id()?).build_hasher();
     executable(runtime, &mut h)?;
     bpy.hash(&mut h);
     // Homebrew's blender can be a shell wrapper unchanged by an in-place app update.
@@ -53,10 +65,13 @@ pub(super) fn socket_path(dir: &Path, runtime: &Path, bpy: bool) -> io::Result<P
     }
     let uid = unsafe { libc::geteuid() };
     // Keep sun_path short even under macOS' per-user TMPDIR.
-    Ok(std::env::temp_dir()
-        .canonicalize()?
-        .join(format!("nbb-{uid}"))
-        .join(format!("{:016x}.sock", h.finish())))
+    let tmp = std::path::absolute(std::env::temp_dir())?;
+    let name = format!("nbb-{uid}/{:016x}.sock", h.finish());
+    let path = tmp.join(&name);
+    if path.as_os_str().len() > super::SOCKET_LIMIT || tmp.components().any(|c| c == std::path::Component::ParentDir) {
+        return Ok(tmp.canonicalize()?.join(name));
+    }
+    Ok(path)
 }
 
 impl BlenderBridge {
@@ -68,8 +83,13 @@ impl BlenderBridge {
             return fs::create_dir_all(parent);
         }
         // The worker accepts arbitrary bpy scripts. Never share a namespace with other users.
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-        let m = parent.symlink_metadata()?;
+        let m = match parent.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+                parent.symlink_metadata()?
+            }
+            result => result?,
+        };
         if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
