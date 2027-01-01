@@ -191,6 +191,8 @@ fn check_geometry(dir: &Path) {
         .filter(|p| p[0] == 0 && (223..=227).contains(&p[1]) && p[2] == 0)
         .count();
     assert!(green > 300, "repeat result covered {green} pixels");
+    assert_eq!(bytes[4 * (120 * 256 + 169) + 3], 0, "holdout");
+    assert_eq!(bytes[3], 255, "opaque background");
 
     let error = invoke(dir, &["unsupported.blend", "--strict", "--out", "bad.png"], false);
     for part in ["Green nodes", "Green nodes material", "Hybrid field", "TEX_NOISE"] {

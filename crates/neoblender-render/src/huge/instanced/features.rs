@@ -9,6 +9,7 @@ pub(super) struct Features {
     pub(super) extended: bool,
     pub(super) emitter: bool,
     pub(super) queries: bool,
+    pub(super) holdout: bool,
     pub(super) mixed: bool,
     pub(super) generated_shift: bool,
     pub(super) bump: bool,
@@ -51,6 +52,7 @@ impl Features {
                 // if the next leaf can replace normal, roughness or IOR.
                 self.mixed_profiles |= leaves.len() > 1;
             }
+            self.holdout |= self.project && kind == 10;
             self.beckmann |= kind == 2 && leaf[1] == 2;
             // This is a proposal hint. A linked color may be black at some
             // samples, but that must never cull a light or change its power.

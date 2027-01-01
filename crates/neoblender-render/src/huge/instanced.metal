@@ -2732,7 +2732,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 features[guideIndex]=current;
             }
 #endif
-            if(cam[5].w>0.f&&camera)alpha=1.f-avg3(tp);
+            if(cam[5].w>0.f&&camera)alpha-=avg3(tp);
             else L+=clipped(background,hitLimit);
             break;
         }
@@ -2862,6 +2862,18 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #endif
         float4 tr=0.f;
         if(mesh.flags&1u)tr=transparency(g,leaf,regs);
+#ifdef NB_HOLDOUT
+        // A Holdout closure punches through the film, even in front of
+        // an opaque world. Null transmission still reaches later layers.
+        if(camera){
+            float holdout=0.f;
+            for(uint j=0;j<uint(g[11].y);++j){
+                device const float4 *l=leaf+8*j;
+                if(uint(l[0].x)==10u)holdout+=regs[uint(l[1].x)].x;
+            }
+            alpha-=avg3(tp)*saturate(holdout);
+        }
+#endif
 #ifdef NB_CAMERA_DEPTH
         // As in film_write_data_passes(), a surface writes its depth first.
         // Below the cutoff this write is provisional. Only an actual camera

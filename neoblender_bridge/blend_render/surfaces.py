@@ -183,6 +183,14 @@ class ProjectSurface(Surface):
 
     def output(self, out, shift):
         node = out.node
+        if not node.mute and node.type == "INPUT_SCENE_TIME":
+            import bpy
+
+            scene = bpy.context.scene
+            t = scene.frame_current_final
+            if out.name == "Seconds":
+                t *= scene.render.fps_base / scene.render.fps
+            return self.literal(t)
         if not node.mute and node.type == "REPEAT_INPUT" and node in getattr(self, "repeat_stack", {}):
             return self.repeat_stack[node][out.identifier]
         if not node.mute and node.type == "REPEAT_OUTPUT":

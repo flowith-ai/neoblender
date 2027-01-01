@@ -38,6 +38,8 @@ def animated_shader(owner, *, world=False):
         if animated(tree):
             return True
         for node in tree.nodes:
+            if node.type == "INPUT_SCENE_TIME":
+                return True
             if node.type == "GROUP":
                 pending.append(node.node_tree)
             if (

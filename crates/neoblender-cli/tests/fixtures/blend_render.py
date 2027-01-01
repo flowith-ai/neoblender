@@ -131,7 +131,13 @@ combine = nodes.nodes.new("ShaderNodeCombineXYZ")
 nodes.links.new(end.outputs["Intensity"], combine.inputs["Y"])
 material_output = nodes.get_output_node("CYCLES")
 nodes.links.new(combine.outputs[0], material_output.inputs["Surface"])
+# The second marker punches out alpha even with a solid film background.
+red_tree = red.data.materials[0].node_tree
+red_out = red_tree.get_output_node("CYCLES").inputs["Surface"]
+saved = red_out.links[0].from_socket
+red_tree.links.new(red_tree.nodes.new("ShaderNodeHoldout").outputs[0], red_out)
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "repeat.blend"))
+red_tree.links.new(saved, red_out)
 emit = next(n for n in nodes.nodes if n.type == "EMISSION")
 nodes.links.new(emit.outputs[0], material_output.inputs["Surface"])
 noise = nodes.nodes.new("ShaderNodeTexNoise")

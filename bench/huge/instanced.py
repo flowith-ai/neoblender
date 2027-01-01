@@ -368,9 +368,31 @@ def channel(mesh, kind, name, corners, ix, material):
         "FLOAT_COLOR": ("color", 4),
         "BYTE_COLOR": ("color", 4),
     }
-    if layer and layer.domain in ("POINT", "CORNER") and layer.data_type in formats:
+    if layer and project and kind == "attr":
+        formats.update(INT=("value", 1), BOOLEAN=("value", 1))
+    domains = ("POINT", "CORNER", "FACE", "EDGE") if project and kind == "attr" else ("POINT", "CORNER")
+    if layer and layer.domain in domains and layer.data_type in formats:
         field, n = formats[layer.data_type]
-        a = data(layer.data, field, n)[corners[ix] if layer.domain == "POINT" else ix]
+        dtype = {"BOOLEAN": np.bool_, "INT": np.int32}.get(layer.data_type, np.float32)
+        raw = data(layer.data, field, n, dtype).astype(np.float32, copy=False)
+        if layer.domain == "FACE":
+            # A triangulated polygon still owns all its original corners.
+            starts = data(mesh.polygons, "loop_start", 1, np.int32).ravel()
+            a = raw[np.searchsorted(starts, ix, side="right") - 1]
+        elif layer.domain == "EDGE":
+            # Interpolate the incident edge mean at each triangle vertex.
+            edges = data(mesh.edges, "vertices", 2, np.int32)
+            values = np.zeros((len(mesh.vertices), n), np.float32)
+            for side in edges.T:
+                np.add.at(values, side, raw)
+            degree = np.bincount(edges.ravel(), minlength=len(mesh.vertices))
+            values /= np.maximum(degree, 1)[:, None]
+            a = values[corners[ix]]
+            project.notes.add(
+                f"{project.current_object} / {material['name']} / {name}: approximating edge values by vertex averages"
+            )
+        else:
+            a = raw[corners[ix] if layer.domain == "POINT" else ix]
         if kind == "uv":
             channel_bindings.append(
                 [mesh.name, kind, name, layer.domain, layer.data_type]
