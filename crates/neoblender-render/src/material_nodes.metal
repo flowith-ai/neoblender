@@ -841,6 +841,14 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
         }
         case 23:
 #ifdef NB_INSTANCED
+            if (mode & 4u) {
+                uint2 xy=as_type<uint2>(a.xy);
+                val=float3(hash_uint3(xy.x-4u,xy.y-4u,0u-4u),
+                           hash_uint3(xy.x,xy.y,as_type<uint>(1.f)),
+                           hash_uint3(xy.x,xy.y,as_type<uint>(2.f)))/4294967295.f;
+                if (!(mode & 1u)) val=val.xxx;
+                break;
+            }
             if (mode & 2u) {
                 // The 1-, 2- and 3-component procedural hashes share a final
                 // mixer. Adjust all three starting words for the key length.

@@ -1,0 +1,145 @@
+"""Pack supported world inputs as linear, top-to-bottom equirectangular radiance.
+
+No Blender render, bake or camera samples. The native integrator builds
+the proposal and evaluates the map for both direct rays and BSDF misses.
+"""
+
+import math
+
+import numpy as np
+from material_inputs import color, source
+from node_graph import require
+
+
+def constant(socket):
+    node = source(socket)
+    if node:
+        require(
+            not node.mute
+            and (node.type == "RGB" or node.type == "BLACKBODY" and not node.inputs[0].is_linked),
+            f"{node.name} ({node.type}): unsupported color input",
+        )
+    return np.asarray(color(socket))
+
+
+def _link(socket, kind, output=None):
+    node = source(socket)
+    if not node:
+        raise ValueError(f"{socket.node.name}.{socket.name}: expected {kind}")
+    require(
+        not node.mute
+        and node.type == kind
+        and (output is None or socket.links[0].from_socket == node.outputs[output]),
+        f"{node.name} ({node.type}): unsupported world input to {socket.node.name}.{socket.name}",
+    )
+    return node
+
+
+def _capped_environment(combine):
+    # Separate HSV -> keep H and S, replace V with min(V, threshold)
+    # via a Greater Than comparison and a Mix. Verify every live edge.
+    require(combine.mode == "HSV", f"{combine.name}: expected HSV")
+    parts = _link(combine.inputs[0], "SEPARATE_COLOR", 0)
+    require(
+        parts.mode == "HSV" and _link(combine.inputs[1], "SEPARATE_COLOR", 1) == parts,
+        f"{parts.name}: unsupported hue or saturation mapping",
+    )
+    mix = _link(combine.inputs[2], "MIX")
+    require(
+        mix.data_type == "RGBA" and mix.blend_type == "MIX" and not mix.clamp_result,
+        f"{mix.name}: unsupported value mix",
+    )
+    compare = _link(mix.inputs[0], "MATH")
+    threshold = _link(compare.inputs[1], "VALUE")
+    require(
+        compare.operation == "GREATER_THAN"
+        and _link(compare.inputs[0], "SEPARATE_COLOR", 2) == parts
+        and _link(mix.inputs[6], "SEPARATE_COLOR", 2) == parts
+        and _link(mix.inputs[7], "VALUE") == threshold,
+        f"{compare.name}: unsupported value transform",
+    )
+    return _link(parts.inputs[0], "TEX_ENVIRONMENT"), threshold.outputs[0].default_value
+
+
+def rotation(texture):
+    socket = texture.inputs[0]
+    node = source(socket)
+    if not node:
+        return 0.0
+    angle = 0.0
+    if node.type == "MAPPING":
+        x, y, angle = node.inputs[2].default_value
+        require(
+            not node.mute
+            and node.vector_type in {"POINT", "VECTOR"}
+            and not any(i.is_linked for i in node.inputs[1:4])
+            and not any(node.inputs[1].default_value)
+            and x == y == 0
+            and tuple(node.inputs[3].default_value) == (1, 1, 1),
+            f"{node.name}: environment mapping supports only rotation around Z",
+        )
+        socket = node.inputs[0]
+    _link(socket, "TEX_COORD", "Generated")
+    return angle
+
+
+def orient(rgb, angle, gain, limit):
+    # Blender pixels start at the bottom. u = 1/2 - atan2(y, x)/tau.
+    pixels = rgb[::-1].copy()
+    if limit is not None:
+        peak = pixels.max(axis=2, keepdims=True)
+        pixels *= np.minimum(1, max(0, limit) / np.maximum(peak, 1e-20))
+    pixels *= gain
+    delta = angle * pixels.shape[1] / math.tau
+    step = math.floor(delta)
+    f = delta - step
+    if step:
+        pixels = np.roll(pixels, step, axis=1)
+    if f > 1e-5:
+        pixels = (1 - f) * pixels + f * np.roll(pixels, 1, axis=1)
+    return pixels
+
+
+def radiance(world, folder):
+    if not world:
+        return [0.0, 0.0, 0.0], None
+    if not world.node_tree:
+        return list(world.color), None
+    output = world.node_tree.get_output_node("CYCLES")
+    require(output, "missing World Output")
+    require(
+        not output.inputs[1].is_linked,
+        f"{output.name}.Volume: unsupported world medium {getattr(source(output.inputs[1]), 'name', '')}",
+    )
+    if not output.inputs[0].is_linked:
+        return [0.0, 0.0, 0.0], None
+    bg = _link(output.inputs[0], "BACKGROUND")
+    require(
+        not bg.inputs[1].is_linked, f"{bg.name}.Strength: linked {getattr(source(bg.inputs[1]), 'name', '')}"
+    )
+    gain = bg.inputs[1].default_value
+    node = source(bg.inputs[0])
+    if not node or node.type in {"BLACKBODY", "RGB"}:
+        return list(constant(bg.inputs[0]) * gain), None
+    if node.type == "COMBINE_COLOR" and not node.mute:
+        tex, limit = _capped_environment(node)
+    else:
+        tex, limit = _link(bg.inputs[0], "TEX_ENVIRONMENT"), None
+    im = tex.image
+    require(
+        im
+        and im.source == "FILE"
+        and im.is_float
+        and im.colorspace_settings.name == "Linear Rec.709"
+        and tex.projection == "EQUIRECTANGULAR"
+        and tex.interpolation == "Linear",
+        f"{tex.name}: expected a linear Rec.709 equirectangular HDR image",
+    )
+    width, height = im.size
+    require(0 < width * height <= 8388608, f"{tex.name}: missing or oversized {im.name}")
+    rgba = np.empty((height, width, 4), np.float32)
+    im.pixels.foreach_get(rgba.ravel())
+    pixels = orient(rgba[:, :, :3], rotation(tex), gain, limit)
+    require(np.isfinite(pixels).all(), f"{tex.name}: nonfinite radiance")
+    pixels.astype("<f4", copy=False).tofile(folder / "world.rgb")
+    return [0.0, 0.0, 0.0], [width, height]

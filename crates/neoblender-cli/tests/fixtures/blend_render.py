@@ -1,0 +1,62 @@
+"""Small asymmetric camera fixture. No renderer or reference image is used to build it."""
+
+import math
+import sys
+from pathlib import Path
+
+import bpy
+
+folder = Path(sys.argv[-1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.resolution_x = 256
+scene.render.resolution_y = 192
+scene.render.resolution_percentage = 100
+scene.view_settings.view_transform = "Standard"
+scene.view_layers[0].name = "Markers"
+scene.frame_set(7)
+bpy.ops.object.camera_add(location=(0, 0, 8), rotation=(0, 0, math.radians(30)))
+scene.camera = bpy.context.object
+scene.camera.data.lens = 36
+scene.camera.data.sensor_width = 36
+
+
+def square(name, color):
+    bpy.ops.mesh.primitive_plane_add(size=0.7)
+    obj = bpy.context.object
+    obj.name = name
+    material = bpy.data.materials.new(name + " material")
+    material.use_nodes = True
+    tree = material.node_tree
+    emit = tree.nodes.new("ShaderNodeEmission")
+    emit.inputs["Color"].default_value = (*color, 1)
+    tree.links.new(emit.outputs[0], tree.get_output_node("CYCLES").inputs["Surface"])
+    obj.data.materials.append(material)
+    return obj
+
+
+red = square("Red key", (1, 0, 0))
+red.shape_key_add(name="Basis")
+key = red.shape_key_add(name="Offset")
+for vertex in key.data:
+    vertex.co.x += 1.5
+key.value = 1.0
+
+green = square("Green nodes", (0, 1, 0))
+tree = bpy.data.node_groups.new("Shift", "GeometryNodeTree")
+for side in ("INPUT", "OUTPUT"):
+    tree.interface.new_socket(name="Geometry", in_out=side, socket_type="NodeSocketGeometry")
+move = tree.nodes.new("GeometryNodeTransform")
+move.inputs["Translation"].default_value = (-1.5, 0, 0)
+tree.links.new(tree.nodes.new("NodeGroupInput").outputs[0], move.inputs["Geometry"])
+tree.links.new(move.outputs["Geometry"], tree.nodes.new("NodeGroupOutput").inputs[0])
+green.modifiers.new("Translate", "NODES").node_group = tree
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "rolled camera.blend"))
+
+nodes = green.data.materials[0].node_tree
+noise = nodes.nodes.new("ShaderNodeTexNoise")
+noise.name = "Unsupported 4D"
+noise.noise_dimensions = "4D"
+emit = next(n for n in nodes.nodes if n.type == "EMISSION")
+nodes.links.new(noise.outputs["Color"], emit.inputs["Color"])
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "unsupported.blend"))

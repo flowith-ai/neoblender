@@ -572,6 +572,21 @@ inline uint lamp_kind(constant LampData &l){
     return uint(l.center.w);
 #endif
 }
+// New project captures pack spot cutoff and blend in the unused point
+// axes. Use the identical angular weight on direct draws and lamp hits.
+inline bool point_lamp(uint kind){
+#ifdef NB_SPOT_CONES
+    return kind==1u || kind==5u;
+#else
+    return kind==1u;
+#endif
+}
+#ifdef NB_SPOT_CONES
+inline float cone_weight(constant LampData &l,float3 dir){
+    float delta=dot(-dir,l.z.xyz)-l.x.x;
+    return l.x.y>0.f?smoothstep(0.f,l.x.y,delta):float(delta>0.f);
+}
+#endif
 inline float light_importance(constant LampData &l,float3 p,uint receiver){
 #if NB_SURFACE_PROPOSAL
     // The low 24 bits encode direction. Preserve the lobe restriction in
@@ -594,7 +609,7 @@ inline float light_importance(constant LampData &l,float3 p,uint receiver){
     float3 d=l.center.xyz-p;
     float r2=dot(d,d);
     if((kind==0u||kind==4u)&&dot(d,l.z.xyz)>0.f)return 0.f;
-    float area=kind==1u?l.x.w*l.x.w:l.x.w*l.y.w;
+    float area=point_lamp(kind)?l.x.w*l.x.w:l.x.w*l.y.w;
 #if NB_LAMP_RANGE && defined(NB_CLAMP_LAMPS)
     // For a decreasing range profile, bound the radiance using the
     // closest point on the rectangle (also bounds an inscribed ellipse).
@@ -606,7 +621,7 @@ inline float light_importance(constant LampData &l,float3 p,uint receiver){
         power*=lamp_range(l,length(closest));
     }
 #endif
-    float factor=kind==1u?.25f:max(.03f,dot(-d,l.z.xyz)*rsqrt(max(r2,1.e-12f)));
+    float factor=point_lamp(kind)?.25f:max(.03f,dot(-d,l.z.xyz)*rsqrt(max(r2,1.e-12f)));
     if(receiver){
         float inv=rsqrt(max(1.e-10f,r2));
         float c=dot(receiver_dir(receiver),d)*inv;
@@ -938,7 +953,7 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
         }else{
             float3 delta=l.center.xyz-p;
             float3 x=l.x.xyz,y=l.y.xyz;
-            if(kind==1u){
+            if(point_lamp(kind)){
                 make_frame(safe_normalize(delta),x,y);
                 float2 xy=polar(u.yz)*l.x.w;
                 float distance=length(delta);
@@ -967,6 +982,9 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
                 delta+=offset;
             }
             v.dist=length(delta);v.dir=delta/max(1.e-9f,v.dist);
+#ifdef NB_SPOT_CONES
+            if(kind==5u)v.le*=cone_weight(l,v.dir);
+#endif
 #if NB_LAMP_RANGE
             v.le*=lamp_range(l,v.dist);
 #endif
@@ -1061,15 +1079,18 @@ inline float3 lamp_hits(thread const SceneBuffers &b,uint count,float total,floa
             jac=c*c*c;
             scale=PI_F*jac;
         }else{
-            float3 normal=kind==1u?-safe_normalize(center):l.z.xyz;
+            float3 normal=point_lamp(kind)?-safe_normalize(center):l.z.xyz;
             float cosine=dot(normal,-dir);
             if(cosine<=0.f)continue;
             float t=dot(-center,normal)/cosine;
             if(t<=start||t>=end)continue;
             float3 pos=t*dir-center;
-            if(kind==1u){
+            if(point_lamp(kind)){
                 if(dot(pos,pos)>l.x.w*l.x.w||l.x.w<=0.f)continue;
                 area=PI_F*l.x.w*l.x.w;scale=.25f;
+#ifdef NB_SPOT_CONES
+                if(kind==5u)scale*=cone_weight(l,dir);
+#endif
             }else{
                 float2 xy=float2(dot(pos,l.x.xyz)/l.x.w,dot(pos,l.y.xyz)/l.y.w);
                 if(kind==4u?dot(xy,xy)>.25f:any(abs(xy)>.5f))continue;

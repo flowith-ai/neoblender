@@ -271,9 +271,20 @@ fn homogeneous(m: &Value) -> bool {
     })
 }
 
+// One 32-byte corner record per triangle vertex. The source stream
+// and its Metal allocation must each fit. BLAS partitions have their own
+// independent build limits in build_budget::Meshes.
+const MAX_STREAM_BYTES: usize = 3 << 30;
+
+fn stream_fits(count: u32, stride: u32, device_limit: usize) -> bool {
+    (count as usize)
+        .checked_mul(stride as usize)
+        .is_some_and(|n| n <= device_limit.min(MAX_STREAM_BYTES))
+}
+
 fn read_stream(d: &Device, dir: &Path, name: &str, count: u32, stride: u32) -> Result<Buffer> {
     let n = count as usize * stride as usize;
-    if n > 3 << 30 {
+    if !stream_fits(count, stride, d.maxBufferLength()) {
         return Err(format!("invalid stream {name}"));
     }
     let mut file: Box<dyn Read> = match File::open(dir.join(name)) {
@@ -673,6 +684,9 @@ fn wave_rows(w: u32, h: u32, lanes: u32, expensive: bool) -> u32 {
 /// archive by arbitrary scene sizes. Position, color and power stay dynamic.
 fn lamp_defines(lamps: &[[[f32; 4]; 6]]) -> String {
     let mut code = String::new();
+    if lamps.iter().any(|l| l[0][3] == 5.) {
+        code.push_str("#define NB_SPOT_CONES 1\n");
+    }
     if lamps.iter().any(|l| l[4][3] >= 64.) {
         code.push_str("#define NB_LAMP_POLICY 1\n");
     }
@@ -941,7 +955,7 @@ fn render_inner<'scope>(
         || spec.assets.is_empty()
         || spec.assets.len() > 32768
         || spec.lamps.len() > 4096
-        || c.corners > 60000000
+        || !stream_fits(c.corners, 32, d.maxBufferLength())
         || c.points > 44000000
         || c.placements > 2000000
         || c.placements == 0
@@ -2910,6 +2924,23 @@ mod beckmann_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_corner_streams_respect_device_and_stream_limits() {
+        assert!(stream_fits(84_268_380, 32, MAX_STREAM_BYTES));
+        assert!(!stream_fits(84_268_380, 32, 2 << 30));
+        assert!(!stream_fits(100_663_297, 32, usize::MAX));
+        assert!(!stream_fits(u32::MAX, 32, usize::MAX));
+    }
+
+    #[test]
+    fn spot_cones_are_specific_to_new_captures() {
+        let mut lamp = [[0.; 4]; 6];
+        lamp[0][3] = 3.;
+        assert!(!lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
+        lamp[0][3] = 5.;
+        assert!(lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
+    }
 
     #[test]
     fn shadow_terminator_offset_is_per_mesh_and_keeps_curve_indices() {

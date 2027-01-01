@@ -8,8 +8,13 @@ job = json.loads(sys.argv[sys.argv.index("--") + 1])
 out = Path(job["out"])
 sc = bpy.context.scene
 r = sc.render
-r.resolution_x = round(job["height"] * r.resolution_x / r.resolution_y)
-r.resolution_y = job["height"]
+if job.get("project"):
+    from project_capture import dimensions
+
+    r.resolution_x, r.resolution_y = dimensions(r, job.get("height"))
+else:
+    r.resolution_x = round(job["height"] * r.resolution_x / r.resolution_y)
+    r.resolution_y = job["height"]
 r.resolution_percentage = 100
 r.use_border = r.use_sequencer = r.use_compositing = r.film_transparent = False
 r.dither_intensity = 0
