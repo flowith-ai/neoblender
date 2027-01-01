@@ -183,6 +183,11 @@ def configure(req):
     fixed = apply(scene, req, notes, post)
     import fragments
 
+    if not strict:
+        import pencil
+
+        if pencil.prepare(scene, layer, notes):
+            post["stroke_geometry"] = True
     fragments.prepare(req, scene, notes)
     world_medium = make_world_medium(scene)
 
@@ -316,10 +321,10 @@ def place_domain(index, placement, o, matrix):
 
 
 def check_object(obj):
-    require(
-        obj.type in ("CAMERA", "EMPTY", "ARMATURE", "LATTICE", "LIGHT_PROBE", "SPEAKER"),
-        f"{obj.name_full}: unsupported {obj.type}",
-    )
+    if obj.type not in ("CAMERA", "EMPTY", "ARMATURE", "LATTICE", "LIGHT_PROBE", "SPEAKER"):
+        label = f"{obj.name_full}: unsupported {obj.type}"
+        require(not strict, label)
+        notes.add(f"{label} geometry, object omitted")
 
 
 def material_slot(mat):

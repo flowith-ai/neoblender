@@ -424,6 +424,7 @@ impl Program {
                 Some("from_hue") if instanced => (50, 3),
                 Some("white4") if instanced => (51, 2),
                 Some("voronoi4") if instanced => (52, 4),
+                Some("raycast") if instanced => (53, 3),
                 _ => return Err("unknown node operation".into()),
             };
             let packed = op[0] == "image8";
@@ -459,6 +460,7 @@ impl Program {
                 43 => mode == 0 && payload == 11,
                 44 | 49..=51 => mode <= 1 && payload == 0,
                 48 | 52 => mode <= 3 && payload == 0,
+                53 => mode < 16 && payload == 0,
                 45 => matches!(mode, 0..=2 | 4..=6) && payload == 0,
                 46 => mode <= 3 && payload == 0,
                 47 => mode == 0 && payload == 0,
@@ -603,7 +605,7 @@ impl Program {
             medium: leaves
                 .iter()
                 .any(|l| l[0].as_u64().is_some_and(|v| (11..=13).contains(&v))),
-            queries: ops.iter().any(|op| op[0] == "occlusion"),
+            queries: ops.iter().any(|op| op[0] == "occlusion" || op[0] == "raycast"),
         })
     }
 }

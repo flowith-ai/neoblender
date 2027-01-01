@@ -3,7 +3,15 @@
 
 fn category(note: &str) -> (u8, &'static str) {
     for (index, (kind, markers)) in [
-        ("Compositor", &["skipping compositor", "empty mask", "Cryptomatte"][..]),
+        (
+            "Compositor",
+            &[
+                "skipping compositor",
+                "empty mask",
+                "Cryptomatte",
+                "missing layer binding",
+            ][..],
+        ),
         (
             "Scene",
             &[
@@ -33,6 +41,7 @@ fn category(note: &str) -> (u8, &'static str) {
                 "invalid components",
                 "missing material slot",
                 "using evaluated mesh",
+                "Grease Pencil",
                 "no free rest",
             ],
         ),

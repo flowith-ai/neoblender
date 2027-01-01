@@ -45,6 +45,10 @@ def sources(tree):
                         pending.extend(
                             (s, (*groups, node)) for s in end.inputs if s.identifier == out.identifier
                         )
+            elif node.type == "GROUP_INPUT" and not groups:
+                # Newer saved compositors may take Combined through the
+                # top-level interface instead of a Render Layers node.
+                yield node, out
             elif node.type == "GROUP_INPUT" and groups:
                 pending.extend((s, groups[:-1]) for s in groups[-1].inputs if s.identifier == out.identifier)
             else:
@@ -71,6 +75,12 @@ def matte_key(node):
     return node.id_data.name_full, node.name
 
 
+def layer_input(scene, node):
+    if node.type == "R_LAYERS" and node.layer:
+        return node.layer
+    return next((v.name for v in scene.view_layers if v.use), scene.view_layers[0].name)
+
+
 def plan(scene, notes, strict=False):
     tree = scene.compositing_node_group
     r = scene.render
@@ -85,8 +95,16 @@ def plan(scene, notes, strict=False):
         other = getattr(node, "scene", None)
         if other and other != scene:
             problems.add(f"{node.name} uses scene {other.name}")
-        if node.type == "R_LAYERS":
-            name = node.layer
+        if node.type in {"R_LAYERS", "GROUP_INPUT"}:
+            name = layer_input(scene, node)
+            if node.type == "R_LAYERS" and not node.layer:
+                message = (
+                    f"{prefix} / {node.name}: missing layer binding, Blender supplies transparent black. "
+                    "Use --no-compositor to see the camera film"
+                )
+                if strict:
+                    raise ValueError(message)
+                notes.add(message)
             if socket.name not in SUPPORTED:
                 problems.add(f"{node.name}.{socket.name}")
             layers.setdefault(name, set()).add(socket.name)
@@ -177,10 +195,21 @@ def compose(scene, layer, images, width, height, path: Path):
                 group.nodes.remove(node)
     for group in list(trees(tree)):
         for node in list(group.nodes):
-            if node.type == "R_LAYERS":
+            if node.type in {"R_LAYERS", "GROUP_INPUT"}:
                 for pin in links.get(node, ()):
-                    replace(group, node.outputs[pin], source(group, images[(node.layer, pin)]))
-                group.nodes.remove(node)
+                    if node.type == "R_LAYERS" and not node.layer:
+                        import numpy as np
+
+                        film = bpy.data.images.new(
+                            "Unbound layer", width=width, height=height, alpha=True, float_buffer=True
+                        )
+                        film.pixels.foreach_set(np.zeros(width * height * 4, dtype=np.float32))
+                        film.update()
+                    else:
+                        film = images[layer_input(scene, node), pin]
+                    replace(group, node.outputs[pin], source(group, film))
+                if node.type == "R_LAYERS":
+                    group.nodes.remove(node)
 
     class Film(bpy.types.RenderEngine):
         bl_idname = "NEOBLENDER_COMBINED"

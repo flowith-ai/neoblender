@@ -401,6 +401,12 @@ class Compiler:
             return self.emit("tangent", mode=1 + enum(n.axis, "X Y Z"))
         if t == "WIREFRAME":
             return self.emit("wire", [get(0)], int(n.use_pixel_size))
+        if self.project and t == "MATERIAL_RAYCAST":
+            output = enum(out.name.replace(" ", ""), "IsHit HitDistance HitNormal HitPosition")
+            position = get("Position") if n.inputs["Position"].is_linked else self.coord("Position", shift)
+            direction = get("Direction") if n.inputs["Direction"].is_linked else self.coord("Normal", shift)
+            mode = output | (4 if n.only_local else 0) | (8 if n.inputs["Position"].is_linked else 0)
+            return self.emit("raycast", [position, direction, get("Length")], mode)
         if t in ("AMBIENT_OCCLUSION", "BEVEL"):
             require(self.project or not any(op[0] == "occlusion" for op in self.ops), "multiple geometric queries")
             bevel = t == "BEVEL"
@@ -563,7 +569,7 @@ class Compiler:
         if t == "VECT_MATH":
             mode = enum(
                 n.operation,
-                "ADD SUBTRACT MULTIPLY DIVIDE MULTIPLY_ADD CROSS_PRODUCT PROJECT REFLECT DOT_PRODUCT DISTANCE LENGTH SCALE NORMALIZE ABSOLUTE MINIMUM MAXIMUM FLOOR CEIL FRACTION MODULO SNAP SINE COSINE TANGENT WRAP FACEFORWARD REFRACT",
+                "ADD SUBTRACT MULTIPLY DIVIDE MULTIPLY_ADD CROSS_PRODUCT PROJECT REFLECT DOT_PRODUCT DISTANCE LENGTH SCALE NORMALIZE ABSOLUTE MINIMUM MAXIMUM FLOOR CEIL FRACTION MODULO SNAP SINE COSINE TANGENT WRAP FACEFORWARD REFRACT POWER",
             )
             return self.emit("vector", [get(i) for i in range(4)], mode)
         if t in ("MIX_RGB", "MIX"):
@@ -1059,6 +1065,12 @@ class Compiler:
             ),
             None,
         )
+        if self.project:
+            seen = set()
+            while disp and disp.type == "REROUTE" and disp.inputs[0].is_linked:
+                require(disp not in seen, f"{disp.name}: cyclic displacement")
+                seen.add(disp)
+                disp = disp.inputs[0].links[0].from_node
         if not disp and not self.instanced:
             fixed = self.lower_fixed()
             if fixed is not None:

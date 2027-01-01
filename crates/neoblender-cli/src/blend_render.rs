@@ -125,6 +125,7 @@ mod metal {
         "neoblender_bridge/blend_render/displacement_values.py",
         "neoblender_bridge/blend_render/surfaces.py",
         "neoblender_bridge/blend_render/fragments.py",
+        "neoblender_bridge/blend_render/pencil.py",
         "neoblender_bridge/blend_render/fallback_camera.py",
         "neoblender_bridge/blend_render/generated_coords.py",
         "neoblender_bridge/blend_render/light_range.py",

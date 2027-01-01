@@ -144,6 +144,8 @@ inline float3 node_vec(uint op, float3 a, float3 b, float3 c, float f) {
         return select(a - (b - c) * floor(node_div3(a - c, b - c)), c, b == c);
     case 25:
         return faceforward(a, b, c);
+    case 27:
+        return float3(node_math(5u,a.x,b.x,0.f),node_math(5u,a.y,b.y,0.f),node_math(5u,a.z,b.z,0.f));
     default:
         return refract(a, node_unit(b), f);
     }

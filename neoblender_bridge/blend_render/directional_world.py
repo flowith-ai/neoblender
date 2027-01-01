@@ -76,6 +76,37 @@ class WorldGraph:
         if t == "LIGHT_PATH" and output.name == "Is Camera Ray":
             self.separate = True
             return float(self.primary)
+        if t == "REROUTE":
+            return read(0)
+        if t == "MATH":
+            a, b = read(0), read(1)
+            if node.operation == "ADD":
+                v = a + b
+            elif node.operation == "MULTIPLY":
+                v = a * b
+            elif node.operation == "SUBTRACT":
+                v = a - b
+            elif node.operation == "MULTIPLY_ADD":
+                v = a * b + read(2)
+            elif node.operation == "MAXIMUM":
+                v = np.maximum(a, b)
+            elif node.operation == "MINIMUM":
+                v = np.minimum(a, b)
+            elif node.operation == "ABSOLUTE":
+                v = np.abs(a)
+            elif node.operation == "DIVIDE":
+                v = np.divide(
+                    a, b, where=np.asarray(b) != 0, out=np.zeros(np.broadcast(a, b).shape, np.float32)
+                )
+            else:
+                raise Unsupported(f"{label}: unsupported operation {node.operation}")
+            return np.clip(v, 0, 1) if node.use_clamp else v
+        if t == "BRIGHTCONTRAST":
+            gain = np.asarray(read(2))[..., None]
+            return np.maximum(0, read(0) * (1 + gain) + np.asarray(read(1))[..., None] - 0.5 * gain)
+        if t == "GAMMA":
+            rgb, gamma = read(0), np.asarray(read(1))[..., None]
+            return np.where(rgb > 0, np.maximum(rgb, 0) ** gamma, np.where(gamma == 0, 1, rgb))
         if t == "VALUE":
             return output.default_value
         if t == "RGB":
@@ -94,10 +125,10 @@ class WorldGraph:
             return read(0) + read(1)
         if t == "BACKGROUND":
             return read(0) * np.asarray(read(1))[..., None]
-        if t == "MIX_SHADER" or (t == "MIX" and node.data_type == "RGBA"):
-            f = factor(0) if t == "MIX_SHADER" or node.clamp_factor else np.asarray(read(0))[..., None]
+        if t in {"MIX_SHADER", "MIX_RGB"} or (t == "MIX" and node.data_type == "RGBA"):
+            f = factor(0) if t != "MIX" or node.clamp_factor else np.asarray(read(0))[..., None]
             mode = "MIX" if t == "MIX_SHADER" else node.blend_type
-            a, b = (1, 2) if t == "MIX_SHADER" else (6, 7)
+            a, b = (6, 7) if t == "MIX" else (1, 2)
             if mode == "MIX" and f.size == 1 and float(f.item()) in (0, 1):
                 value = read(b if f.item() else a)
             else:
@@ -106,21 +137,52 @@ class WorldGraph:
                     right = left * right
                 elif mode == "DIFFERENCE":
                     right = np.abs(left - right)
+                elif mode == "ADD":
+                    right = left + right
+                elif mode == "SUBTRACT":
+                    right = left - right
+                elif mode == "OVERLAY":
+                    right = np.where(left < 0.5, 2 * left * right, 1 - 2 * (1 - left) * (1 - right))
+                elif mode == "SCREEN":
+                    right = 1 - (1 - left) * (1 - right)
+                elif mode == "LIGHTEN":
+                    right = np.maximum(left, right)
                 elif mode == "DARKEN":
                     right = np.minimum(left, right)
                 elif mode != "MIX":
                     raise Unsupported(f"{label}: unsupported color mix {mode}")
                 value = left * (1 - f) + right * f
-            return np.clip(value, 0, 1) if t == "MIX" and node.clamp_result else value
+            clamp = (t == "MIX" and node.clamp_result) or (t == "MIX_RGB" and node.use_clamp)
+            return np.clip(value, 0, 1) if clamp else value
         if t == "SEPXYZ":
             return read(0)[..., "XYZ".index(output.name)]
         if t == "COMBXYZ":
             return np.stack(np.broadcast_arrays(read(0), read(1), read(2)), axis=-1)
         if t == "VECT_MATH":
+            if node.operation == "ADD":
+                return read(0) + read(1)
+            if node.operation == "SUBTRACT":
+                return read(0) - read(1)
+            if node.operation == "MULTIPLY":
+                return read(0) * read(1)
+            if node.operation == "MULTIPLY_ADD":
+                return read(0) * read(1) + read(2)
+            if node.operation == "SCALE":
+                return read(0) * np.asarray(read("Scale"))[..., None]
+            if node.operation == "NORMALIZE":
+                return unit(read(0))
             if node.operation == "DOT_PRODUCT":
                 return (read(0) * read(1)).sum(axis=-1)
             if node.operation == "LENGTH":
                 return np.linalg.norm(read(0), axis=-1)
+        if t == "TEX_WHITE_NOISE":
+            # The resampled map cannot reproduce per-camera-sample white
+            # noise. Preserve the mean offset and all following operations.
+            import fragments
+
+            require(not fragments.strict, f"{label}: stochastic world input")
+            self.issues.add(f"{label}: using mean white noise, background grain and edge softness may differ")
+            return np.full(3, 0.5, np.float32) if output.name == "Color" else np.float32(0.5)
         if t == "NEW_GEOMETRY" and output.name == "Incoming":
             return -self.direction
         if (
@@ -147,6 +209,10 @@ class WorldGraph:
         if t == "VALTORGB" and output.name == "Color":
             return ramp_color(node.color_ramp, read(0))
         if t == "TEX_COORD" and not node.object and not node.from_instancer:
+            if output.name == "Camera":
+                if self.check_only:
+                    return self.direction
+                return (self.direction @ self.camera[0]) * np.array([1, 1, -1], np.float32)
             if output.name == "Window":
                 if self.primary:
                     self.screen = self.separate = True
@@ -160,13 +226,36 @@ class WorldGraph:
                 return window(self.direction, self.camera)
             if output.name in {"Object", "Generated"}:
                 return self.direction
-        if t == "MAPPING" and node.vector_type in {"POINT", "VECTOR"}:
+        if t == "MAPPING" and node.vector_type in {"POINT", "VECTOR", "TEXTURE"}:
             from mathutils import Euler
 
             require(not node.inputs[2].is_linked, f"{label}: linked world rotation")
             matrix = np.asarray(Euler(node.inputs[2].default_value).to_matrix(), np.float32)
+            if node.vector_type == "TEXTURE":
+                scaled = (read(0) - read(1)) @ matrix
+                scale = read(3)
+                return np.divide(
+                    scaled,
+                    scale,
+                    where=scale != 0,
+                    out=np.zeros(np.broadcast(scaled, scale).shape, np.float32),
+                )
             loc = read(1) if node.vector_type == "POINT" else 0
             return (read(0) * read(3)) @ matrix.T + loc
+        if (
+            t == "TEX_NOISE"
+            and output.type == "VALUE"
+            and node.noise_dimensions == "3D"
+            and node.noise_type == "FBM"
+        ):
+            from displacement_values import noise
+
+            controls = ("Scale", "Detail", "Roughness", "Lacunarity", "Distortion")
+            require(not any(node.inputs[k].is_linked for k in controls), f"{label}: linked noise controls")
+            points = read(0) if node.inputs[0].is_linked else self.direction
+            return noise(points.reshape(-1, 3), *(read(k) for k in controls), node.normalize).reshape(
+                points.shape[:-1]
+            )
         if t == "TEX_SKY":
             direction = unit(read(0)) if node.inputs[0].is_linked else self.direction
             if node.sky_type not in {
@@ -204,7 +293,15 @@ class WorldGraph:
             if self.check_only:
                 return direction
             if node.image not in self.images:
-                self.images[node.image] = read_image(node.image)
+                if not all(node.image.size):
+                    import fragments
+
+                    issue = f"{label}: missing world image {node.image.name}"
+                    require(not fragments.strict, issue)
+                    self.issues.add(f"{issue}, using Cycles missing-texture magenta")
+                    self.images[node.image] = np.array([[[1, 0, 1]]], dtype=np.float32)
+                else:
+                    self.images[node.image] = read_image(node.image)
             u = 0.5 - np.arctan2(direction[..., 1], direction[..., 0]) / math.tau
             v = 0.5 + np.arcsin(np.clip(direction[..., 2], -1, 1)) / math.pi
             if node.projection == "MIRROR_BALL":
@@ -232,6 +329,14 @@ class WorldGraph:
             x = np.clip(v[..., 0], 0, 1)
             if node.gradient_type == "QUADRATIC_SPHERE":
                 f = np.maximum(1 - np.linalg.norm(v, axis=-1), 0) ** 2
+            elif node.gradient_type == "SPHERICAL":
+                f = np.maximum(1 - np.linalg.norm(v, axis=-1), 0)
+            elif node.gradient_type == "QUADRATIC":
+                f = x * x
+            elif node.gradient_type == "DIAGONAL":
+                f = np.clip((v[..., 0] + v[..., 1]) * 0.5, 0, 1)
+            elif node.gradient_type == "RADIAL":
+                f = np.arctan2(v[..., 1], v[..., 0]) / math.tau + 0.5
             elif node.gradient_type == "EASING":
                 f = x * x * (3 - 2 * x)
             elif node.gradient_type == "LINEAR":

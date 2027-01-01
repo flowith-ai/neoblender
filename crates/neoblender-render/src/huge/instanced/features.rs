@@ -33,7 +33,7 @@ impl Features {
             .any(|op| op[0] == "channel_data" && op[1].as_u64().is_some_and(|mode| matches!(mode % 8, 5 | 6)));
         self.hosek |= ops.iter().any(|op| op[0] == "hosek_sky");
         self.bump |= ops.iter().any(|op| op[0] == "bump");
-        self.queries |= ops.iter().any(|op| op[0] == "occlusion");
+        self.queries |= ops.iter().any(|op| op[0] == "occlusion" || op[0] == "raycast");
         let literal = |i: &Value| -> Option<f32> {
             let op = &ops[i.as_u64()? as usize];
             (op[0] == "constant")
