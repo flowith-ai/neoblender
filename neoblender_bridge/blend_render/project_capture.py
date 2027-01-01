@@ -96,6 +96,7 @@ def configure(req):
     require(not r.use_multiview, f"{current_object}: multiview is unsupported")
     check_camera(scene.camera)
     post["saved_engine"] = r.engine
+    post["film_exposure"] = scene.cycles.film_exposure
     if r.engine.startswith("BLENDER_EEVEE"):
         notes.add(
             f"{scene.name}: saved with EEVEE, rendering with NeoBlender ray tracing, lighting and effects may differ"

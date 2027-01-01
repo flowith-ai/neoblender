@@ -249,9 +249,11 @@ fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
     let info = reader.next_frame(&mut bytes).unwrap();
     assert_eq!((info.width, info.height), (192, 144));
     let pixel = |x: usize, y: usize| &bytes[4 * (192 * y + x)..4 * (192 * y + x + 1)];
-    // Is Camera Ray is red. The green light illuminates the receiver.
+    // 0.125 linear red at 2x film exposure encodes to sRGB 137.
+    // The green indirect world is visible only on the diffuse receiver.
+    assert_eq!(details["film_exposure"], 2.0);
     let background = pixel(11, 12);
-    assert!(background[0] > 85 && background[0] < 110 && background[1] == 0 && background[2] == 0);
+    assert!((135..=139).contains(&background[0]) && background[1] == 0 && background[2] == 0);
     let green: usize = (66..78)
         .flat_map(|y| (18..30).map(move |x| (x, y)))
         .map(|(x, y)| usize::from(pixel(x, y)[1]))

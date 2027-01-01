@@ -16,6 +16,7 @@ scene.render.motion_blur_shutter = 1
 scene.render.motion_blur_position = "CENTER"
 scene.view_settings.view_transform = "Standard"
 scene.cycles.use_denoising = False
+scene.cycles.film_exposure = 2.0
 scene.world = bpy.data.worlds.new("Split")
 scene.world.use_nodes = True
 world = scene.world.node_tree
