@@ -49,9 +49,13 @@ for name in ("metal_pt.metal", "huge/base.metal", "cuda/nb_device.h"):
     body = code.split("bool env_sample(", 1)[1].split("h = ", 1)[1].split(";", 1)[1]
     fragment = body.split("// Invert the Mapping rotation", 1)[0]
     if name.endswith("nb_device.h"):
+        # Keep the original alias assertions inside the scope that owns
+        # idx and k. Exercise the ordered path's actual search separately.
+        fragment = fragment.split("} else {", 1)[1].split("j = k / w;", 1)[0].rstrip()
         # CUDA matches the CPU's two 24-bit draws. Encode the same target cell
         # and threshold as the axis/coin test, including buckets beyond 2^24.
         fragment = r"""
+    float fx;
     const uint target = uint(u2 * h) * w + uint(u1 * w);
     const double bits = ((double(target) + coin) / double(w * h)) * 0x1p24;
     u1 = float(std::floor(bits) * 0x1p-24);
@@ -62,6 +66,26 @@ for name in ("metal_pt.metal", "huge/base.metal", "cuda/nb_device.h"):
     assert(std::abs(fx - expected) < 3e-6f);
 """
     test = CHECK.replace("/* sampler */", fragment)
+    if name.endswith("nb_device.h"):
+        invert = code[code.index("NB_INLINE uint32_t env_invert("):code.index("NB_INLINE bool env_sample(")]
+        test = test.replace("/* portal */", """
+#define NB_INLINE inline
+struct uint2 { uint x, y; };
+""" + invert).replace("/* check_portal */", """
+    // Nine texels, three coarse intervals. Exercise dark bins and
+    // boundaries with both a repeated endpoint and a very narrow bin.
+    const double cdf[] = {0., .125, .25, .25, .5, .500001, .625, .75, 1.};
+    const uint2 guide[] = {{0, 5}, {4, 8}, {7, 9}};
+    for (uint i = 0; i < 65536u; ++i) {
+        const float u = float(i) / 65536.f;
+        float f;
+        uint index = env_invert(cdf, guide, 3, u, f);
+        uint expected = uint(std::upper_bound(cdf, cdf + 9, u) - cdf);
+        assert(index == expected);
+        double l = index ? cdf[index - 1] : 0.;
+        assert(f == float((u - l) / (cdf[index] - l)));
+    }
+""")
     if name.endswith(".metal"):
         portal = next(line for line in code.splitlines() if "float coin = u.w < mass" in line)
         test = test.replace("/* portal */", """
