@@ -11,10 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bench" / "huge" / 
 try:
     from atmosphere import SkyAtmosphere, hosek
     from directional_world import directions, hue_sat, repeat_image
-    from displacement_values import cells
+    from displacement_values import cells, texture
     from generated_coords import island_colors, object_random
     from lamp_texture import jitter4, smooth_distance
     from light_links import Receivers
+    from light_range import area_spread
     from shutter import schedule
 finally:
     sys.path.pop(0)
@@ -66,6 +67,25 @@ class ExposureTests(unittest.TestCase):
             self.assertLessEqual(len(plan), 32)
             self.assertAlmostEqual(sum(s["samples"] * s["offset"] for s in plan), 0.0)
             self.assertTrue(all(s["samples"] >= 1 and -0.5 < s["offset"] < 0.5 for s in plan))
+
+    def test_area_grid_preserves_total_power(self):
+        self.assertEqual(area_spread(np.pi), (0, 0, 0))
+        self.assertEqual(area_spread(0), (0, 0, -1))
+        for half in (0.0001, 0.2, 0.8, 1.5):
+            slope, gain, marker = area_spread(2 * half)
+            self.assertLess(marker, 0)
+            theta = (np.arange(1000) + 0.5) * (half / 1000)
+            power = (slope - np.tan(theta)) * gain * np.sin(2 * theta)
+            self.assertAlmostEqual(float(half * power.mean()), 1, places=5)
+
+    def test_reversed_displacement_range(self):
+        node = SimpleNamespace(
+            name="range", type="MAP_RANGE", data_type="FLOAT", interpolation_type="SMOOTHSTEP", clamp=True
+        )
+        values = [np.array([[x]], dtype=float) for x in (0.75, 1, 0, -1, 3)]
+        self.assertAlmostEqual(texture(node, None, values.__getitem__, None).item(), -0.375)
+        values[1] = values[2]
+        self.assertEqual(texture(node, None, values.__getitem__, None).item(), 0)
 
     def test_displacement_cell_distance(self):
         sites = np.array([[0, 0, 0], [0.75, 0.25, 1], [-1.75, 2.25, 3]], np.float32)

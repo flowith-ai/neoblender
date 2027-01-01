@@ -791,10 +791,8 @@ def lamp(o, m):
                 [*other.normalized(), y],
                 [*-m.col[2].xyz.normalized(), float(light.use_shadow)],
                 [*rgb.tolist(), mask],
-                [
-                    # Cycles does not use EEVEE per-lobe gains. Reuse the
-                    # first lane for this lamp’s receiver collection bit.
-                    project.receivers.lamp(o) if project and project.receivers.groups else light.diffuse_factor,
+                project.lamp_weights(o) if project else [
+                    light.diffuse_factor,
                     light.specular_factor,
                     light.transmission_factor,
                     light.volume_factor,

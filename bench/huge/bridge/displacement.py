@@ -10,7 +10,7 @@ def image(n, uv, normals):
         im and im.source in ("FILE", "GENERATED") and n.projection in ("FLAT", "BOX"),
         "displacement projection",
     )
-    require(n.interpolation in ("Linear", "Closest"), "displacement filtering")
+    require(n.interpolation in ("Linear", "Closest", "Cubic", "Smart"), f"{n.name}: displacement filtering")
     w, h = im.size
     require(0 < w * h <= 4096**2, "missing or oversized displacement image")
     a = np.empty((h, w, 4), np.float32)
@@ -32,6 +32,18 @@ def image(n, uv, normals):
             indices = np.floor(xy).astype(int)
             x, y = indices.T
             dx, dy = (j[:, None] for j in (xy - indices).T)
+            if n.interpolation in ("Cubic", "Smart"):
+                # Separable cubic B-spline, on the stored texels before sRGB decoding.
+                def spline(t):
+                    u = 1 - t
+                    return u**3 / 6, (4 - 6*t**2 + 3*t**3) / 6, (4 - 6*u**2 + 3*u**3) / 6, t**3 / 6
+
+                wx, wy = spline(dx), spline(dy)
+                value = np.zeros((len(x), 4), dtype=np.float64)
+                for j in range(4):
+                    for i in range(4):
+                        value += texel(x + i - 1, y + j - 1) * wx[i] * wy[j]
+                return value
             v = (texel(x, y) * (1 - dx) + texel(x + 1, y) * dx) * (1 - dy) + (
                 texel(x, y + 1) * (1 - dx) + texel(x + 1, y + 1) * dx
             ) * dy

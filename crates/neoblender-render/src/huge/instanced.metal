@@ -931,7 +931,16 @@ inline float direct_limit(float limit, thread const SampledLamp &lamp){
     return limit;
 #endif
 }
-#ifdef NB_CLAMP_LAMPS
+#ifdef NB_PROJECT_CAPTURE
+inline float area_grid(constant LampData &l,float3 dir){
+    if(l.weights.w>=0.f)return 1.f;
+    float c=saturate(dot(-dir,l.z.xyz));
+    if(c==0.f)return 0.f;
+    float slope=sqrt(max(0.f,1.f-c*c))/c;
+    return max(0.f,(l.weights.y-slope)*l.weights.z);
+}
+#endif
+#if defined(NB_CLAMP_LAMPS) || defined(NB_TREE_RECTANGLES)
 // Integrate z/r^3 over the rectangle. For a fixed x the marginal
 // antiderivative is asin(h*b1)-asin(h*b0), h=x/hypot(x,z).
 // Invert that difference, then the conditional CDF y/sqrt(x^2+y^2+z^2).
@@ -1084,7 +1093,23 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
                 float2 xy=kind==4u?polar(u.yz)*.5f:u.yz-.5f;
                 float3 offset=x*(xy.x*l.x.w)+y*(xy.y*l.y.w);
                 float area=l.x.w*l.y.w*(kind==4u?.25f*PI_F:1.f);
-#ifdef NB_CLAMP_LAMPS
+#ifdef NB_PROJECT_CAPTURE
+                // At zero spread only the orthogonal projection contributes.
+                // Its discrete direction has no continuous MIS competitor.
+                if(l.weights.w<0.f && l.weights.y==0.f){
+                    float2 uv=float2(dot(delta,x)/l.x.w,dot(delta,y)/l.y.w);
+                    v.dir=-l.z.xyz;
+                    v.dist=dot(delta,v.dir);
+                    bool inside=kind==4u?dot(uv,uv)<=.25f:all(abs(uv)<=.5f);
+                    v.le*=inside && v.dist>0.f ? 1.f/area : 0.f;
+#if NB_LAMP_RANGE
+                    v.le*=lamp_range(l,v.dist);
+#endif
+                    v.misPdf=INFINITY;
+                    return v;
+                }
+#endif
+#if defined(NB_CLAMP_LAMPS) || defined(NB_TREE_RECTANGLES)
                 float omega=kind==0u?rectangle_solid_angle(l,delta,u.yz,offset):0.f;
                 if(omega>0.f){
                     v.le*=INV_PI_F*(omega/area);
@@ -1101,6 +1126,9 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
                 delta+=offset;
             }
             v.dist=length(delta);v.dir=delta/max(1.e-9f,v.dist);
+#ifdef NB_PROJECT_CAPTURE
+            v.le*=area_grid(l,v.dir);
+#endif
 #ifdef NB_SPOT_CONES
             if(kind==5u)v.le*=cone_weight(l,v.dir);
 #endif
@@ -1231,8 +1259,16 @@ inline float3 lamp_hits(thread const SceneBuffers &b,uint count,float total,floa
         float omega=kind==0u?rectangle_solid_angle(l,center,float2(-1.f),unused):0.f;
         float other=b.cam[13].y/(float(count)*(omega>0.f?omega:area*jac));
 #else
-        float other=reference_lamp(l.z.w>0.f,spatialMis,uint(l.power.w))?restricted_probability(count)/(area*jac):
-                    light_importance(l,p,receiver)/(total*area*jac);
+        float measure=area*jac;
+#ifdef NB_TREE_RECTANGLES
+        if(kind==0u){
+            float3 unused=0;
+            float omega=rectangle_solid_angle(l,center,float2(-1.f),unused);
+            if(omega>0.f)measure=omega;
+        }
+#endif
+        float other=reference_lamp(l.z.w>0.f,spatialMis,uint(l.power.w))?restricted_probability(count)/measure:
+                    light_importance(l,p,receiver)/(total*measure);
 #endif
 #ifdef NB_CLAMP_LAMPS
         // One surface bounce separates this hit from the direct draw.
@@ -1244,6 +1280,9 @@ inline float3 lamp_hits(thread const SceneBuffers &b,uint count,float total,floa
         // Each intersected lamp writes a separate film contribution.
         // A second emitter must not consume the first one's clamp budget.
         float3 le=l.power.xyz*(scale*INV_PI_F*weight/area);
+#ifdef NB_PROJECT_CAPTURE
+        le*=area_grid(l,dir);
+#endif
 #if NB_LAMP_MAP
         le*=lamp_color(b,l,dir);
 #endif

@@ -962,6 +962,9 @@ fn render_inner<'scope>(
             "#define NB_PROJECT_CAPTURE 1\n#define NB_CONTACT_BASE {WALK_WORDS}u\n"
         ));
     }
+    if spec.project && spec.light_tree && spec.lamps.iter().any(|l| l[0][3] == 0.) {
+        debug.push_str("#define NB_TREE_RECTANGLES 1\n");
+    }
     if let Some(id) = spec.camera_medium {
         if !spec.project || id >= spec.stats.placements as usize {
             return Err("invalid camera medium placement".into());

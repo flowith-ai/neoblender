@@ -15,7 +15,7 @@ from generated_coords import (
     volume_coordinates,
 )
 from light_links import Receivers
-from light_range import emission_profile, lamp_flags, light_strength
+from light_range import area_spread, emission_profile, lamp_flags, light_strength
 from node_graph import require
 from preflight import check_camera
 from world import constant, radiance
@@ -357,6 +357,18 @@ def lamp_power(o, em, rgb, folder):
             else:
                 rgb *= constant(color) * strength
         return rgb, profile
+
+
+def lamp_weights(o):
+    light = o.data
+    # Cycles ignores the EEVEE gains. Reuse this row for receiver sets
+    # and the angular transmission of an area light's grid.
+    receiver = receivers.lamp(o) if receivers.groups else 0
+    if light.type == "AREA":
+        if 0 < light.spread < 0.1:
+            notes.add(f"{o.name_full} / {light.name_full} / Spread: narrow cone may need more light samples")
+        return [receiver, *area_spread(light.spread)]
+    return [receiver, 0, 0, 0]
 
 
 def record_light(o, mask, profile):
