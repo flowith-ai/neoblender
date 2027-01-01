@@ -1,8 +1,13 @@
 //! Animation review is isolated from delivery rendering. Stream each pose
 //! once, using the same image for the movie, contact sheet and pulse test.
 mod checks;
+mod contacts;
+mod depth;
 mod geometry;
+mod input;
+mod report;
 mod sheet;
+mod subject;
 
 use base64::Engine;
 use checks::{Findings, Flicker, Motion};
@@ -22,6 +27,7 @@ struct Options {
     subject: Option<String>,
     allow: Vec<(String, String)>,
     no_cache: bool,
+    physical_units: bool,
 }
 
 impl Options {
@@ -82,7 +88,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("Unknown preview option {flag}")),
         }
     }
-    let mut scene = crate::check::load_scene(input, None)?;
+    let (mut scene, physical_units) = input::load(input)?;
+    opts.physical_units = physical_units;
     neoblender_render::pathtracer::playblast::bind_images(&mut scene, Path::new(input))?;
     let result = review(&scene, Some(Path::new(input)), opts)?;
     if crate::json_mode() {
@@ -102,6 +109,7 @@ pub(super) fn mcp(scene: &Scene, args: &Value) -> Result<Vec<Value>, String> {
     };
     let mut opts = Options {
         accurate: flag(args, "accurate", false)?,
+        physical_units: scene.units != neoblender_ir::Units::Meters,
         out: text("out")?.map(PathBuf::from),
         width: number(args, "width")?,
         height: number(args, "height")?,
@@ -144,13 +152,13 @@ fn review(scene: &Scene, input: Option<&Path>, opts: Options) -> Result<ResultSe
     if timeline.end_frame < timeline.start_frame || !(1.0..=120.0).contains(&timeline.fps) {
         return Err("Preview needs an ordered timeline at 1–120 fps".into());
     }
-    let geo = Geometry::new(scene);
+    let geo = Geometry::new(scene, size.1);
     if let Some(id) = &opts.subject {
         if !geo.has_subject(id) {
             return Err(format!("No camera-visible mesh under subject '{id}'"));
         }
     }
-    let mut subject = opts.subject.clone();
+    let mut subject = subject::Subjects::new(opts.subject.clone());
     let mode = if opts.accurate { "accurate" } else { "fast" };
     let quality = if opts.accurate {
         Quality::Accurate
@@ -188,7 +196,7 @@ fn review(scene: &Scene, input: Option<&Path>, opts: Options) -> Result<ResultSe
         let lens = Lens::at(scene, pose, size.0 as f64 / size.1 as f64);
         let img = clip.frame(pose, i);
         let start = std::time::Instant::now();
-        motion.inspect(pose, lens, &mut issues);
+        motion.inspect(pose, lens, &geo, &mut issues);
         geo.inspect(scene, pose, lens, &mut subject, &opts.allow, &mut issues)?;
         let tiles = flicker.pulses(&img);
         if !tiles.is_empty() {
@@ -217,41 +225,17 @@ fn review(scene: &Scene, input: Option<&Path>, opts: Options) -> Result<ResultSe
     let png = sheet.image.encode_png();
     std::fs::write(&png_path, &png).map_err(|e| format!("write {}: {e}", png_path.display()))?;
     crate::artifact(&png_path, "png", json!({"frames":sheet.frames}));
-    issues.list.sort_by_key(|f| f.frame);
-    let mut summary = format!(
-        "{mode} preview: {} ({count} frames, {} rendered, {} cached, {} held)\nSheet: {}\nChecks: {}\nSubject: {} ({})",
-        out.display(),
-        clip.counts.rendered,
-        clip.counts.cached,
-        clip.counts.held,
-        png_path.display(),
-        report_path.display(),
-        subject.as_deref().unwrap_or("none"),
-        if opts.subject.is_some() {
-            "explicit"
-        } else {
-            "automatic"
-        }
-    );
-    if issues.list.is_empty() {
-        summary.push_str("\nNo warnings from the sampled checks.");
-    }
-    for issue in &issues.list {
-        let end = if issue.frame == issue.end_frame {
-            String::new()
-        } else {
-            format!("-{}", issue.end_frame)
-        };
-        let other = issue.other.as_ref().map(|s| format!(" / {s}")).unwrap_or_default();
-        summary.push_str(&format!(
-            "\nF{}{} {} {}{}: {}",
-            issue.frame, end, issue.kind, issue.object, other, issue.detail
-        ));
-    }
+    let mm = opts.physical_units.then(|| scene.units.to_meters_scale() * 1000.);
+    let start = std::time::Instant::now();
+    issues.finish(timeline.start_frame, mm);
+    let summary = report::summary(&issues, &out, &png_path, &report_path);
+    check_time += start.elapsed();
     let report = json!({"schema":"neoblender-preview-v1","mode":mode,"movie":out,"sheet":png_path,"report":report_path,
         "width":size.0,"height":size.1,"samples":quality.samples(),"frames":count,"fps":timeline.fps,"sheet_frames":sheet.frames,
         "cache_enabled":clip.caching(),"counts":clip.counts,"check_ms":check_time.as_secs_f64()*1000.,
-        "subject":subject,"auto_subject":opts.subject.is_none(),"allow_contact":opts.allow,"issues":issues.list});
+        "subject":subject.current(),"subjects":subject.spans,"auto_subject":opts.subject.is_none(),"allow_contact":opts.allow,
+        "issues":issues.list,"issue_count":issues.list.len(),"assemblies":issues.assemblies,"assembly_count":issues.assemblies.len(),
+        "subpixel_contacts":issues.subpixel,"mm_per_unit":mm});
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report).unwrap())
         .map_err(|e| format!("write {}: {e}", report_path.display()))?;
     crate::artifact(&report_path, "json", json!({"issues":issues.list.len()}));

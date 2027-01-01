@@ -263,7 +263,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "nb_render",
-            "description": "Animation first: preview (MP4, timed sheet, checks). Relight edits a capture.",
+            "description": "Start animation with preview (MP4, timed sheet, ranked checks, peak depths). Relight edits a capture.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

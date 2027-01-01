@@ -59,17 +59,18 @@ fn animate(s: &mut Scene, id: &str, channel: AnimChannel, value: [f64; 3]) {
 }
 
 fn inspect(s: &Scene, allow: &[(String, String)]) -> Findings {
-    let geo = Geometry::new(s);
+    let geo = Geometry::new(s, 300);
     let mut motion = Motion::new(s);
     let mut issues = Findings::default();
-    let mut subject = Some("hero".to_string());
+    let mut subject = subject::Subjects::new(Some("hero".to_string()));
     let mut sampler = neoblender_kernel::FrameSampler::new(s);
     for i in 10..=14 {
         let pose = sampler.sample(i as f64);
         let lens = Lens::at(s, pose, 1.);
-        motion.inspect(pose, lens, &mut issues);
+        motion.inspect(pose, lens, &geo, &mut issues);
         geo.inspect(s, pose, lens, &mut subject, allow, &mut issues).unwrap();
     }
+    issues.finish(s.timeline.start_frame, Some(s.units.to_meters_scale() * 1000.));
     issues
 }
 
@@ -202,4 +203,217 @@ fn an_off_camera_speed_change_is_quiet() {
     s.objects.get_mut("tile").unwrap().transform.translation[0] = 12.;
     animate(&mut s, "tile", AnimChannel::Translation, [30., 0., 0.]);
     assert!(inspect(&s, &[]).list.is_empty());
+}
+
+fn record(book: &mut Findings, frame: u32, a: &str, b: &str, distance: f64) {
+    fn part(id: &str) -> contacts::Part<'_> {
+        contacts::Part {
+            id,
+            group: id,
+            moving: true,
+            subpixel: false,
+        }
+    }
+    book.contacts.record(
+        frame,
+        part(a),
+        part(b),
+        depth::Depth {
+            distance,
+            thickness: 1.,
+            direction: -neoblender_ir::Vec3::X,
+            method: depth::Method::SeparatingAxes,
+        },
+    );
+}
+
+#[test]
+fn interrupted_pairs_keep_both_ranges_and_rank_cross_group_impacts_first() {
+    let mut f = Findings::default();
+    record(&mut f, 11, "rack1.pin3", "rack1.pin4", 0.8);
+    record(&mut f, 12, "rack1.pin3", "rack2.pin3", 0.1);
+    record(&mut f, 13, "rack1.pin3", "rack2.pin3", 0.2);
+    record(&mut f, 13, "rack2.pin3", "rack3.pin3", 0.3);
+    record(&mut f, 17, "rack1.pin3", "rack2.pin3", 0.4);
+    record(&mut f, 11, "rack1.pin4", "rack2.pin3", 0.09);
+    f.finish(10, Some(10.));
+    let rows = json!(f.list);
+    assert_eq!(f.list.len(), 3);
+    assert_eq!(rows[0]["pair_count"], 2);
+    assert_eq!(rows[0]["object"], "rack1.pin3");
+    assert_eq!(rows[0]["other"], "rack2.pin3");
+    assert_eq!(rows[0]["peak_frame"], 17);
+    assert_eq!(rows[0]["depth_mm"], 4.);
+    assert_eq!(rows[0]["pairs"][0]["ranges"], json!([[12, 13], [17, 17]]));
+    assert_eq!(rows[1]["staggered"], true);
+    assert_eq!(rows[2]["across_groups"], false);
+}
+
+#[test]
+fn opening_fit_and_release_are_quiet_but_pressing_deeper_is_not() {
+    let mut f = Findings::default();
+    record(&mut f, 10, "cover", "rim", 0.25);
+    record(&mut f, 11, "cover", "rim", 0.26);
+    record(&mut f, 16, "cover", "rim", 0.23);
+    record(&mut f, 10, "plunger", "stop", 0.1);
+    record(&mut f, 15, "plunger", "stop", 0.25);
+    f.finish(10, None);
+    assert_eq!(f.assemblies.len(), 1);
+    assert_eq!(f.assemblies[0].ranges, [[10, 11], [16, 16]]);
+    assert_eq!(f.list.len(), 1);
+    assert_eq!(f.list[0].frame, 15);
+    assert!(f.list[0].detail.contains("25.0%"));
+    assert!(f.list[0].detail.contains("X -25.00%"));
+    assert!(!f.list[0].detail.contains("mm"));
+    assert!(json!(f.list)[0]["depth_mm"].is_null());
+}
+
+#[test]
+fn assembly_summary_is_last_and_the_budget_never_truncates_json() {
+    let path = Path::new("demo");
+    let mut f = Findings::default();
+    record(&mut f, 4, "axle", "housing", 0.1);
+    f.finish(4, None);
+    let empty = report::describe(&f, path, path, path, true);
+    assert!(empty.starts_with("没发现问题"));
+    assert!(empty.lines().last().unwrap().starts_with("另有 1 处装配重合"));
+    for id in ["north", "east", "south", "west", "center", "top", "bottom"] {
+        f.add(8, "occluded", id, Some("curtain"), "blocked");
+    }
+    let summary = report::describe(&f, path, path, path, false);
+    assert!(summary.starts_with("7 issues to review (4 more in JSON)"));
+    assert_eq!(summary.lines().count(), 5);
+    assert_eq!(json!(f.list).as_array().unwrap().len(), 7);
+}
+
+#[test]
+fn rotated_and_nested_boxes_use_exit_distance_and_correct_world_sign() {
+    use neoblender_ir::{Mat4, Quat, Vec3};
+    let mesh = neoblender_kernel::make_box(1., 1., 1.);
+    let a = depth::Solid::new(&mesh, Mat4::IDENTITY);
+    let rotated = Mat4::from_trs(Vec3::X, Quat::from_euler_xyz_deg([0., 0., 45.]), Vec3::new(1., 1., 1.));
+    let b = depth::Solid::new(&mesh, rotated);
+    let d = a.separation(&b);
+    assert!(d.method == depth::Method::SeparatingAxes);
+    assert!((d.distance - (0.5_f64.sqrt() - 0.5)).abs() < 1e-9);
+    assert!(d.direction.dot(-Vec3::X) > 0.9999);
+    let outer = depth::Solid::new(&neoblender_kernel::make_box(4., 4., 4.), Mat4::IDENTITY);
+    assert_eq!(a.separation(&outer).distance, 2.5);
+}
+
+fn follow(s: &Scene, fixed: Option<&str>) -> (subject::Subjects, Findings) {
+    let g = Geometry::new(s, 300);
+    let mut people = subject::Subjects::new(fixed.map(str::to_owned));
+    let mut f = Findings::default();
+    let mut frames = neoblender_kernel::FrameSampler::new(s);
+    for i in s.timeline.start_frame..=s.timeline.end_frame {
+        let pose = frames.sample(i as f64);
+        g.inspect(s, pose, Lens::at(s, pose, 1.), &mut people, &[], &mut f)
+            .unwrap();
+    }
+    f.finish(s.timeline.start_frame, Some(1000.));
+    (people, f)
+}
+
+#[test]
+fn steady_aim_keeps_an_obscured_or_departing_subject() {
+    let mut s = fixture();
+    animate(&mut s, "hero", AnimChannel::Translation, [9., 0., 0.]);
+    assert!(follow(&s, None)
+        .1
+        .list
+        .iter()
+        .any(|v| v.kind == "out_of_frame" && v.frame == 12));
+    let mut s = fixture();
+    animate(&mut s, "tile", AnimChannel::Translation, [0., -2., 0.]);
+    assert!(follow(&s, None)
+        .1
+        .list
+        .iter()
+        .any(|v| v.kind == "occluded" && v.frame == 12));
+}
+
+#[test]
+fn sustained_aim_handoff_follows_the_new_subject_and_manual_pin_wins() {
+    let mut s = fixture();
+    animate(&mut s, "eye", AnimChannel::CameraTarget, [0.; 3]);
+    for (key, x) in s.animations[0].keyframes.iter_mut().zip([0., 0., 2., 2., 2.]) {
+        key.value = [x, 0., 0.];
+    }
+    let (subjects, _) = follow(&s, None);
+    assert_eq!(subjects.spans.len(), 2);
+    assert_eq!(subjects.spans[0].end_frame, 11);
+    assert_eq!(subjects.spans[1].frame, 12);
+    assert_eq!(subjects.current(), Some("tile"));
+    assert_eq!(follow(&s, Some("hero")).0.current(), Some("hero"));
+}
+
+#[test]
+fn rack_focus_must_persist_beyond_one_bad_key() {
+    let mut s = fixture();
+    s.objects.get_mut("hero").unwrap().transform.translation = [-0.6, 0., 0.];
+    s.objects.get_mut("tile").unwrap().transform.translation = [0.6, 3., 0.];
+    let c = &mut s.cameras[0];
+    c.target = [0., 1.5, 0.];
+    c.dof_fstop = Some(0.25);
+    c.dof_focus_dist = Some(4.5);
+    animate(&mut s, "eye", AnimChannel::CameraFocus, [0.; 3]);
+    for (key, x) in s.animations[0].keyframes.iter_mut().zip([4.5, 4.5, 7.5, 4.5, 4.5]) {
+        key.value = [x, 0., 0.];
+    }
+    let (subjects, f) = follow(&s, None);
+    assert_eq!(subjects.spans.len(), 1);
+    assert!(f
+        .list
+        .iter()
+        .any(|v| v.kind == "focus" && v.frame == 12 && v.end_frame == 12));
+    for key in &mut s.animations[0].keyframes[3..] {
+        key.value[0] = 7.5;
+    }
+    let (subjects, f) = follow(&s, None);
+    assert_eq!(subjects.current(), Some("tile"));
+    assert_eq!(subjects.spans[1].frame, 12);
+    assert!(f.list.is_empty(), "{}", json!(f.list));
+}
+
+#[test]
+fn first_interval_of_a_fast_dolly_is_not_automatically_a_jump() {
+    let mut s = fixture();
+    animate(&mut s, "eye", AnimChannel::CameraPos, [0.; 3]);
+    for (key, y) in s.animations[0].keyframes.iter_mut().zip([-5., -10., -15., -20., -25.]) {
+        key.value = [0., y, 0.];
+    }
+    assert!(inspect(&s, &[]).list.is_empty());
+    s.animations[0].keyframes[2].value = [0., -5., 0.];
+    assert!(inspect(&s, &[])
+        .list
+        .iter()
+        .any(|v| v.kind == "camera_jump" && v.frame == 11));
+}
+
+#[test]
+fn a_jump_owns_its_speed_symptoms_but_not_a_separate_motion_fault() {
+    let mut f = Findings::default();
+    f.add(23, "camera_jump", "cam", None, "jump");
+    for frame in [23, 25] {
+        f.add(frame, "speed_change", "cam", None, "speed");
+    }
+    f.add(23, "speed_change", "cart", None, "speed");
+    f.finish(20, None);
+    assert_eq!(f.list.len(), 2);
+    assert_eq!(f.list[1].object, "cart");
+    assert_eq!(f.list[0].related[0].ranges, [[23, 23], [25, 25]]);
+}
+
+#[test]
+fn suggest_moving_the_animated_part_in_converted_units() {
+    let mut s = fixture();
+    s.units = neoblender_ir::Units::Centimeters;
+    animate(&mut s, "tile", AnimChannel::Translation, [0.75, 0., 0.]);
+    let f = inspect(&s, &[]);
+    let g = f.list[0].contact.as_ref().unwrap();
+    assert_eq!(g.peak.depth_mm, Some(2.5));
+    assert_eq!(g.peak.move_object, "tile");
+    assert_eq!(g.peak.direction, [1., 0., 0.]);
+    assert_eq!(g.peak.thickness_percent, 25.);
 }

@@ -1985,9 +1985,10 @@ fn print_usage() {
 
 USAGE:
   neoblender preview <scene.json | script.nb> [--accurate] [--out shot.mp4] [--json]
-                           Animation first step: full denoised clip, timed sheet and frame checks.
+                           First animation step. Full clip, timed sheet and ranked checks.
+                           Open *.checks.json for all pairs, peak frames, moves and assemblies.
     --aspect 4:5           Match delivery framing (default 16:9), or set -W and -H in pixels
-    --subject ID           Track this object and its children (default: first central hit)
+    --subject ID           Pin this object and its children. Auto follows camera aim and focus.
     --allow-contact A:B    Intentional pair, repeatable, trailing * matches a prefix
     --no-cache             Skip the local frame cache. Requires FFmpeg for both modes.
   neoblender relight <capture.exr> --out <out.png> [--gains <json>] [--look <view>] [--exposure <stops>]

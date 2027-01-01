@@ -130,3 +130,44 @@ fn mcp_returns_a_report_and_inline_sheet_for_the_active_scene() {
     assert!(dir.join("watch.mp4").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn default_text_and_sidecar_distinguish_modeling_and_physical_units() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("nb-preview-units-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let script = r#"
+# units("m") in a comment must not give this model a real scale.
+base = box(1,1,1)
+slide = box(1,1,1) | move(1.2,0,0)
+cam("cam",pos=(0,-5,0),target=(0,0,0))
+timeline(fps=24,frames=4)
+anim(slide,0..4,move=(-0.5,0,0),ease="linear")
+"#;
+    for (unit, mm) in [("", false), ("units(\"cm\")", true)] {
+        fs::write(dir.join("test.nb"), format!("{unit}\n{script}")).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_neoblender"))
+            .current_dir(&dir)
+            .env("NB_CACHE_DIR", dir.join("cache"))
+            .env("NB_DEVICE", "cpu")
+            .env("NB_DISABLE_METAL", "1")
+            .env("NB_DENOISER", "atrous")
+            .env("NEOBLENDER_DAEMON", "0")
+            .env("LC_ALL", "C")
+            .args(["preview", "test.nb", "-W", "64", "-H", "48"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(run.stdout).unwrap();
+        assert!(run.status.success(), "{} {text}", String::from_utf8_lossy(&run.stderr));
+        assert!(text.starts_with("1 issue to review"), "{text}");
+        assert!(text.contains(if mm { " mm" } else { "%" }), "{text}");
+        let report: Value = serde_json::from_slice(&fs::read(dir.join("test.fast.checks.json")).unwrap()).unwrap();
+        let pair = &report["issues"][0]["pairs"][0];
+        assert_eq!(pair["depth_mm"].is_number(), mm);
+        assert_eq!(pair["move_object"], "slide");
+        assert_eq!(pair["peak_frame"], 4);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

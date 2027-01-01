@@ -13,7 +13,7 @@ Run `neoblender preview shot.nb` after the first motion edit. Native scene JSON
 works too. FFmpeg must be on PATH. Match the delivery aspect, e.g.
 
 ```bash
-neoblender preview shot.json --aspect 4:5 --subject ball --allow-contact 'tile*:tile*' --json
+neoblender preview shot.json --aspect 4:5 --subject ball --allow-contact 'row1.*:row1.*' --json
 neoblender preview shot.json --aspect 4:5 --accurate --subject ball --out light.mp4
 ```
 
@@ -22,16 +22,18 @@ Watch the MP4, inspect the timed PNG and read the frame ranges in
 `shot.fast.mp4`, `shot.fast.sheet.png`, `shot.fast.checks.json` (or
 `shot.accurate.*`). With MCP, first build the scene with `nb_eval`.
 Call `nb_render` with `mode: "preview"` for paths, checks and an inline sheet.
-Set `accurate: true`, `subject: "ball"`, `allow_contact: ["tile*:tile*"]`
+Set `accurate: true`, `subject: "ball"`, `allow_contact: ["row1.*:row1.*"]`
 and `width` / `height` as needed.
 
 - The fast and accurate modes path trace every frame at 8 and 16 samples with
   denoising, fixed sample positions and no shutter blur. The long edge is 300 or
   480 px, default aspect 16:9. To override, pass both `-W` and `-H` (even, 8–1024).
   Use the second pass to judge lighting, glass and focus. CPU fallback can be slow.
-- A subject ID includes its children. Check the automatic pick (a central first-frame hit)
-  and set it explicitly for a reveal, rack focus or ensemble. Repeat `--allow-contact A:B`
-  for intentional intersections. Quote trailing prefix wildcards in the shell.
+- Inspect ranked `issues` first. Read `pairs` for intervals, peak depth and world-space
+  moves. Opening fits are folded into `assemblies`. Check `subjects` for automatic
+  handoffs as aim or focus changes. Pin a subject and its children with `--subject ID`.
+  Repeat `--allow-contact A:B` for intentional contacts. Restrict wildcards to one
+  row or assembly so collisions with other groups remain visible.
 - These are review hints. Mesh probes can miss thin or between-frame intersections.
   Visibility uses rays through the subject, and focus estimates blur at visible hits.
   Smooth cuts, fast highlights and intentional exits may trigger warnings.

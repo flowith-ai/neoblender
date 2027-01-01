@@ -1,4 +1,5 @@
 //! Temporal checks run at the source frame rate, including cache hits.
+use super::contacts::{Contacts, Group, Pair};
 use neoblender_ir::{EvaluatedFrame, Mat4, Scene, Vec3};
 use neoblender_render::{pathtracer::playblast::Lens, ImageBuffer};
 use std::collections::{BTreeSet, HashMap};
@@ -11,11 +12,20 @@ pub(super) struct Finding {
     pub object: String,
     pub other: Option<String>,
     pub detail: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<[u32; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<Finding>,
+    #[serde(flatten)]
+    pub contact: Option<Group>,
 }
 
 #[derive(Default)]
 pub(super) struct Findings {
     pub list: Vec<Finding>,
+    pub contacts: Contacts,
+    pub assemblies: Vec<Pair>,
+    pub subpixel: Vec<Pair>,
     last: HashMap<(&'static str, String, Option<String>), usize>,
 }
 
@@ -23,10 +33,14 @@ impl Findings {
     pub fn add(&mut self, frame: u32, kind: &'static str, object: &str, other: Option<&str>, detail: &str) {
         let key = (kind, object.to_owned(), other.map(str::to_owned));
         if let Some(&i) = self.last.get(&key) {
-            if frame <= self.list[i].end_frame.saturating_add(1) {
-                self.list[i].end_frame = frame;
-                return;
+            let hit = &mut self.list[i];
+            if frame <= hit.end_frame.saturating_add(1) {
+                hit.ranges.last_mut().unwrap()[1] = frame;
+            } else {
+                hit.ranges.push([frame, frame]);
             }
+            hit.end_frame = frame;
+            return;
         }
         self.last.insert(key.clone(), self.list.len());
         self.list.push(Finding {
@@ -36,7 +50,48 @@ impl Findings {
             object: key.1,
             other: key.2,
             detail: detail.to_owned(),
+            ranges: vec![[frame, frame]],
+            related: vec![],
+            contact: None,
         });
+    }
+
+    // A single bad camera key also changes the speed on the return
+    // interval. Keep all measurements without asking for two fixes.
+    pub fn attach_symptoms(&mut self) {
+        let mut primary: Vec<Finding> = vec![];
+        for hit in std::mem::take(&mut self.list) {
+            let related = |issue: &Finding| match hit.kind {
+                "speed_change" => {
+                    matches!(issue.kind, "camera_jump" | "camera_flip" | "out_of_frame")
+                        && issue.object == hit.object
+                        && hit.ranges.iter().all(|r| {
+                            issue
+                                .ranges
+                                .iter()
+                                .any(|span| span[0] <= r[0] && span[1].saturating_add(2) >= r[1])
+                        })
+                }
+                "flicker" if hit.frame == hit.end_frame => {
+                    (issue.kind == "occluded"
+                        && issue.other.as_ref() == Some(&hit.object)
+                        && issue.ranges.contains(&[hit.frame, hit.frame]))
+                        || issue.contact.as_ref().is_some_and(|g| {
+                            g.pairs.iter().any(|p| {
+                                (p.object == hit.object || p.other == hit.object)
+                                    && p.ranges.contains(&[hit.frame, hit.frame])
+                            })
+                        })
+                }
+                _ => false,
+            };
+            if let Some(event) = primary.iter_mut().find(|i| related(i)) {
+                event.related.push(hit);
+            } else {
+                primary.push(hit);
+            }
+        }
+        self.list = primary;
     }
 }
 
@@ -71,6 +126,8 @@ pub(super) struct Motion<'a> {
     camera: String,
     last: Option<Lens>,
     speed: Option<f64>,
+    opening: Option<(u32, Vec3, f64)>,
+    end: u32,
     tracks: Vec<(&'a str, Track)>,
 }
 
@@ -86,6 +143,8 @@ impl<'a> Motion<'a> {
             camera: scene.active_camera().id,
             last: None,
             speed: None,
+            opening: None,
+            end: scene.timeline.end_frame,
             tracks: tracked
                 .into_iter()
                 .map(|id| {
@@ -105,14 +164,34 @@ impl<'a> Motion<'a> {
         }
     }
 
-    pub fn inspect(&mut self, pose: &EvaluatedFrame, lens: Lens, issues: &mut Findings) {
+    pub fn inspect(
+        &mut self,
+        pose: &EvaluatedFrame,
+        lens: Lens,
+        geo: &super::geometry::Geometry,
+        issues: &mut Findings,
+    ) {
         let frame = pose.frame as u32;
         let distance = (Vec3::from_array(pose.camera_target) - lens.eye).length().max(1e-8);
         let span = 2. * distance * lens.half_height;
         if let Some(old) = self.last.replace(lens) {
             let angle = |a: Vec3, b: Vec3| a.dot(b).clamp(-1., 1.).acos();
             let turn = angle(old.forward, lens.forward).max(angle(old.up, lens.up));
-            let movement = (old.eye - lens.eye).length() / span;
+            let delta = lens.eye - old.eye;
+            let movement = delta.length() / span;
+            // The first interval has no speed baseline. A fast, steady
+            // dolly is only a jump if the next interval stalls or reverses.
+            if let Some((f, first, height)) = self.opening.take() {
+                if first.length() > 3. * delta.length() || first.dot(delta) < 0. {
+                    issues.add(
+                        f,
+                        "camera_jump",
+                        &self.camera,
+                        None,
+                        &format!("Opening shift of {height:.2} view heights stops or reverses"),
+                    );
+                }
+            }
             let zoom = (lens.half_height / old.half_height).ln().abs();
             if turn.to_degrees() > 100. {
                 issues.add(
@@ -124,7 +203,7 @@ impl<'a> Motion<'a> {
                 );
             } else if turn.to_degrees() > 32.
                 || zoom > 0.45
-                || (movement > 0.4 && self.speed.is_none_or(|s| movement > 3. * s))
+                || (movement > 0.4 && self.speed.map_or(frame == self.end, |s| movement > 3. * s))
             {
                 issues.add(
                     frame,
@@ -137,6 +216,8 @@ impl<'a> Motion<'a> {
                         zoom.exp()
                     ),
                 );
+            } else if movement > 0.4 && self.speed.is_none() {
+                self.opening = Some((frame, delta, movement));
             }
             speed(
                 &mut self.speed,
@@ -149,6 +230,11 @@ impl<'a> Motion<'a> {
         }
         for (id, t) in &mut self.tracks {
             let Some(&m) = pose.object_world.get(*id) else { continue };
+            if geo.scaled_away(id, pose, lens) {
+                t.last = None;
+                t.speed = None;
+                continue;
+            }
             if let Some(old) = t.last.replace(m) {
                 let center = m.transform_point(Vec3::ZERO);
                 // An off-screen pivot passing the camera plane can have

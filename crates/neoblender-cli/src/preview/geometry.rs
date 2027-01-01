@@ -1,6 +1,7 @@
 //! Probe actual meshes in object space. The broad phase only rejects pairs.
 //! A transparent surface can be a subject, but isn't an opaque blocker.
-use super::checks::Findings;
+use super::{checks::Findings, subject::Subjects};
+use super::{contacts::Part, depth::Solid};
 use neoblender_ir::{Aabb, EvaluatedFrame, Mat4, Ray, RayVisibility, Scene, TriMesh, Vec3};
 use neoblender_kernel::MeshBvh;
 use neoblender_render::pathtracer::playblast::Lens;
@@ -19,11 +20,12 @@ impl Shape<'_> {
     }
 }
 
-struct Object<'a> {
+pub(super) struct Object<'a> {
     id: &'a str,
     family: Vec<&'a str>,
-    group: &'a str,
-    moving: bool,
+    pub group: &'a str,
+    pub moving: bool,
+    scales: bool,
     skinned: bool,
     opaque: bool,
     mesh: usize,
@@ -32,17 +34,111 @@ struct Object<'a> {
 pub(super) struct Geometry<'a> {
     shapes: Vec<Shape<'a>>,
     objects: Vec<Object<'a>>,
+    height: u32,
+    scaled: HashMap<&'a str, Vec<&'a str>>,
 }
 
-struct Body<'a> {
-    object: &'a Object<'a>,
-    bounds: Aabb,
+pub(super) struct Body<'a> {
+    pub object: &'a Object<'a>,
+    pub bounds: Aabb,
     shape: &'a Shape<'a>,
     world: Mat4,
     inverse: OnceCell<Option<Mat4>>,
+    solid: OnceCell<Solid>,
+    supports: OnceCell<[Vec3; 6]>,
 }
 
 impl Body<'_> {
+    fn part(&self, lens: Lens, height: u32) -> Part<'_> {
+        let o = self.object;
+        let subpixel = o.scales && subpixel(self.bounds, lens, height);
+        Part {
+            id: o.id,
+            group: o.group,
+            moving: o.moving,
+            subpixel,
+        }
+    }
+
+    fn solid(&self) -> &Solid {
+        self.solid.get_or_init(|| Solid::new(&self.shape.mesh, self.world))
+    }
+
+    // For an oblique impact the overlap can sit entirely outside the
+    // central cross. Sample just inside the extremal vertex facing the
+    // other body on the shortest overlap axis. Cache the six vertices.
+    fn inset(&self, axis: usize, positive: bool, margin: f64) -> Vec3 {
+        let extremes = self.supports.get_or_init(|| {
+            let mut vertices = self
+                .shape
+                .mesh
+                .positions
+                .iter()
+                .map(|&p| self.world.transform_point(Vec3::from_array(p)));
+            let mut supports = [vertices.next().unwrap_or(self.bounds.center()); 6];
+            for p in vertices {
+                for k in 0..3 {
+                    if p.axis(k) < supports[k].axis(k) {
+                        supports[k] = p;
+                    }
+                    if p.axis(k) > supports[k + 3].axis(k) {
+                        supports[k + 3] = p;
+                    }
+                }
+            }
+            supports
+        });
+        let v = extremes[axis + if positive { 3 } else { 0 }];
+        v + (self.bounds.center() - v).normalized() * (2. * margin)
+    }
+    // A curved guide can wrap around a compact part. A global
+    // projection estimates the width of the whole bend. Try a tighter
+    // exit by clearing an enclosing sphere against the actual triangles.
+    fn sphere_exit(&self, other: &Body, limit: f64) -> Option<(f64, Vec3)> {
+        let center = self.bounds.center();
+        let radius = self.solid().radius(center);
+        if radius > self.bounds.size().min_elem() || other.inside(center, 0.) {
+            return None;
+        }
+        let mut at = center;
+        for _ in 0..4 {
+            let nearest = other.solid().closest(at, &other.shape.mesh)?;
+            let distance = (at - nearest).length();
+            if distance >= radius {
+                let shift = at - center;
+                if shift.length() > 0. && !other.inside(at, 0.) {
+                    return Some((shift.length(), shift.normalized()));
+                }
+                return None;
+            }
+            if distance <= 0. {
+                return None;
+            }
+            at = nearest + (at - nearest) * (radius * (1. + 1e-8) / distance);
+            if (at - center).length() >= limit {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn depth(&self, other: &Body) -> super::depth::Depth {
+        let mut d = self.solid().separation(other.solid());
+        if d.method != super::depth::Method::SeparatingAxes {
+            if let Some((length, n)) = self.sphere_exit(other, d.distance) {
+                d.method = super::depth::Method::SphereBound;
+                d.distance = length;
+                d.direction = n;
+            }
+            if let Some((length, n)) = other.sphere_exit(self, d.distance) {
+                d.method = super::depth::Method::SphereBound;
+                d.distance = length;
+                d.direction = -n;
+            }
+        }
+        d
+    }
+
     fn inverse(&self) -> Option<Mat4> {
         *self.inverse.get_or_init(|| self.world.inverse())
     }
@@ -90,7 +186,7 @@ impl Body<'_> {
 }
 
 fn penetration(a: &Body, b: &Body) -> bool {
-    let margin = 0.015 * a.bounds.size().min_elem().min(b.bounds.size().min_elem());
+    let margin = super::contacts::CLEARANCE * a.bounds.size().min_elem().min(b.bounds.size().min_elem());
     if margin <= 0. || a.bounds.signed_distance(&b.bounds) >= -2. * margin {
         return false;
     }
@@ -98,11 +194,23 @@ fn penetration(a: &Body, b: &Body) -> bool {
     let hi = a.bounds.max.min(b.bounds.max);
     let mid = (lo + hi) * 0.5;
     let delta = (hi - lo) * 0.35;
-    [Vec3::ZERO, Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
+    let overlap = |p| a.inside(p, margin) && b.inside(p, margin);
+    if [Vec3::ZERO, Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
         .into_iter()
-        .any(|offset| {
-            let p = mid + delta.mul_elem(offset);
-            a.inside(p, margin) && b.inside(p, margin)
+        .any(|v| overlap(mid + delta.mul_elem(v)))
+    {
+        return true;
+    }
+    // Also check the twelve edge midpoints of the inset volume.
+    let k = (0..3).min_by(|&i, &j| delta.axis(i).total_cmp(&delta.axis(j))).unwrap();
+    let positive = a.bounds.center().axis(k) < b.bounds.center().axis(k);
+    overlap(a.inset(k, positive, margin))
+        || overlap(b.inset(k, !positive, margin))
+        || [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate().any(|(axis, u)| {
+            let v = [Vec3::Y, Vec3::Z, Vec3::X][axis];
+            [u + v, u - v, v - u, -v - u]
+                .into_iter()
+                .any(|offset| overlap(mid + delta.mul_elem(offset)))
         })
 }
 
@@ -114,7 +222,14 @@ fn matches(pattern: &str, o: &Object) -> bool {
     })
 }
 
-fn collisions(parts: &mut [Body], allow: &[(String, String)], frame: u32, issues: &mut Findings) {
+fn collisions(
+    parts: &mut [Body],
+    lens: Lens,
+    height: u32,
+    allow: &[(String, String)],
+    frame: u32,
+    issues: &mut Findings,
+) {
     parts.sort_unstable_by(|a, b| a.bounds.min.x.total_cmp(&b.bounds.min.x));
     for (i, a) in parts.iter().enumerate() {
         for b in &parts[i + 1..] {
@@ -138,14 +253,10 @@ fn collisions(parts: &mut [Body], allow: &[(String, String)], frame: u32, issues
                 continue;
             }
             if penetration(a, b) {
-                let (x, y) = if oa.id < ob.id { (oa.id, ob.id) } else { (ob.id, oa.id) };
-                issues.add(
-                    frame,
-                    "penetration",
-                    x,
-                    Some(y),
-                    "Interior samples overlap beyond contact tolerance",
-                );
+                let (x, y) = if oa.id < ob.id { (a, b) } else { (b, a) };
+                issues
+                    .contacts
+                    .record(frame, x.part(lens, height), y.part(lens, height), x.depth(y));
             }
         }
     }
@@ -198,21 +309,59 @@ fn projected(b: Aabb, l: Lens) -> [f64; 4] {
     }
 }
 
-fn visibility(parts: &[Body], lens: Lens, subject: &str, frame: u32, issues: &mut Findings) {
+// Compare the whole projected box with a pixel. A thin but long object
+// remains eligible. Off-axis bounds can be larger than a centered sphere.
+fn subpixel(bounds: Aabb, lens: Lens, height: u32) -> bool {
+    let [l, b, r, t] = projected(bounds, lens);
+    l.is_finite() && (t - b).max((r - l) * lens.half_width / lens.half_height) * f64::from(height) < 2.
+}
+
+pub(super) const BLUR_LIMIT: f64 = 0.015;
+
+pub(super) enum Visibility {
+    Outside,
+    Blocked(String, usize),
+    Blurred(f64),
+    Clear,
+}
+
+impl Visibility {
+    pub fn report(self, issues: &mut Findings, frame: u32, id: &str) {
+        match self {
+            Self::Outside => issues.add(
+                frame,
+                "out_of_frame",
+                id,
+                None,
+                "Subject outside the camera frustum or absent",
+            ),
+            Self::Blocked(other, percent) => issues.add(
+                frame,
+                "occluded",
+                id,
+                Some(&other),
+                &format!("{percent}% of subject rays blocked"),
+            ),
+            Self::Blurred(percent) => issues.add(
+                frame,
+                "focus",
+                id,
+                None,
+                &format!("Even the sharpest sample blurs over {percent:.1}% of frame height"),
+            ),
+            Self::Clear => {}
+        }
+    }
+}
+
+pub(super) fn visibility(parts: &[Body], lens: Lens, subject: &str) -> Visibility {
     let belongs = |o: &Object| o.family.contains(&subject);
     let targets: Vec<_> = parts.iter().filter(|p| belongs(p.object)).collect();
     let bounds = targets.iter().fold(Aabb::EMPTY, |a, p| a.merge(&p.bounds));
     let [left, bottom, right, top] = projected(bounds, lens);
     let offscreen = || left > 1. || bottom > 1. || right < -1. || top < -1.;
     if targets.is_empty() || offscreen() {
-        issues.add(
-            frame,
-            "out_of_frame",
-            subject,
-            None,
-            "Subject outside the camera frustum or absent",
-        );
-        return;
+        return Visibility::Outside;
     }
     let mut hits = 0;
     let mut blockers = HashMap::<&str, usize>::new();
@@ -256,29 +405,22 @@ fn visibility(parts: &[Body], lens: Lens, subject: &str, frame: u32, issues: &mu
     }
     if hits > 0 && visible * 4 <= hits {
         let (id, _) = blockers.into_iter().max_by_key(|&(id, n)| (n, id)).unwrap();
-        issues.add(
-            frame,
-            "occluded",
-            subject,
-            Some(id),
-            &format!("{}% of subject rays blocked", (hits - visible) * 100 / hits),
-        );
-    } else if min_blur.is_finite() && min_blur > 0.015 {
-        issues.add(
-            frame,
-            "focus",
-            subject,
-            None,
-            &format!(
-                "Even the sharpest sample blurs over {:.1}% of frame height",
-                min_blur * 100.
-            ),
-        );
+        Visibility::Blocked(id.to_owned(), (hits - visible) * 100 / hits)
+    } else if min_blur.is_finite() && min_blur > BLUR_LIMIT {
+        Visibility::Blurred(min_blur * 100.)
+    } else {
+        Visibility::Clear
     }
 }
 
 impl<'a> Geometry<'a> {
-    pub fn new(scene: &'a Scene) -> Self {
+    pub fn new(scene: &'a Scene, height: u32) -> Self {
+        let scales: HashSet<_> = scene
+            .animations
+            .iter()
+            .filter(|t| matches!(t.channel, neoblender_ir::AnimChannel::Scale))
+            .map(|t| t.target_id.as_str())
+            .collect();
         let tracks: HashSet<_> = scene.animations.iter().map(|t| t.target_id.as_str()).collect();
         let mut shapes = vec![];
         let mut meshes = HashMap::new();
@@ -308,6 +450,7 @@ impl<'a> Geometry<'a> {
             objects.push(Object {
                 id,
                 group: group.unwrap_or(id),
+                scales: family.iter().any(|id| scales.contains(id)),
                 family,
                 skinned,
                 moving: group.is_some() || o.rig_attach.is_some() || !scene.constraints.is_empty(),
@@ -321,7 +464,30 @@ impl<'a> Geometry<'a> {
                 }),
             });
         }
-        Self { shapes, objects }
+        let mut scaled: HashMap<_, Vec<_>> = HashMap::new();
+        for o in &objects {
+            if scales.contains(o.group) {
+                scaled.entry(o.group).or_default().push(o.id);
+            }
+        }
+        Self {
+            scaled,
+            shapes,
+            objects,
+            height,
+        }
+    }
+
+    // A scale reveal starts a new motion history. Don't compare the
+    // visible object's speed with its parked subpixel pivot.
+    pub fn scaled_away(&self, id: &str, pose: &EvaluatedFrame, lens: Lens) -> bool {
+        self.scaled.get(id).is_some_and(|ids| {
+            ids.iter().all(|id| {
+                pose.object_aabb
+                    .get(*id)
+                    .is_some_and(|b| subpixel(*b, lens, self.height))
+            })
+        })
     }
 
     pub fn has_subject(&self, id: &str) -> bool {
@@ -360,6 +526,8 @@ impl<'a> Geometry<'a> {
                     shape,
                     world,
                     inverse: OnceCell::new(),
+                    solid: OnceCell::new(),
+                    supports: OnceCell::new(),
                 })
             })
             .collect();
@@ -391,31 +559,15 @@ impl<'a> Geometry<'a> {
         scene: &Scene,
         pose: &EvaluatedFrame,
         lens: Lens,
-        subject: &mut Option<String>,
+        subject: &mut Subjects,
         allow: &[(String, String)],
         issues: &mut Findings,
     ) -> Result<(), String> {
         let mut deformed = HashMap::new();
         let mut parts = self.bodies(scene, pose, &mut deformed)?;
-        if subject.is_none() {
-            let central = [(0., 0.), (-0.25, 0.), (0.25, 0.), (0., 0.25), (0., -0.25)]
-                .into_iter()
-                .find_map(|(x, y)| nearest(&parts, &ray(lens, x, y)).map(|(o, _)| o.group));
-            *subject = central
-                .or_else(|| {
-                    self.objects
-                        .iter()
-                        .find(|o| o.moving)
-                        .or(self.objects.first())
-                        .map(|o| o.group)
-                })
-                .map(str::to_owned);
-        }
+        subject.follow(&parts, lens, pose, scene.timeline.end_frame, issues);
         let frame = pose.frame as u32;
-        if let Some(id) = subject {
-            visibility(&parts, lens, id, frame, issues);
-        }
-        collisions(&mut parts, allow, frame, issues);
+        collisions(&mut parts, lens, self.height, allow, frame, issues);
         Ok(())
     }
 }
