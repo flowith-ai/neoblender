@@ -279,7 +279,7 @@ fn assembly_summary_is_last_and_the_budget_never_truncates_json() {
     assert!(empty.starts_with("没发现问题"));
     assert!(empty.lines().last().unwrap().starts_with("另有 1 处装配重合"));
     for id in ["north", "east", "south", "west", "center", "top", "bottom"] {
-        f.add(8, "occluded", id, Some("curtain"), "blocked");
+        f.add(8, id, Some("curtain"), report::Observation::Blocked(95));
     }
     let summary = report::describe(&f, path, path, path, false);
     assert!(summary.starts_with("7 issues to review (4 more in JSON)"));
@@ -395,11 +395,11 @@ fn first_interval_of_a_fast_dolly_is_not_automatically_a_jump() {
 #[test]
 fn a_jump_owns_its_speed_symptoms_but_not_a_separate_motion_fault() {
     let mut f = Findings::default();
-    f.add(23, "camera_jump", "cam", None, "jump");
+    f.add(23, "cam", None, report::Observation::Opening(1.5));
     for frame in [23, 25] {
-        f.add(frame, "speed_change", "cam", None, "speed");
+        f.add(frame, "cam", None, report::Observation::Speed(1., 0.));
     }
-    f.add(23, "speed_change", "cart", None, "speed");
+    f.add(23, "cart", None, report::Observation::Speed(0., 1.));
     f.finish(20, None);
     assert_eq!(f.list.len(), 2);
     assert_eq!(f.list[1].object, "cart");
@@ -445,4 +445,38 @@ fn an_open_shell_is_not_a_closed_hull() {
     s.meshes.get_mut("cube").unwrap().indices.pop();
     let solid = depth::Solid::new(&s.meshes["cube"], neoblender_ir::Mat4::IDENTITY);
     assert!(!solid.convex);
+}
+
+#[test]
+fn localized_observations_retain_measurements_without_changing_json() {
+    use report::Observation::*;
+    let path = Path::new("shot");
+    for (event, expected) in [
+        (Outside, "可见性"),
+        (Blocked(95), "95%"),
+        (Blur(3.25), "3.2%"),
+        (Speed(0.03, 0.5), "0.030 变为 0.500"),
+        (Opening(0.5), "0.50 个画面高度"),
+        (Flip(123.), "123.0°"),
+        (
+            Jump {
+                shift: 0.75,
+                degrees: 45.,
+                ratio: 1.25,
+            },
+            "转动 45.0°，变焦倍率 1.25",
+        ),
+        (Pulse(7), "有 7 个"),
+    ] {
+        let mut f = Findings::default();
+        let detail = event.detail(false);
+        f.add(10, "hero", None, event);
+        let localized = report::describe(&f, path, path, path, true);
+        assert!(localized.contains(expected), "{localized}");
+        assert!(!localized.contains(&detail));
+        assert!(report::describe(&f, path, path, path, false).contains(&detail));
+        let issue = json!(&f.list[0]);
+        assert_eq!(issue["detail"], detail);
+        assert!(issue.get("observation").is_none());
+    }
 }

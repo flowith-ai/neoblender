@@ -1,5 +1,6 @@
 //! Temporal checks run at the source frame rate, including cache hits.
 use super::contacts::{Contacts, Group, Pair};
+use super::report::Observation;
 use neoblender_ir::{EvaluatedFrame, Mat4, Scene, Vec3};
 use neoblender_render::{pathtracer::playblast::Lens, ImageBuffer};
 use std::collections::{BTreeSet, HashMap};
@@ -12,6 +13,8 @@ pub(super) struct Finding {
     pub object: String,
     pub other: Option<String>,
     pub detail: String,
+    #[serde(skip)]
+    pub observation: Option<Observation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ranges: Vec<[u32; 2]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -30,7 +33,8 @@ pub(super) struct Findings {
 }
 
 impl Findings {
-    pub fn add(&mut self, frame: u32, kind: &'static str, object: &str, other: Option<&str>, detail: &str) {
+    pub fn add(&mut self, frame: u32, object: &str, other: Option<&str>, event: Observation) {
+        let kind = event.kind();
         let key = (kind, object.to_owned(), other.map(str::to_owned));
         if let Some(&i) = self.last.get(&key) {
             let hit = &mut self.list[i];
@@ -49,7 +53,8 @@ impl Findings {
             kind,
             object: key.1,
             other: key.2,
-            detail: detail.to_owned(),
+            detail: event.detail(false),
+            observation: Some(event),
             ranges: vec![[frame, frame]],
             related: vec![],
             contact: None,
@@ -111,13 +116,7 @@ fn speed(previous: &mut Option<f64>, current: f64, scale: f64, frame: u32, id: &
         let low = old.min(current);
         // Ignore sub-pixel ease-in and settling near a hold.
         if high > 0.08 && high > 6. * low.max(0.01) {
-            issues.add(
-                frame,
-                "speed_change",
-                id,
-                None,
-                &format!("Motion per frame changed from {old:.3} to {current:.3} (relative to view)"),
-            );
+            issues.add(frame, id, None, Observation::Speed(old, current));
         }
     }
 }
@@ -183,38 +182,25 @@ impl<'a> Motion<'a> {
             // dolly is only a jump if the next interval stalls or reverses.
             if let Some((f, first, height)) = self.opening.take() {
                 if first.length() > 3. * delta.length() || first.dot(delta) < 0. {
-                    issues.add(
-                        f,
-                        "camera_jump",
-                        &self.camera,
-                        None,
-                        &format!("Opening shift of {height:.2} view heights stops or reverses"),
-                    );
+                    issues.add(f, &self.camera, None, Observation::Opening(height));
                 }
             }
             let zoom = (lens.half_height / old.half_height).ln().abs();
             if turn.to_degrees() > 100. {
-                issues.add(
-                    frame,
-                    "camera_flip",
-                    &self.camera,
-                    None,
-                    &format!("Camera basis flipped {:.1} degrees in one frame", turn.to_degrees()),
-                );
+                issues.add(frame, &self.camera, None, Observation::Flip(turn.to_degrees()));
             } else if turn.to_degrees() > 32.
                 || zoom > 0.45
                 || (movement > 0.4 && self.speed.map_or(frame == self.end, |s| movement > 3. * s))
             {
                 issues.add(
                     frame,
-                    "camera_jump",
                     &self.camera,
                     None,
-                    &format!(
-                        "One-frame shift {movement:.2} view heights, turn {:.1} degrees, zoom ratio {:.2}",
-                        turn.to_degrees(),
-                        zoom.exp()
-                    ),
+                    Observation::Jump {
+                        shift: movement,
+                        degrees: turn.to_degrees(),
+                        ratio: zoom.exp(),
+                    },
                 );
             } else if movement > 0.4 && self.speed.is_none() {
                 self.opening = Some((frame, delta, movement));

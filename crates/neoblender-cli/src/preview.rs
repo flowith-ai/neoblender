@@ -201,16 +201,7 @@ fn review(scene: &Scene, input: Option<&Path>, opts: Options) -> Result<ResultSe
         let tiles = flicker.pulses(&img);
         if !tiles.is_empty() {
             let surface = geo.pulse_surface(scene, f - 1, size.0 as f64 / size.1 as f64, &tiles)?;
-            issues.add(
-                f - 1,
-                "flicker",
-                &surface,
-                None,
-                &format!(
-                    "One-frame luma pulse in {}/64 tiles; most frequent surface at tile centers",
-                    tiles.len()
-                ),
-            );
+            issues.add(f - 1, &surface, None, report::Observation::Pulse(tiles.len()));
         }
         check_time += start.elapsed();
         sheet.take(f, &img);

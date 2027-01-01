@@ -160,9 +160,9 @@ impl Group {
         let bound = self.peak.method != Method::SeparatingAxes;
         if zh {
             let scope = if self.staggered {
-                "跨组错位"
+                "跨组错位 "
             } else if self.across_groups {
-                "跨组同位置"
+                "跨组同位置 "
             } else {
                 ""
             };
@@ -298,6 +298,7 @@ impl Findings {
                 object: top.object.clone(),
                 other: Some(top.other.clone()),
                 detail: group.describe(false),
+                observation: None,
                 ranges: vec![],
                 related: vec![],
                 contact: Some(group),

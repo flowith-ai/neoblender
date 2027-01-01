@@ -1,6 +1,6 @@
 //! Probe actual meshes in object space. The broad phase only rejects pairs.
 //! A transparent surface can be a subject, but isn't an opaque blocker.
-use super::{checks::Findings, subject::Subjects};
+use super::{checks::Findings, report::Observation, subject::Subjects};
 use super::{contacts::Part, depth::Solid};
 use neoblender_ir::{Aabb, EvaluatedFrame, Mat4, Ray, RayVisibility, Scene, TriMesh, Vec3};
 use neoblender_kernel::MeshBvh;
@@ -378,27 +378,9 @@ pub(super) enum Visibility {
 impl Visibility {
     pub fn report(self, issues: &mut Findings, frame: u32, id: &str) {
         match self {
-            Self::Outside => issues.add(
-                frame,
-                "out_of_frame",
-                id,
-                None,
-                "Subject outside the camera frustum or absent",
-            ),
-            Self::Blocked(other, percent) => issues.add(
-                frame,
-                "occluded",
-                id,
-                Some(&other),
-                &format!("{percent}% of subject rays blocked"),
-            ),
-            Self::Blurred(percent) => issues.add(
-                frame,
-                "focus",
-                id,
-                None,
-                &format!("Even the sharpest sample blurs over {percent:.1}% of frame height"),
-            ),
+            Self::Outside => issues.add(frame, id, None, Observation::Outside),
+            Self::Blocked(other, percent) => issues.add(frame, id, Some(&other), Observation::Blocked(percent)),
+            Self::Blurred(percent) => issues.add(frame, id, None, Observation::Blur(percent)),
             Self::Clear => {}
         }
     }
