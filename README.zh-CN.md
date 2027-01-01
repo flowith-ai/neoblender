@@ -7,9 +7,9 @@
 
 <p align="center">
   <a href="docs/images/readme/scenes/solstice.nb"><img src="docs/images/readme/solstice.png" width="100%" alt="《至日》金色浑仪环抱着青绿色大理石星球，拱廊和灯光倒映在水面上。点击查看完整场景源码。"></a><br>
-  <a href="docs/benchmarks/2026-12-31-windows-nvidia/EXR.zh-CN.md"><picture>
-    <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-31-windows-nvidia/speed-zh-mobile.svg">
-    <img src="docs/benchmarks/2026-12-31-windows-nvidia/speed-zh.svg" width="100%" alt="NVIDIA RTX 5090 Laptop GPU 与 Cycles 同等画质对比。4K 玻璃最高达 9.7 倍。1080p 九景赢八景，胜场几何平均 3.96 倍。4K 五景赢四景，胜场几何平均 5.35 倍。">
+  <a href="https://github.com/flowith-ai/neoblender/blob/a7017dc5d9f85e69e754e998482b624ecf7c1077/docs/benchmarks/2027-01-01-optix-default/DEFAULT.zh-CN.md"><picture>
+    <source media="(max-width: 640px)" srcset="docs/benchmarks/2027-01-01-optix-default/speed-zh-mobile.svg">
+    <img src="docs/benchmarks/2027-01-01-optix-default/speed-zh.svg" width="100%" alt="NVIDIA RTX 5090 Laptop GPU 与 Cycles 同等画质对比。4K 玻璃最高达 14.47 倍。1080p 九景赢八景，达标组几何平均 5.58 倍。4K 五景赢四景，达标组几何平均 7.18 倍。">
   </picture></a><br>
   <a href="#跑分"><picture>
     <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-28/speed-zh-mobile.svg">
@@ -224,16 +224,16 @@ Phone、Classroom 和 Junk Shop 在 Apple M6 上完整出图并通过画质检�
 
 ### NVIDIA 渲染
 
-**同等画质，速度最高达 Cycles 的 9.7 倍。**
+**4K 玻璃场景下，同等画质的渲染速度达到 Cycles 的 14.47 倍。**
 
-NeoBlender 在 1080p 九景中赢了八景（平均 **3.96×**），在 4K 五景中赢了四景（平均 **5.35×**），只有转台没赢。倍速取胜出场景的几何平均。[全部 14 组结果与测法](docs/benchmarks/2026-12-31-windows-nvidia/EXR.zh-CN.md)
+同等画质下，NeoBlender 在 1080p 九景中赢了八景，在 4K 五景中赢了四景。达标场景的几何平均倍速分别为 **5.58×** 和 **7.18×**。原转台在两个分辨率下都是 **0/5**。把瓶底抬高 0.5 毫米后，两组都是 5/5，单列对照，不计入均值。[全部 14 组结果、转台对照和测法](https://github.com/flowith-ai/neoblender/blob/a7017dc5d9f85e69e754e998482b624ecf7c1077/docs/benchmarks/2027-01-01-optix-default/DEFAULT.zh-CN.md)
 
-| [<img src="docs/benchmarks/2026-12-31-windows-nvidia/glass-nb.webp" width="640" alt="透明与磨砂玻璃球">](docs/benchmarks/2026-12-31-windows-nvidia/glass-nb.webp) | [<img src="docs/benchmarks/2026-12-31-windows-nvidia/amber-nb.webp" width="640" alt="Amber 相机的镜头和金属机身">](docs/benchmarks/2026-12-31-windows-nvidia/amber-nb.webp) | [<img src="docs/benchmarks/2026-12-31-windows-nvidia/relay-nb.webp" width="640" alt="Relay 音频控制台上的三枚旋钮">](docs/benchmarks/2026-12-31-windows-nvidia/relay-nb.webp) |
+| [<img src="docs/benchmarks/2027-01-01-optix-default/glass-nb.webp" width="640" alt="透明与磨砂玻璃球">](docs/benchmarks/2027-01-01-optix-default/glass-nb.webp) | [<img src="docs/benchmarks/2027-01-01-optix-default/amber-nb.webp" width="640" alt="Amber 相机的镜头和金属机身">](docs/benchmarks/2027-01-01-optix-default/amber-nb.webp) | [<img src="docs/benchmarks/2027-01-01-optix-default/relay-nb.webp" width="640" alt="Relay 音频控制台上的三枚旋钮">](docs/benchmarks/2027-01-01-optix-default/relay-nb.webp) |
 | :---: | :---: | :---: |
-| **玻璃**<br>4K **9.7×** | **Amber**<br>1080p **4.3×** | **Relay**<br>4K **4.7×** |
-| 0.61 秒<br>Cycles 5.93 秒 | 136 毫秒<br>Cycles 584 毫秒 | 1.14 秒<br>Cycles 5.37 秒 |
+| **玻璃**<br>4K **14.47×** | **Amber**<br>1080p **6.26×** | **Relay**<br>4K **5.58×** |
+| 0.41 秒<br>Cycles 5.90 秒 | 93 毫秒<br>Cycles 584 毫秒 | 0.96 秒<br>Cycles 5.37 秒 |
 
-**同为 64 采样上限**，全部场景的几何平均倍速为 **1080p 4.21×**、**4K 5.73×**。两组都用同一台 Alienware 18 Area-51（Windows 11，RTX 5090 Laptop GPU）。NeoBlender `b5889277` 与 Blender 5.3.0 Cycles 均用 OptiX 追踪和降噪。含写 PNG，不含启动和场景加载。
+本次使用 [NeoBlender 的 NVIDIA 默认静帧设置](https://github.com/flowith-ai/neoblender/pull/104)，无需 `--optix-quality`。先固定各场景的采样上限，再用五个新种子与 Cycles 64 采样逐一比较。每个种子的 PSNR 和 SSIM 都要达标。两边在同一台 Alienware 18 Area-51（Windows 11，RTX 5090 Laptop GPU）上使用 OptiX 追踪和降噪，开启自适应采样。交替计时至写完 PNG，不含启动与场景加载。
 
 **启动优化**仅在这台笔记本上测过，五景从启动到退出的平均耗时在有缓存时从 448 降至 378 毫秒，在空缓存时从 1,134 降至 674 毫秒。[此前 Linux 六景测试](docs/benchmarks/2026-12-28-nvidia/README.zh-CN.md)使用 RTX PRO 6000 Blackwell，1080p 同为 64 采样上限时，Cycles 耗时为 NeoBlender 的 3.97–5.38 倍。
 

@@ -7,9 +7,9 @@ Models, images and animations for AI agents and pipelines. One Rust CLI with MCP
 
 <p align="center">
   <a href="docs/images/readme/scenes/solstice.nb"><img src="docs/images/readme/solstice.png" width="100%" alt="Solstice. A gold armillary surrounds a teal marble globe in a flooded observatory. Reflections of the arches and lamps ripple across the water. Open the scene source."></a><br>
-  <a href="docs/benchmarks/2026-12-31-windows-nvidia/EXR.md"><picture>
-    <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-31-windows-nvidia/speed-en-mobile.svg">
-    <img src="docs/benchmarks/2026-12-31-windows-nvidia/speed-en.svg" width="100%" alt="NVIDIA RTX 5090 Laptop GPU at matched quality vs Cycles. Peak speedup of 9.7× on 4K glass. Geometric means over wins were 3.96× at 1080p (8 of 9 scenes) and 5.35× at 4K (4 of 5).">
+  <a href="https://github.com/flowith-ai/neoblender/blob/a7017dc5d9f85e69e754e998482b624ecf7c1077/docs/benchmarks/2027-01-01-optix-default/DEFAULT.md"><picture>
+    <source media="(max-width: 640px)" srcset="docs/benchmarks/2027-01-01-optix-default/speed-en-mobile.svg">
+    <img src="docs/benchmarks/2027-01-01-optix-default/speed-en.svg" width="100%" alt="NVIDIA RTX 5090 Laptop GPU at matched quality vs Cycles. Peak speedup of 14.47× on 4K glass. Geometric means over matches were 5.58× at 1080p (8 of 9 scenes) and 7.18× at 4K (4 of 5).">
   </picture></a><br>
   <a href="#benchmarks"><picture>
     <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-28/speed-en-mobile.svg">
@@ -224,16 +224,16 @@ Phone, Classroom and Junk Shop completed and passed the image checks on an Apple
 
 ### NVIDIA rendering
 
-**Up to 9.7× as fast as Cycles at matched quality.**
+**Up to 14.47× as fast as Cycles at matched quality on 4K glass.**
 
-NeoBlender won 8 of 9 scenes at 1080p (**3.96×** on average) and 4 of 5 at 4K (**5.35×** on average). Only the turntable fell short. Averages are geometric means over the wins. [All 14 results and methodology](docs/benchmarks/2026-12-31-windows-nvidia/EXR.md)
+NeoBlender matched Cycles and finished sooner in 8 of 9 scenes at 1080p (**5.58×**) and 4 of 5 at 4K (**7.18×**). These are geometric means across matches. The original turntable scored **0/5** at both resolutions. Lifting the bottle by 0.5 mm gave 5/5 at each resolution in a separate control, excluded from the means. [All 14 results, control and method](https://github.com/flowith-ai/neoblender/blob/a7017dc5d9f85e69e754e998482b624ecf7c1077/docs/benchmarks/2027-01-01-optix-default/DEFAULT.md)
 
-| [<img src="docs/benchmarks/2026-12-31-windows-nvidia/glass-nb.webp" width="640" alt="Clear and frosted glass spheres">](docs/benchmarks/2026-12-31-windows-nvidia/glass-nb.webp) | [<img src="docs/benchmarks/2026-12-31-windows-nvidia/amber-nb.webp" width="640" alt="Lens and metal body of the Amber camera">](docs/benchmarks/2026-12-31-windows-nvidia/amber-nb.webp) | [<img src="docs/benchmarks/2026-12-31-windows-nvidia/relay-nb.webp" width="640" alt="Three dials on the Relay audio console">](docs/benchmarks/2026-12-31-windows-nvidia/relay-nb.webp) |
+| [<img src="docs/benchmarks/2027-01-01-optix-default/glass-nb.webp" width="640" alt="Clear and frosted glass spheres">](docs/benchmarks/2027-01-01-optix-default/glass-nb.webp) | [<img src="docs/benchmarks/2027-01-01-optix-default/amber-nb.webp" width="640" alt="Lens and metal body of the Amber camera">](docs/benchmarks/2027-01-01-optix-default/amber-nb.webp) | [<img src="docs/benchmarks/2027-01-01-optix-default/relay-nb.webp" width="640" alt="Three dials on the Relay audio console">](docs/benchmarks/2027-01-01-optix-default/relay-nb.webp) |
 | :---: | :---: | :---: |
-| **Glass**<br>4K **9.7×** | **Amber**<br>1080p **4.3×** | **Relay**<br>4K **4.7×** |
-| 0.61 s<br>Cycles 5.93 s | 136 ms<br>Cycles 584 ms | 1.14 s<br>Cycles 5.37 s |
+| **Glass**<br>4K **14.47×** | **Amber**<br>1080p **6.26×** | **Relay**<br>4K **5.58×** |
+| 0.41 s<br>Cycles 5.90 s | 93 ms<br>Cycles 584 ms | 0.96 s<br>Cycles 5.37 s |
 
-**Same sample cap.** With both engines capped at 64 samples per pixel, the geometric mean speedup across all scenes was **4.21× at 1080p** and **5.73× at 4K**. Both comparisons ran on one Alienware 18 Area-51 with Windows 11 and a GeForce RTX 5090 Laptop GPU. NeoBlender `b5889277` and Blender 5.3.0 Cycles used OptiX tracing and denoising. Timings include PNG output and exclude startup and scene loading.
+The [tested NVIDIA build](https://github.com/flowith-ai/neoblender/pull/104) used the default still settings without `--optix-quality`. We locked sample caps per scene before comparing with Cycles at 64 samples on five fresh seeds. Both PSNR and SSIM had to match on every seed. Both engines used OptiX tracing and denoising with adaptive sampling on one Alienware 18 Area-51 (Windows 11, RTX 5090 Laptop GPU). Alternating warm timings include PNG output and exclude startup and scene loading.
 
 In a **CLI startup** test on this laptop only, mean time from launch to exit across five scenes fell from 448 to 378 ms with a warm cache and from 1,134 to 674 ms with an empty cache. In an [earlier Linux test](docs/benchmarks/2026-12-28-nvidia/README.md) on an RTX PRO 6000 Blackwell, Cycles took 3.97–5.38× as long across six 1080p scenes at the same 64-sample cap.
 

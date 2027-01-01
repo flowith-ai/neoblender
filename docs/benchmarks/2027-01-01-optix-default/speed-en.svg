@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1164 176" role="img" aria-labelledby="title" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif">
-  <title id="title">NVIDIA RTX 5090 Laptop GPU at matched quality vs Cycles. Peak speedup of 9.7× on 4K glass. Geometric means over wins were 3.96× at 1080p (8 of 9 scenes) and 5.35× at 4K (4 of 5).</title>
+  <title id="title">NVIDIA RTX 5090 Laptop GPU at matched quality vs Cycles. Peak speedup of 14.47× on 4K glass. Geometric means over matches were 5.58× at 1080p (8 of 9 scenes) and 7.18× at 4K (4 of 5).</title>
   <rect width="100%" height="100%" fill="#102a26"/>
   <g fill="none" stroke="#b0ee8a" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" transform="translate(30 24)">
     <rect x="3" y="3" width="18" height="18" rx="3"/>
@@ -9,10 +9,10 @@
   <text x="1094" y="44" font-size="21" text-anchor="end" fill="#d0e4db">OptiX · Matched quality vs Cycles 5.3.0</text>
   <path d="M0 16 16 0M2 0h14v14" transform="translate(1113 27)" fill="none" stroke="#b0ee8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M388 68v76m388-76v76" stroke="#36564b"/>
-  <text x="28" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">9.7×</text>
-  <text x="31" y="144" font-size="20" fill="#bed1cd">Best · 4K glass · 0.61 s vs 5.93 s</text>
-  <text x="416" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">3.96×</text>
+  <text x="28" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">14.47×</text>
+  <text x="31" y="144" font-size="20" fill="#bed1cd">Best · 4K glass · 0.41 s vs 5.90 s</text>
+  <text x="416" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">5.58×</text>
   <text x="419" y="144" font-size="20" fill="#bed1cd">1080p mean · 8 of 9 scenes won</text>
-  <text x="804" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">5.35×</text>
+  <text x="804" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">7.18×</text>
   <text x="807" y="144" font-size="20" fill="#bed1cd">4K mean · 4 of 5 scenes won</text>
 </svg>
