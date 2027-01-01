@@ -90,7 +90,7 @@ neoblender eval docs/benchmarks/2026-12-27/inputs/plate.nb \
 
 检查结果为 **736 个三角形、网格水密、GLB 回读通过**。程序可直接读取 `summary.objects.plate.wt` 和 `artifacts[0].readback.clean`。
 
-**接入 Agent。** 把 [SKILL.md](SKILL.md) 交给能运行命令的 Agent，或将 `neoblender mcp` 注册为标准输入输出方式的 MCP 服务。五个工具的定义总共约占 1,370 个 schema token。直接运行可信 Python 脚本时，用 `--native-only` 检查原生支持情况。
+**接入 Agent。** 把 [SKILL.md](SKILL.md) 交给能运行命令的 Agent，或将 `neoblender mcp` 注册为标准输入输出方式的 MCP 服务。五个工具的定义总共约占 1,480 个 schema token。直接运行可信 Python 脚本时，用 `--native-only` 检查原生支持情况。
 
 ```bash
 neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb
@@ -400,7 +400,7 @@ NB_DISABLE_METAL=1 NB_OIDN_DEVICE=cpu neoblender eval examples/08_amber.nb --dev
 
 **接入 Agent**
 - 多个命令支持 `--json`：stdout 只有一个 JSON（`schema: "neoblender-cli-v1"`），产物带真实路径、字节数和渲染统计，出错有错误码和修复提示，后面的步骤失败时前面已经写好的产物照样列出。
-- MCP 服务（`neoblender mcp`，5 个合并工具，约 1,370 个 schema token）、HTTP 服务（`neoblender serve`：`/health`、`/eval`、`/observe`、`/render`）、事务式快照和回滚。
+- MCP 服务（`neoblender mcp`，5 个合并工具，约 1,480 个 schema token）、HTTP 服务（`neoblender serve`：`/health`、`/eval`、`/observe`、`/render`）、事务式快照和回滚。
 - [SKILL.md](SKILL.md)（Agent 用的说明，也可以 `neoblender skill`）、[llms.txt](llms.txt)、用于约束解码的 [GBNF 语法](grammar/neoblender.gbnf)，以及 [npm/](npm/README.md) 里的私有 WebAssembly / npm 包。
 - [渐进预览](npm/README.md#progressive-previews) 可以沿用场景中的相机逐步增加采样，调整曝光时直接复用已有画面。[CPU 渲染指南](docs/CPU_RENDERING.md) 介绍了缓存行为和复测方法。
 

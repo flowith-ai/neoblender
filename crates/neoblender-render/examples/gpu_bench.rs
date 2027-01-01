@@ -4,6 +4,7 @@
 //   still: cargo run --release -p neoblender-render --features cuda --example gpu_bench -- still <scene.nb> <W> <H> <spp,spp,...> <runs> <out_dir>
 //          Renders the first timeline frame `runs` times per sample count (first run = cold for this size), writes
 //          <out_dir>/<stem>_<spp>spp.png and prints one JSON line per sample count.
+//          Append --with-png to include PNG writes or --seed N for independent quality checks.
 //   anim:  cargo run --release -p neoblender-render --features cuda --example gpu_bench -- anim <scene.nb> <W> <H> <spp> <out_dir> [every]
 //          Renders the whole timeline through the incremental animation renderer (scene resident on the GPU,
 //          acceleration-structure refits, temporal stability), writes every `every`-th frame as PNG and prints JSON.
@@ -47,7 +48,7 @@ fn main() {
         eprintln!("BENCH_REQUIRE_GPU=1 requires BENCH_DEVICE=gpu");
         std::process::exit(1);
     }
-    let seed: u64 = std::env::var("SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(42);
+    let mut seed: u64 = std::env::var("SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(42);
     let stem = Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
     let t_eval = Instant::now();
     let src = std::fs::read_to_string(path).unwrap();
@@ -82,7 +83,23 @@ fn main() {
             };
             assert!(frame.is_finite(), "BENCH_FRAME must be finite");
             let ev = neoblender_kernel::evaluate_frame(scene, frame);
-            let time_png = std::env::var("BENCH_PNG_TIMING").as_deref() == Ok("1");
+            // Select the measurement boundary and holdout seed without
+            // injecting any environment variables into the renderer.
+            let mut time_png = std::env::var("BENCH_PNG_TIMING").as_deref() == Ok("1");
+            let mut flags = args[8..].iter();
+            while let Some(flag) = flags.next() {
+                match flag.as_str() {
+                    "--with-png" => time_png = true,
+                    "--seed" => {
+                        seed = flags
+                            .next()
+                            .expect("missing --seed value")
+                            .parse()
+                            .expect("invalid --seed")
+                    }
+                    _ => panic!("unknown still benchmark option {flag}"),
+                }
+            }
             for spp in spps {
                 let png = out.join(format!("{stem}_{spp}spp.png"));
                 let mut png_times = Vec::new();

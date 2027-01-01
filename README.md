@@ -90,7 +90,7 @@ neoblender eval docs/benchmarks/2026-12-27/inputs/plate.nb \
 
 The result is **watertight, with 736 triangles and a clean GLB readback**. An agent can check `summary.objects.plate.wt` and `artifacts[0].readback.clean` directly.
 
-**Connect an agent.** Give a shell agent [SKILL.md](SKILL.md) or register `neoblender mcp` as a stdio server. The five tools together use about 1,370 schema tokens. For trusted Python scripts, `--native-only` reports unsupported operations and disables fallback to Blender.
+**Connect an agent.** Give a shell agent [SKILL.md](SKILL.md) or register `neoblender mcp` as a stdio server. The five tools together use about 1,480 schema tokens. For trusted Python scripts, `--native-only` reports unsupported operations and disables fallback to Blender.
 
 ```bash
 neoblender bpy examples/05_bpy_compat.py --native-only --json --out out/part.glb
@@ -401,7 +401,7 @@ This earlier gallery used Metal on an M4 Pro. Each caption gives the median of t
 
 **Agent integration**
 - `--json` on supported commands: one stdout document (`schema: "neoblender-cli-v1"`), artifacts with real paths, byte counts and render statistics, error codes with a repair hint, partial artifacts kept when a later step fails.
-- MCP server (`neoblender mcp`, 5 fused tools, about 1,370 schema tokens), HTTP worker (`neoblender serve`: `/health`, `/eval`, `/observe`, `/render`), transactional snapshot and rollback.
+- MCP server (`neoblender mcp`, 5 fused tools, about 1,480 schema tokens), HTTP worker (`neoblender serve`: `/health`, `/eval`, `/observe`, `/render`), transactional snapshot and rollback.
 - [SKILL.md](SKILL.md) (agent guide, also `neoblender skill`), [llms.txt](llms.txt), [GBNF grammar](grammar/neoblender.gbnf) for constrained decoding, and a private WebAssembly / npm build in [npm/](npm/README.md).
 - [Progressive previews](npm/README.md#progressive-previews) refine an authored camera and let you change exposure without retracing. The [CPU guide](docs/CPU_RENDERING.md) covers cache behavior and reproducible comparisons.
 

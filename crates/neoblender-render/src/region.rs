@@ -135,6 +135,7 @@ pub fn margin_for(denoiser: &str, adaptive_checks: u32) -> u32 {
         .unwrap_or(match denoiser {
             "none" => 0,
             "atrous" | "guided" => ATROUS_MARGIN,
+            "oidn-symmetric-metal" => UNET_PREFILTER_MARGIN + 4,
             "oidn-quality" | "oidn-quality-metal" | "oidn-still" => UNET_PREFILTER_MARGIN,
             _ => UNET_MARGIN,
         });
@@ -149,8 +150,20 @@ pub(crate) fn adaptive_checks(spp: u32, denoise: bool) -> u32 {
 
 /// The traced window: `region` grown by `margin`, edges inside the frame snapped outward to the 16-pixel grid.
 pub fn window_for(region: PixelRect, margin: u32, width: u32, height: u32) -> PixelRect {
+    aligned_window(region, margin, width, height, false)
+}
+
+// The reversed network pools from the opposite edge. Both offsets
+// from the frame must be multiples of 16, including on a 1080-row film.
+fn aligned_window(region: PixelRect, margin: u32, width: u32, height: u32, symmetric: bool) -> PixelRect {
     let lo = |v: u32| (v.saturating_sub(margin) / ALIGN) * ALIGN;
-    let hi = |v: u32, max: u32| v.saturating_add(margin).div_ceil(ALIGN).saturating_mul(ALIGN).min(max);
+    let hi = |v: u32, max: u32| {
+        if symmetric {
+            max - lo(max.saturating_sub(v))
+        } else {
+            v.saturating_add(margin).div_ceil(ALIGN).saturating_mul(ALIGN).min(max)
+        }
+    };
     let (x0, y0) = (lo(region.x).min(width), lo(region.y).min(height));
     let (x1, y1) = (
         hi(region.x.saturating_add(region.w), width),
@@ -641,10 +654,18 @@ pub fn render_over_with_background(
         .as_ref()
         .map_or(0, |l| crate::look::region_margin(l, w, h));
     let border = background.border(scene, denoise).saturating_add(look);
-    // Without a record, cover either backend. A crop must include the
-    // neighbourhood of every extra OptiX convergence check.
+    let symmetric = denoiser == "oidn-symmetric-metal";
     let spp = opts.samples.max(1);
     let mut checks = adaptive_checks(spp, denoise);
+    #[cfg(target_os = "macos")]
+    if symmetric {
+        // Allow for the earlier opaque convergence checks, including
+        // schedules that have no checks at this cap on the legacy path.
+        let early = crate::metal_pt::quality_adaptive(spp, None);
+        checks = checks.max(early.map_or(0, |a| a.checks_before(opts.samples)));
+    }
+    // Without a record, cover either backend. A crop must include the
+    // neighbourhood of every extra OptiX convergence check.
     if record.as_ref().is_none_or(|r| r["device"] == "optix") {
         if let Some(a) = opts.optix_still(scene).adaptive(spp, denoise) {
             checks = checks.max(a.checks_before(spp));
@@ -658,7 +679,7 @@ pub fn render_over_with_background(
     let margin = margin_for(&denoiser, checks)
         .saturating_add(defocus)
         .saturating_add(border);
-    let mut window = window_for(region, margin, w, h);
+    let mut window = aligned_window(region, margin, w, h, symmetric);
     // The second network invocation starts at the opposite corner. Align
     // its pooling grid too, even when a film side is not a multiple of 16.
     if record.as_ref().is_some_and(|r| r["optix_passes"] == 2) {
@@ -698,7 +719,9 @@ pub fn render_over_with_background(
                 stats.denoiser,
                 base_path.display()
             );
-            if stats.denoiser == "oidn-still"
+            if symmetric
+                || stats.denoiser == "oidn-symmetric-metal"
+                || stats.denoiser == "oidn-still"
                 || last_dn == "oidn-still"
                 || !(stats.denoiser.starts_with("oidn") && last_dn.starts_with("oidn"))
             {
@@ -945,6 +968,26 @@ mod tests {
             "1.5,2,3,4",
         ] {
             assert!(parse_region(bad, 800, 600).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn symmetric_window_preserves_both_pooling_origins() {
+        for (w, h) in [(1920, 1080), (1937, 1085), (3840, 2160)] {
+            let rect = PixelRect {
+                x: 381,
+                y: 400,
+                w: 611,
+                h: 237,
+            };
+            let margin = margin_for("oidn-symmetric-metal", 3);
+            let win = aligned_window(rect, margin, w, h, true);
+            assert!(win.x + margin <= rect.x && win.y + margin <= rect.y);
+            assert!(win.x + win.w >= rect.x + rect.w + margin);
+            assert!(win.y + win.h >= rect.y + rect.h + margin);
+            for offset in [win.x, win.y, w - win.x - win.w, h - win.y - win.h] {
+                assert_eq!(offset % ALIGN, 0);
+            }
         }
     }
 

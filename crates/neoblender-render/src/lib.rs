@@ -745,7 +745,6 @@ mod tests {
         if crate::gpu_device_name().is_some() {
             devices.push(crate::RenderDevice::Gpu);
         }
-        let mut windows = Vec::new();
         for device in devices {
             for adaptive in [false, true] {
                 let opts = PathTraceOptions {
@@ -779,20 +778,50 @@ mod tests {
                 crate::adaptive::TEST_THRESHOLD.with(|c| c.set(None));
                 assert_eq!((part.width, part.height), (traced.w, traced.h));
                 assert_eq!(st.device, sw.device);
+                if device == crate::RenderDevice::Gpu {
+                    assert_ne!(sw.device, "cpu", "GPU window fell back to CPU");
+                }
                 let inner = PixelRect { x: m, y: m, ..win };
                 assert!(
                     crop_of(&part, inner) == crop_of(&full, win),
                     "{} window (adaptive {adaptive}) differs from the full frame",
                     sw.device
                 );
-                if !adaptive {
-                    windows.push(part);
-                }
             }
         }
-        // A frame large enough to take several GPU wavefront passes: its window traces them in fewer, larger passes
-        // whose samples are still added pass by pass, so the pixels stay the same.
         if crate::gpu_device_name().is_some() {
+            // The 16-sample crops above must match their own full frames exactly.
+            // Comparing two backends also measures sampling noise. On M5 Max this
+            // small crop gave 33.5–34.1 dB at 16 spp and 43.8–44.3 dB at 128 spp
+            // across six seeds. Only trace the window for the higher-sample check.
+            let mut parity = PathTraceOptions {
+                width: 160,
+                height: 120,
+                samples: 128,
+                denoise: false,
+                seed: 9,
+                device: crate::RenderDevice::Cpu,
+                window: Some(win),
+                ..PathTraceOptions::default()
+            };
+            let (cpu, sc) = render_pathtrace_with_stats(&scene, &frame, &parity);
+            parity.device = crate::RenderDevice::Gpu;
+            let (gpu, sg) = render_pathtrace_with_stats(&scene, &frame, &parity);
+            assert_eq!(sc.device, "cpu");
+            assert_ne!(sg.device, "cpu", "window parity requires a GPU trace");
+            let mse = cpu
+                .rgba
+                .iter()
+                .zip(&gpu.rgba)
+                .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
+                .sum::<f64>()
+                / cpu.rgba.len() as f64;
+            let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-12)).log10();
+            eprintln!("GPU vs CPU window at {} spp: PSNR {psnr:.2} dB", parity.samples);
+            assert!(psnr > 38.0, "GPU window diverges from the CPU window: {psnr:.1} dB");
+
+            // A frame large enough to take several GPU wavefront passes: its window traces them in fewer, larger passes
+            // whose samples are still added pass by pass, so the pixels stay the same.
             let opts = PathTraceOptions {
                 width: 1280,
                 height: 960,
@@ -821,17 +850,6 @@ mod tests {
                 crop_of(&full, win) == part.rgba,
                 "GPU window of a multi-pass frame differs"
             );
-        }
-        if let [cpu, gpu] = &windows[..] {
-            let mse = cpu
-                .rgba
-                .iter()
-                .zip(&gpu.rgba)
-                .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
-                .sum::<f64>()
-                / cpu.rgba.len() as f64;
-            let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-12)).log10();
-            assert!(psnr > 38.0, "GPU window diverges from the CPU window: {psnr:.1} dB");
         }
     }
 
