@@ -632,3 +632,166 @@ pub fn sweep_tube(path: &[[f64; 3]], radius: f64, segs: u32, closed: bool) -> Tr
 
     connect_loft(positions, k_segs, closed)
 }
+
+/// Rounded rectangular enclosure. Sweep the section between the two flat
+/// faces around a rounded rectangle, sharing the tangent vertices. A positive
+/// wall returns the section along the inside, leaving the underside open.
+pub fn housing(size: [f64; 3], radius: f64, edge: f64, wall: f64, segs: u32) -> Result<TriMesh, String> {
+    let [x, y, z] = size.map(|v| v * 0.5);
+    if !(radius > 0.
+        && radius < x.min(y)
+        && edge > 0.
+        && edge < z.min(radius)
+        && size.iter().all(|n| n.is_finite())
+        && (2..=128).contains(&segs))
+    {
+        return Err("housing: use 0 < r < half the shorter side, 0 < edge < min(r,h/2), and 2..128 segs".into());
+    }
+    if wall != 0. && !(wall > edge && wall < radius.min(z)) {
+        return Err("housing: for an open base use edge < wall < min(r,h/2)".into());
+    }
+
+    // (inset from the exterior, elevation, horizontal and vertical normal).
+    // Start at the inner ceiling (or the solid base), ending on the lid.
+    let mut section = Vec::new();
+    let steps = segs.div_ceil(3).max(3);
+    let quarter = |i: u32| (PI * 0.5 * i as f64 / steps as f64).sin_cos();
+    if wall > 0. {
+        let fillet = edge.min((radius - wall) * 0.5).min((wall - edge) * 0.5);
+        for i in 0..=steps {
+            let (s, c) = quarter(i);
+            section.push((wall + fillet * (1. - s), z - wall - fillet * (1. - c), -s, -c));
+        }
+        for i in 0..=steps {
+            let (s, c) = quarter(i);
+            section.push((wall - fillet * (1. - c), -z + fillet * (1. - s), -c, -s));
+        }
+    }
+    for i in 0..=steps {
+        let (s, c) = quarter(i);
+        section.push((edge * (1. - s), -z + edge * (1. - c), s, -c));
+    }
+    for i in 0..=steps {
+        let (s, c) = quarter(i);
+        section.push((edge * (1. - c), z - edge * (1. - s), c, s));
+    }
+    let mut points = Vec::new();
+    let mut normals = Vec::new();
+    let mut faces = Vec::new();
+    let count = (segs + 1) * 4;
+    for &(inset, height, radial, vertical) in &section {
+        let start = points.len() as u32;
+        for q in 0..4 {
+            let cx = if q == 0 || q == 3 { x - radius } else { radius - x };
+            let cy = if q < 2 { y - radius } else { radius - y };
+            for k in 0..=segs {
+                let (s, c) = (PI * 0.5 * (q as f64 + k as f64 / segs as f64)).sin_cos();
+                points.push([cx + (radius - inset) * c, cy + (radius - inset) * s, height]);
+                normals.push([radial * c, radial * s, vertical]);
+            }
+        }
+        if start > 0 {
+            band::<false>(&mut faces, start - count, start, count as usize);
+        }
+    }
+    let last = points.len() as u32 - count;
+    for (start, sign, height) in [(0, -1., section[0].1), (last, 1., z)] {
+        let center = points.len() as u32;
+        points.push([0., 0., height]);
+        normals.push([0., 0., sign]);
+        for i in 0..count {
+            let mut tri = [center, start + i, start + (i + 1) % count];
+            if sign < 0. {
+                tri.swap(1, 2);
+            }
+            faces.push(tri);
+        }
+    }
+    let mut mesh = TriMesh::new(points, faces);
+    mesh.source_normals = true;
+    mesh.normals = normals;
+    Ok(mesh)
+}
+
+/// A small segmented inscription cutter, centred on the origin. Separated
+/// strokes leave bridges in through-cuts and avoid coplanar Boolean seams.
+/// The same strokes work without system fonts on native and WebAssembly.
+pub fn stencil(text: &str, height: f64, depth: f64) -> Result<TriMesh, String> {
+    if text.trim().is_empty()
+        || text.len() > 32
+        || !(height > 0. && depth > 0. && height.is_finite() && depth.is_finite())
+    {
+        return Err("stencil: give 1..32 ASCII characters and positive height and depth".into());
+    }
+    // The perimeter clockwise from the top, middle bar, upper/lower
+    // verticals, then the four diagonals from the corners to the centre.
+    let segments: [[f64; 4]; 13] = [
+        [-3., 5., 3., 5.],
+        [3., 5., 3., 0.],
+        [3., 0., 3., -5.],
+        [3., -5., -3., -5.],
+        [-3., -5., -3., 0.],
+        [-3., 0., -3., 5.],
+        [-3., 0., 3., 0.],
+        [0., 5., 0., 0.],
+        [0., 0., 0., -5.],
+        [-3., 5., 0., 0.],
+        [3., 5., 0., 0.],
+        [3., -5., 0., 0.],
+        [-3., -5., 0., 0.],
+    ];
+    let unit = height / 10.;
+    let mut mesh = TriMesh::default();
+    for (i, ch) in text.to_ascii_uppercase().chars().enumerate() {
+        let strokes = match ch {
+            '0' | 'O' => "abcdef",
+            '1' => "bc",
+            '2' => "abdeg",
+            '3' => "abcdg",
+            '4' => "bcfg",
+            '5' | 'S' => "acdfg",
+            '6' => "acdefg",
+            '7' => "abc",
+            '8' => "abcdefg",
+            '9' => "abcdfg",
+            'A' => "abcefg",
+            'B' => "cdefg",
+            'C' => "adef",
+            'D' => "bcdeg",
+            'E' => "adefg",
+            'F' => "aefg",
+            'G' => "acdef",
+            'H' => "bcefg",
+            'I' => "adhi",
+            'J' => "bcde",
+            'K' => "efkl",
+            'L' => "def",
+            'M' => "bcefjk",
+            'N' => "bcefjl",
+            'P' => "abefg",
+            'Q' => "abcdefl",
+            'R' => "abefgl",
+            'T' => "ahi",
+            'U' => "bcdef",
+            'V' => "efkm",
+            'W' => "bceflm",
+            'X' => "jklm",
+            'Y' => "ijk",
+            'Z' => "adkm",
+            '-' => "g",
+            ' ' => "",
+            _ => return Err("stencil: use A-Z, digits, space or '-'".into()),
+        };
+        for stroke in strokes.bytes() {
+            let [x, y, u, v] = segments[(stroke - b'a') as usize];
+            let offset = (i as f64 - (text.len() - 1) as f64 * 0.5) * 9.;
+            let center = Vec3::new(offset + (x + u) * 0.5, (y + v) * 0.5, 0.) * unit;
+            let rotation = neoblender_ir::Quat::from_axis_angle(Vec3::Z, (v - y).atan2(u - x));
+            let pose = Mat4::from_trs(center, rotation, Vec3::new(1., 1., 1.));
+            let gap = if stroke >= b'j' { 2.5 } else { 1. };
+            let bar = make_box(((u - x).hypot(v - y) - gap) * unit, 0.64 * unit, depth);
+            mesh.merge(&bar.transformed(&pose));
+        }
+    }
+    Ok(mesh)
+}
