@@ -145,6 +145,11 @@ fn depth_pass(has_passes: bool, threshold: Option<f32>) -> Result<Option<f32>> {
 
 #[derive(Deserialize)]
 struct Spec {
+    /// Direct .blend captures opt into project transport separately from saved benchmark scenes.
+    #[serde(default)]
+    project: bool,
+    #[serde(default)]
+    project_denoise: bool,
     basis: String,
     width: u32,
     height: u32,
@@ -250,6 +255,16 @@ impl Shape {
     }
 }
 
+fn material_error(m: &Value, reason: &str) -> String {
+    if let Some(object) = m["project_object"].as_str() {
+        let name = m["name"].as_str().unwrap_or("Material");
+        let node = m["surface_node"].as_str().unwrap_or("Material Output");
+        format!("{object} / {name} / {node}: {reason}")
+    } else {
+        format!("{}: {reason}", m["name"])
+    }
+}
+
 #[derive(Deserialize)]
 struct Counts {
     corners: u32,
@@ -271,9 +286,20 @@ fn homogeneous(m: &Value) -> bool {
     })
 }
 
+// One 32-byte corner record per triangle vertex. The source stream
+// and its Metal allocation must each fit. BLAS partitions have their own
+// independent build limits in build_budget::Meshes.
+const MAX_STREAM_BYTES: usize = 3 << 30;
+
+fn stream_fits(count: u32, stride: u32, device_limit: usize) -> bool {
+    (count as usize)
+        .checked_mul(stride as usize)
+        .is_some_and(|n| n <= device_limit.min(MAX_STREAM_BYTES))
+}
+
 fn read_stream(d: &Device, dir: &Path, name: &str, count: u32, stride: u32) -> Result<Buffer> {
     let n = count as usize * stride as usize;
-    if n > 3 << 30 {
+    if !stream_fits(count, stride, d.maxBufferLength()) {
         return Err(format!("invalid stream {name}"));
     }
     let mut file: Box<dyn Read> = match File::open(dir.join(name)) {
@@ -673,6 +699,9 @@ fn wave_rows(w: u32, h: u32, lanes: u32, expensive: bool) -> u32 {
 /// archive by arbitrary scene sizes. Position, color and power stay dynamic.
 fn lamp_defines(lamps: &[[[f32; 4]; 6]]) -> String {
     let mut code = String::new();
+    if lamps.iter().any(|l| l[0][3] == 5.) {
+        code.push_str("#define NB_SPOT_CONES 1\n");
+    }
     if lamps.iter().any(|l| l[4][3] >= 64.) {
         code.push_str("#define NB_LAMP_POLICY 1\n");
     }
@@ -871,6 +900,11 @@ fn render_inner<'scope>(
     }
     let debug_interval = std::env::var("NB_DEBUG_INTERVAL").as_deref() == Ok("1");
     let mut debug = format!("{debug}#define NB_BORDER {}\n", u8::from(spec.border.is_some()));
+    if spec.project {
+        debug.push_str(&format!(
+            "#define NB_PROJECT_CAPTURE 1\n#define NB_CONTACT_BASE {WALK_WORDS}u\n"
+        ));
+    }
     if debug_interval {
         debug.push_str("#define NB_DEBUG_INTERVAL 1\n");
     }
@@ -883,9 +917,16 @@ fn render_inner<'scope>(
         Err(std::env::VarError::NotPresent) => spec.camera_passes.map_or(spec.camera[5][3] > 0., |v| v[3] > 0.),
         _ => return Err("invalid film AO request".into()),
     };
-    let debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
-    let with_guides = std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
-    if with_guides && (profile || staged || std::env::var_os("NB_DENOISED_FD").is_none()) {
+    let mut debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
+    let project_denoise = spec.project && spec.project_denoise;
+    // OIDN assumes independent pixel noise. Keep the saved camera filter
+    // but draw from its inverse CDF, so a noisy path never enters neighbouring
+    // pixels. Keep the per-group film and its interruption recovery.
+    if project_denoise {
+        debug.push_str("#define NB_PROJECT_DENOISE 1\n");
+    }
+    let with_guides = project_denoise || std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
+    if with_guides && (profile || staged || (!project_denoise && std::env::var_os("NB_DENOISED_FD").is_none())) {
         return Err("camera guides require in-frame denoising".into());
     }
     let live = std::env::var("NB_LIVE_FILM").as_deref() == Ok("1");
@@ -941,7 +982,7 @@ fn render_inner<'scope>(
         || spec.assets.is_empty()
         || spec.assets.len() > 32768
         || spec.lamps.len() > 4096
-        || c.corners > 60000000
+        || !stream_fits(c.corners, 32, d.maxBufferLength())
         || c.points > 44000000
         || c.placements > 2000000
         || c.placements == 0
@@ -972,7 +1013,10 @@ fn render_inner<'scope>(
     let mut max_regs = 0;
     let mut layouts = Layouts::default();
     let mut shadows = Shadows::default();
-    let mut features = features::Features::default();
+    let mut features = features::Features {
+        project: spec.project,
+        ..Default::default()
+    };
     // A fresh exporter may still be computing MikkTSpace and decoding
     // image data. Only the immutable graph and indexed mesh counts are needed
     // to specialize the pipeline. Never submit a ray before the final fence.
@@ -991,7 +1035,7 @@ fn render_inner<'scope>(
         } else {
             Program::read_instanced(dir, m, &mut atlas)
         }
-        .map_err(|e| format!("{}: {e}", m["name"]))?;
+        .map_err(|e| material_error(m, &e))?;
         features.observe(m);
         let n = code.len();
         offsets.push((
@@ -1175,8 +1219,28 @@ fn render_inner<'scope>(
     let parts = ribbons::partition(&mut spec.assets)?;
     let meshes = build_budget::Meshes::new(&spec.assets)?;
     let mut copies = Vec::new();
+    let root_inputs = spec
+        .assets
+        .iter()
+        .map(|s| {
+            if spec.project && s.stride > 0 {
+                let material = spec.materials.get(s.mat).ok_or("strand material index")?;
+                ribbons::Channels::read(s, material, c.extra).map_err(|e| material_error(material, &e))
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
     if !parts.is_empty() {
-        ribbons::cluster(&spec.assets, &parts, &mut points, &mut arcs, &mut roots)?;
+        ribbons::cluster(
+            &spec.assets,
+            &parts,
+            &mut points,
+            &mut arcs,
+            &mut roots,
+            &mut channels,
+            &root_inputs,
+        )?;
     }
     if !parts.is_empty() || !meshes.extra.is_empty() {
         let mut expanded = ribbons::expand(&parts, &mut descriptors, data, &mut copies)?;
@@ -1197,11 +1261,20 @@ fn render_inner<'scope>(
     } else {
         u32::MAX
     };
+    // Project visibility, contact queries and optional camera guides add
+    // work per path even on small meshes. Preserve the single-row minimum
+    // on wide images and leave the existing hard limits above in effect.
+    let row_limit = if spec.project {
+        row_limit.min((8192 / w / dispatch_lanes).max(1))
+    } else {
+        row_limit
+    };
+    let serial_bands = dense_scene || spec.project;
     let mut instances = buf_with(d, &descriptors).ok_or("instances")?;
     drop(descriptors);
     let mut meta = vec![];
     let mut index = vec![];
-    for s in &spec.assets {
+    for (s, root_input) in spec.assets.iter().zip(root_inputs) {
         let &(offset, flags, attrs) = offsets.get(s.mat).ok_or("material index")?;
         let base = s.base as u64;
         let count = s.count as u64;
@@ -1211,7 +1284,7 @@ fn render_inner<'scope>(
             || nch > 8
             || if stride > 0 {
                 stride < 4
-                    || nch > 1
+                    || (nch > 1 && root_input.is_none())
                     || base + stride * count > c.points as u64
                     || s.channel as u64 + count > c.strands as u64
                     || !matches!(attrs, 0)
@@ -1221,11 +1294,14 @@ fn render_inner<'scope>(
                     || (attrs != 0 && attrs as u64 != 3 * count)
             }
         {
-            return Err("invalid geometry span".into());
+            return Err(material_error(&spec.materials[s.mat], "invalid geometry span"));
         }
         // Hair uses the last lane for root UVs. A solid triangle can
         // instead reference the interior shader on the same physical hit.
-        let mut extra = u32::from(spec.materials[s.mat]["channels"][0][0] == "uv");
+        let mut extra = root_input.map_or_else(
+            || u32::from(spec.materials[s.mat]["channels"][0][0] == "uv"),
+            ribbons::Channels::packed,
+        );
         let mut flags = flags;
         if non_tree_clamp && stride == 0 && mesh_emission(&spec.materials[s.mat]) {
             if can_draw[s.mat] {
@@ -1293,7 +1369,8 @@ fn render_inner<'scope>(
         .collect();
     // Independent inverse-CDF camera samples allow each pixel to stop
     // without tracing a halo or correlating the inputs to the denoiser.
-    let filter = if noise_target.is_some() {
+    let independent = noise_target.is_some() || project_denoise;
+    let filter = if independent {
         buf_with(d, &spec.pixel_filter.inverse())
     } else if reconstruct && spec.pixel_filter == footprint::Filter::Gaussian {
         buf_with(d, &footprint::gaussian(radius))
@@ -1358,7 +1435,7 @@ fn render_inner<'scope>(
     // A shared footprint can spread one outlier to adjacent pixels.
     // The adaptive inverse-CDF path has independent footprints instead.
     let scattered_guides = with_guides && reconstruct && wave && shadows.scattering;
-    let shared_scatter = scattered_guides && noise_target.is_none();
+    let shared_scatter = scattered_guides && !independent;
     let post_filter = !optical_tree && (noise_target.is_none() || detail);
     let primary_match = post_filter && scattered_guides && noise_target.is_some() && !extended_film;
     let mut peak = d.currentAllocatedSize();
@@ -1776,6 +1853,7 @@ fn render_inner<'scope>(
         with_guides && clean.is_some() && ao_pass,
     )?;
     let mut denoise_ms = Vec::new();
+    let mut project_denoiser = None;
     let path_stats = if with_guides && reconstruct {
         Some(
             d.newBufferWithLength_options(
@@ -1807,11 +1885,7 @@ fn render_inner<'scope>(
         None
     };
     let reconstruction = if reconstruct {
-        let weight_bytes = if estimate.is_some() {
-            8
-        } else {
-            (w * h * group) as usize * 8
-        };
+        let weight_bytes = if independent { 8 } else { (w * h * group) as usize * 8 };
         let weights = d
             .newBufferWithLength_options(weight_bytes, MTLResourceOptions::StorageModePrivate)
             .ok_or("filter weights")?;
@@ -1890,10 +1964,16 @@ fn render_inner<'scope>(
     let mut stream_counts = vec![];
     // A shader guard trips only on an invalid or exhausted walk.
     // The frame must fail closed rather than publish incomplete lighting.
-    let words = if debug_interval { WALK_WORDS } else { 1 };
+    let words = if spec.project {
+        WALK_WORDS + spec.assets.len()
+    } else if debug_interval {
+        WALK_WORDS
+    } else {
+        1
+    };
     // The host may retire a band while the next one writes its guard.
     // Match the two counter slots. Interval diagnostics stay serial.
-    let status = || buf_with(d, &[0u32; WALK_WORDS][..words]).ok_or("walk status");
+    let status = || buf_with(d, &vec![0u32; words]).ok_or("walk status");
     let faults = [status()?, status()?];
     let diagnostics = || {
         if debug_interval {
@@ -1913,10 +1993,13 @@ fn render_inner<'scope>(
     // queue scan / permutation, each path stage and the final film filter.
     // Separate command buffers add overhead; never mix these with timings.
     let split = std::env::var_os("NB_INSTANCED_TIMESTAMPS").is_some();
-    // NB_FOOTPRINT keeps per-lane trace results separate from history.
-    // Only this adaptive production path has a verified replay boundary.
+    // In a standalone project NB_FOOTPRINT gives every camera lane a
+    // fresh weight, film and guide slot. Only reconstruction updates the
+    // accumulated frame. As in adaptive mode we can discard an interrupted
+    // group up to that boundary, even after earlier groups have completed.
+    let private_project_film = spec.project && mapped.is_none() && !extended_film;
     let replayable = reconstruction.is_some()
-        && estimate.is_some()
+        && (estimate.is_some() || private_project_film)
         && !profile
         && !split
         && !debug_interval
@@ -2092,7 +2175,7 @@ fn render_inner<'scope>(
             // previous one, so the GPU never idles while this thread wakes,
             // reads counts and encodes. Sizing lags by one measured band.
             let pipelined =
-                wave && !deferred && !split && !profile && !debug_interval && !dense_scene && continuations.is_some();
+                wave && !deferred && !split && !profile && !debug_interval && !serial_bands && continuations.is_some();
             let mut serial_tail = false;
             let mut inflight: Option<QueuedBand> = None;
             let mut sequence = 0usize;
@@ -2389,11 +2472,16 @@ fn render_inner<'scope>(
                                 enc.endEncoding();
                                 encoded.set(encoded.get() + 1);
                                 let more_stages = stage + 1 < steps;
-                                let limit = retry.limit(throttle.get().trace(stage_capacity, steps, dense_scene));
+                                // Even a two-row band with several inline visibility walks
+                                // can impede desktop interaction. Split at stage fences so
+                                // the sample IDs, continuation order and filter stay intact.
+                                let batch_steps = if spec.project { steps.min(2) } else { steps };
+                                let limit =
+                                    retry.limit(throttle.get().trace(stage_capacity, batch_steps, serial_bands));
                                 if (more_stages || has_film)
                                     && (split
                                         || (more_stages && encoded.get() >= limit.stages)
-                                        || (!more_stages && (replayable || dense_scene || throttle.get().active())))
+                                        || (!more_stages && (replayable || serial_bands || throttle.get().active())))
                                 {
                                     boundary(&mut cb, if phase == 1 { "visibility" } else { "trace_shade" }, stage)?;
                                 }
@@ -2700,9 +2788,9 @@ fn render_inner<'scope>(
                 .map_err(|e| e.to_string())?;
         }
         handoff.push(write_start.elapsed().as_secs_f64() * 1e3);
-        if let Some(slot) = &clean {
+        if project_denoise || clean.is_some() {
             let start = Instant::now();
-            if crate::oidn::device_kind() != Some("metal") {
+            if !project_denoise && crate::oidn::device_kind() != Some("metal") {
                 return Err("instanced denoising requires Metal OIDN".into());
             }
             let inv = 1.0 / spp as f32;
@@ -2719,8 +2807,10 @@ fn render_inner<'scope>(
             } else {
                 None
             };
-            for (offset, buffer) in [(0, Some(slot)), (32, clean_ao.as_ref())] {
-                let Some(buffer) = buffer else { continue };
+            for (offset, buffer) in [(0, clean.as_ref()), (32, clean_ao.as_ref())] {
+                if buffer.is_none() && !(project_denoise && offset == 0) {
+                    continue;
+                }
                 let color: Vec<[f32; 3]> = pixels
                     .par_chunks_exact(if extended_film { 64 } else { 48 })
                     .map(|p| {
@@ -2730,6 +2820,22 @@ fn render_inner<'scope>(
                         })
                     })
                     .collect();
+                if project_denoise {
+                    // The standalone command owns the complete film and both
+                    // guides. Keep alpha and the raw input separate from OIDN.
+                    let (albedo, normal) = aux.as_ref().ok_or("missing project camera guides")?;
+                    let (rgb, device) =
+                        crate::oidn::denoise_camera_film(w as usize, h as usize, &color, albedo, normal)
+                            .ok_or("project denoising failed, check OIDN or pass --no-denoise")?;
+                    if rgb.len() != color.len() || !rgb.iter().flatten().all(|v| v.is_finite()) {
+                        return Err("invalid project denoiser output".into());
+                    }
+                    let bytes: Vec<_> = rgb.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                    std::fs::write(dir.join("denoised.rgb"), bytes).map_err(|e| e.to_string())?;
+                    project_denoiser = Some(format!("oidn_{device}"));
+                    break;
+                }
+                let buffer = buffer.ok_or("missing denoised output mapping")?;
                 // Camera statistics are available only with a reconstructed,
                 // guided Combined. Never use them on compositor data passes.
                 let stats = path_stats.as_ref().filter(|_| offset == 0).map(|buffer| {
@@ -2833,7 +2939,22 @@ fn render_inner<'scope>(
     } else {
         Value::Null
     };
-    let mut report = json!({"geometry_wait_ms":geometry_wait_ms,"bootstrap_ms":bootstrap_ms,"setup_ms":setup_ms,"timestamps":timestamps,"archive":cache,"staged":staged,"attribute_wait_ms":wait_ms,"texture_ms":texture_ms,"shared_filter":reconstruct && estimate.is_none(),"effective_controls":effective,"specialized_layouts":if specialize {layouts.bodies.len()} else {0},"sample_group":group,"compact":!features.extended,"lobe_slots":features.slots(),"border":spec.border,"continuations":stream_counts,"stages":stages,"ribbon":round,"query":query,"resolve_ms":shadows_ms,"shadow_variants":shadows.bodies.len(),"shadow_vm":shadows.fallback,"scattering":shadows.scattering,"device":d.name().to_string(),"metal_rt":d.supportsRaytracing(),"apple9":d.supportsFamily(MTLGPUFamily::Apple9),"replay":diagnostic,"handoff_ms":handoff,"spp":spp,"seed":seed,"width":w,"height":h,"prep_ms":prep,"load_ms":ready,"pipeline_ready_ms":pipeline_ms,"bvh_ready_ms":bvh_done,"intervals":intervals,"ms":times,"trace_ms":gpu,"metal":peak,"max_registers":max_regs});
+    let mut report = json!({"geometry_wait_ms":geometry_wait_ms,"bootstrap_ms":bootstrap_ms,"setup_ms":setup_ms,"timestamps":timestamps,"archive":cache,"staged":staged,"attribute_wait_ms":wait_ms,"texture_ms":texture_ms,"shared_filter":reconstruct && !independent,"effective_controls":effective,"specialized_layouts":if specialize {layouts.bodies.len()} else {0},"sample_group":group,"compact":!features.extended,"lobe_slots":features.slots(),"border":spec.border,"continuations":stream_counts,"stages":stages,"ribbon":round,"query":query,"resolve_ms":shadows_ms,"shadow_variants":shadows.bodies.len(),"shadow_vm":shadows.fallback,"scattering":shadows.scattering,"device":d.name().to_string(),"metal_rt":d.supportsRaytracing(),"apple9":d.supportsFamily(MTLGPUFamily::Apple9),"replay":diagnostic,"handoff_ms":handoff,"spp":spp,"seed":seed,"width":w,"height":h,"prep_ms":prep,"load_ms":ready,"pipeline_ready_ms":pipeline_ms,"bvh_ready_ms":bvh_done,"intervals":intervals,"ms":times,"trace_ms":gpu,"metal":peak,"max_registers":max_regs});
+    if spec.project {
+        let mut contacts = std::collections::BTreeSet::new();
+        for slot in &faults {
+            // SAFETY: all command buffers are fenced. Each project status
+            // buffer has one additional word per validated source mesh.
+            let status = unsafe { std::slice::from_raw_parts(slot.contents().as_ptr().cast::<u32>(), words) };
+            for (id, &partner) in status[WALK_WORDS..].iter().enumerate() {
+                if let Some(other) = partner.checked_sub(1) {
+                    let other = other as usize;
+                    contacts.insert([id.min(other), id.max(other)]);
+                }
+            }
+        }
+        report["surface_contacts"] = json!(contacts);
+    }
     report["texture_upload_ms"] = json!(texture_upload_ms);
     report["node_textures"] = json!(node_textures.len());
     diagnostics();
@@ -2862,7 +2983,9 @@ fn render_inner<'scope>(
     let (count, max_ms, valid) = metal_commands.get();
     report["metal_commands"] = json!({"count":count,"max_ms":max_ms,"valid":valid});
     report["film_ao"] = json!(ao_pass);
-    if clean.is_some() {
+    if let Some(name) = project_denoiser {
+        report["denoiser"] = json!(name);
+    } else if clean.is_some() {
         report["denoise_ao"] = json!(clean_ao.is_some());
         report["denoise_ms"] = json!(denoise_ms);
         report["denoiser"] = json!("metal_oidn");
@@ -2910,6 +3033,23 @@ mod beckmann_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_corner_streams_respect_device_and_stream_limits() {
+        assert!(stream_fits(84_268_380, 32, MAX_STREAM_BYTES));
+        assert!(!stream_fits(84_268_380, 32, 2 << 30));
+        assert!(!stream_fits(100_663_297, 32, usize::MAX));
+        assert!(!stream_fits(u32::MAX, 32, usize::MAX));
+    }
+
+    #[test]
+    fn spot_cones_are_specific_to_new_captures() {
+        let mut lamp = [[0.; 4]; 6];
+        lamp[0][3] = 3.;
+        assert!(!lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
+        lamp[0][3] = 5.;
+        assert!(lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
+    }
 
     #[test]
     fn shadow_terminator_offset_is_per_mesh_and_keeps_curve_indices() {
@@ -3385,6 +3525,8 @@ mod tests {
     fn delta_must_preserve_bindings_and_indices() {
         let m = material(0);
         let mut spec = Spec {
+            project: false,
+            project_denoise: false,
             environment: None,
             environment_bsdf_only: false,
             camera_passes: None,

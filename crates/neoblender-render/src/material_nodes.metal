@@ -279,6 +279,41 @@ inline float3 node_cells(float3 p, float scale, float randomness, uint mode) {
         return (cell + node_cell_jitter(cell) * randomness) * node_div(1.f, scale);
     return float3(mode & 4u ? b : a);
 }
+#ifdef NB_INSTANCED
+// Smooth F1 uses a wider neighbourhood than nearest/second-nearest.
+// Accumulate the attribute along with the polynomial smooth minimum.
+__attribute__((noinline)) float3 node_smooth_cells(float3 p,float scale,float jitter,float smoothness,uint mode){
+    float radius=.5f*saturate(smoothness);
+    if(radius==0.f)return node_cells(p,scale,jitter,mode);
+    float3 base=floor(p*scale),f=p*scale-base,attribute=0.f;
+    float distance=0.f;
+    for(int i=0;i<125;++i){
+        float3 offset=float3(i%5,i/5%5,i/25)-2.f;
+        float3 random=node_cell_jitter(base+offset);
+        float3 cell=offset+saturate(jitter)*random;
+        float next=length(f-cell);
+        float w=i==0 ? 1.f:smoothstep(-radius,radius,distance-next);
+        float bias=w*(1.f-w)*radius;
+        distance=mix(distance,next,w)-bias;
+        attribute=mix(attribute,mode==1u?random:cell,w)-bias/(1.f+3.f*radius);
+    }
+    if(mode==0u)return float3(distance);
+    return mode==1u?attribute:(base+attribute)*node_div(1.f,scale);
+}
+
+inline float node_ridge(float3 p,float detail,float rough,float lac,float offset,float gain){
+    float sum=0.f,weight=1.f,amplitude=1.f;
+    for(int j=0;j<=int(clamp(detail,0.f,15.f));j++){
+        float ridge=offset-abs(snoise_3d(p));
+        float signal=weight*ridge*ridge;
+        sum+=signal*amplitude;
+        weight=saturate(gain*signal);
+        amplitude*=max(0.f,rough);
+        p*=lac;
+    }
+    return sum;
+}
+#endif
 inline float node_gradient(float3 v, uint mode) {
     float x = saturate(v.x);
     switch (mode) {
@@ -841,6 +876,14 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
         }
         case 23:
 #ifdef NB_INSTANCED
+            if (mode & 4u) {
+                uint2 xy=as_type<uint2>(a.xy);
+                val=float3(hash_uint3(xy.x-4u,xy.y-4u,0u-4u),
+                           hash_uint3(xy.x,xy.y,as_type<uint>(1.f)),
+                           hash_uint3(xy.x,xy.y,as_type<uint>(2.f)))/4294967295.f;
+                if (!(mode & 1u)) val=val.xxx;
+                break;
+            }
             if (mode & 2u) {
                 // The 1-, 2- and 3-component procedural hashes share a final
                 // mixer. Adjust all three starting words for the key length.
@@ -933,6 +976,34 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
 #ifdef NB_INSTANCED
         case 40: val=mode==4u?q.n:float3(mode==5u?q.strand.w:mode==0u?float(q.channelStride==0u):q.strand[mode-1u]); break;
         case 41: val=float3(q.window,0);break;
+        case 47: {
+            float3 v=safe_normalize(2.f*a-1.f);
+            float u=dot(v.xy,v.xy)>0.f ? .5f-atan2(v.x,v.y)/TAU_F:0.f;
+            val=is_zero(v)?float3(0):float3(u,.5f+asin(clamp(v.z,-1.f,1.f))*INV_PI_F,0);
+            break;
+        }
+        case 44: {
+            float3 p=a*b.x;
+            float lac=r[k.x].x,dist=r[k.y].x,offset=r[k.z].x,gain=r[k.w].x;
+            if(dist!=0.f)p+=dist*float3(snoise_3d(p+node_offset(0)),snoise_3d(p+node_offset(1)),snoise_3d(p+node_offset(2)));
+            val=float3(node_ridge(p,c.x,d.x,lac,offset,gain));
+            if(mode){
+                val.y=node_ridge(p+node_offset(3),c.x,d.x,lac,offset,gain);
+                val.z=node_ridge(p+node_offset(4),c.x,d.x,lac,offset,gain);
+            }
+            break;
+        }
+        case 45: val=node_smooth_cells(a,b.x,c.x,d.x,mode);break;
+        case 46: {
+            if(mode>=2u){
+                val=b+node_mapping(mode-2u,a-b,float3(0),c,float3(1));
+            }else{
+                float3 v=a-b,axis=safe_normalize(c);
+                float angle=mode?-d.x:d.x;
+                val=is_zero(axis)?a:b+v*cos(angle)+cross(axis,v)*sin(angle)+axis*dot(axis,v)*(1.f-cos(angle));
+            }
+            break;
+        }
 #ifdef NB_HOSEK
         case 43: {
             // Hosek-Wilkie XYZ, evaluated at the linked direction. Clamp the
@@ -970,6 +1041,9 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
 #endif
                 value=buf[q.attributes.x]*weights.x+buf[q.attributes.y]*weights.y+buf[q.attributes.z]*weights.z;
             }
+#ifdef NB_PROJECT_CAPTURE
+            else if(q.channels!=nullptr)value=q.channels[mode/8u];
+#endif
             uint field=mode%8u;
             val=field==3u?float3(value.w):field>=2u?float3(avg3(value.xyz)):value.xyz;
             break;
@@ -1197,6 +1271,14 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
         ior = max(NODE_F(4), 1.e-5f);
         n = is_zero(NODE_RGB(2)) ? q.n : safe_normalize(NODE_RGB(2));
         if(!NB_COMPACT && kind==8u){
+#ifdef NB_PROJECT_CAPTURE
+            // Legacy Velvet and LTC microfiber share the diffuse sheen
+            // classification. tint.x tags Velvet (no LTC transform).
+            if(multi){
+                node_push(cl,aov,want,K_SHEEN,n,w*base,w*base,max(rough,.01f),0.f,float3(1,0,0),0.f,0.f,1.f);
+                continue;
+            }
+#endif
             float3 ltc=sheen_ltc(tab,dot(n,wi),rough);
             if(ltc.x>1.e-5f && ltc.z>1.e-5f){
                 float3 sw=w*base*ltc.z;
@@ -1468,4 +1550,21 @@ inline float3 node_skin_radius(float3 color, float eta) {
     return sqrt(3.f * (1.f - a));
 }
 
+// Convert the authored scattering radius and profile to the coefficients
+// used by both the instanced and the flat random walks.
+inline float node_walk_coefficients(float3 profile, float3 color, float3 radius,
+                                    thread float3 &alpha, thread float3 &sigma) {
+    float g=clamp(profile.y,-.99f,profile.x==2.f?.99f:.9f);
+    if(profile.x==2.f || g<0.f){
+        float3 root=4.20863f*color-sqrt(9.59217f+41.6808f*color+17.7126f*color*color)+4.09712f;
+        float3 q=root*root;
+        alpha=clamp((1.f-q)/(1.f-g*q),0.f,.999999f);
+        sigma=(profile.x==2.f?1.f:4.f*PI_F)/max(radius,float3(1.e-6f));
+    }else if(profile.x==3.f){
+        sigma=1.f/max(radius*node_skin_radius(color,clamp(profile.z,1.01f,3.8f)),float3(1.e-6f));
+    }
+    // Legacy and skin coefficients are parameterized by a reduced mean free path.
+    if(profile.x!=2.f && g>=0.f)sigma/=1.f-g;
+    return g;
+}
 #endif // NB_PLAIN_GRAPH

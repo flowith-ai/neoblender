@@ -359,11 +359,25 @@ impl Bands {
         if self.rate.trial.is_none() && paths <= self.rate.next && self.rate.next - paths < self.stride {
             self.rate.restrict(paths);
         }
-        let was_trial = self.trial_pending();
+        let trial = self.rate.trial;
         self.rate.observe(paths, ms);
         if self.trial_pending() {
             self.limited_rows = limited.then_some(rows);
-        } else if !was_trial {
+        } else if let Some(before) = trial {
+            // A capacity-limited trial can cut cost substantially and still
+            // overshoot. Start the refill from its measured row rate instead
+            // of repeatedly restoring an over-budget strip during cooldown.
+            // Keep the nominal ceiling and ignore partial tails or stalls.
+            if self.limited_rows.is_some()
+                && rows >= 2
+                && rows < remaining
+                && ms > self.target() * 1.12
+                && ms < before * 0.75
+            {
+                let grant = (rows as f64 * self.target() / ms) as u32;
+                self.limited_rows = Some(grant.clamp(2, rows));
+            }
+        } else {
             // The first refill restores at most the pre-probe grant. The
             // cooldown only delays new trials. Finishing it must not jump
             // directly from a few rows to the nominal full queue.
@@ -454,6 +468,20 @@ mod tests {
             assert_eq!(n, expected);
             b.record(y, n, 150.);
             y += n;
+        }
+    }
+
+    #[test]
+    fn expensive_capacity_limited_probe_recovers_from_measured_work() {
+        for (cost, grant) in [(48., 3), (96., 18), (8., 18)] {
+            let mut s = Bands::camera(128, 512, true, false, false);
+            assert!(s.next(0, 128) > 18);
+            s.record(0, 18, 96.);
+            assert_eq!(s.next(18, 110), 9);
+            s.record(18, 9, cost);
+            assert_eq!(s.next(27, 101), grant);
+            s.record(27, grant, 8.);
+            assert_eq!(s.next(27 + grant, 101 - grant), 2 * grant);
         }
     }
 
