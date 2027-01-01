@@ -149,6 +149,7 @@ typedef struct NbcRenderOut {
     uint64_t adapt_samples;     // camera samples traced in total
     uint32_t optix_passes;      // completed orientations for region reuse
     float optix_intensity;      // in/out: measured full-frame HDR intensity, zero to measure
+    int32_t narrow_halo;        // in: -1 to decide, 0/1 for a crop. out: full-film decision
 } NbcRenderOut;
 
 int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *err, int errlen);

@@ -160,6 +160,8 @@ pub struct PathTraceOptions {
     pub optix_quality: bool,
     /// For region edits, preserve the full frame's OptiX denoiser decision.
     pub optix_passes: Option<u32>,
+    /// Region edits reuse the full film's convergence neighbourhood.
+    pub optix_narrow_halo: Option<bool>,
     pub denoise: bool,
     pub seed: u64,
     pub view: ViewTransform,
@@ -292,6 +294,13 @@ pub(crate) enum OptixStill {
 }
 
 impl OptixStill {
+    pub(crate) fn auto_tail(spp: u32, denoise: bool) -> bool {
+        denoise
+            && spp <= 5 * crate::adaptive::STEP
+            && neoblender_ir::envvar::var_os("ADAPTIVE").is_none()
+            && !neoblender_ir::envvar::var("ADAPTIVE_MIN").is_ok_and(|v| v.trim() != "0")
+    }
+
     pub(crate) fn adaptive(self, spp: u32, denoise: bool) -> Option<crate::adaptive::Adaptive> {
         use crate::adaptive::Adaptive;
         if !denoise || matches!(self, Self::Legacy | Self::Compact) {
@@ -302,10 +311,7 @@ impl OptixStill {
         }
         // Mapped worlds can have rare, bright texels. Keep the usual
         // convergence rule for long jobs and explicit sampling settings.
-        if spp > 5 * crate::adaptive::STEP
-            || neoblender_ir::envvar::var_os("ADAPTIVE").is_some()
-            || neoblender_ir::envvar::var("ADAPTIVE_MIN").is_ok_and(|v| v.trim() != "0")
-        {
+        if !Self::auto_tail(spp, denoise) {
             return Adaptive::for_still(spp, denoise);
         }
         #[cfg(test)]
@@ -434,6 +440,7 @@ impl Default for PathTraceOptions {
             max_bounces: 12,
             optix_quality: false,
             optix_passes: None,
+            optix_narrow_halo: None,
             denoise: true,
             seed: 42,
             view: ViewTransform::AgX,
@@ -449,6 +456,8 @@ impl Default for PathTraceOptions {
 pub struct PathTraceStats {
     /// Number of OptiX denoiser orientations used for this frame (zero for other filters).
     pub optix_passes: u32,
+    /// Whether isolated near-threshold pixels kept just their own final samples.
+    pub optix_narrow_halo: bool,
     pub trace_ms: f64,
     pub denoise_ms: f64,
     pub denoiser: &'static str,
@@ -6136,6 +6145,8 @@ fn try_trace(
     #[cfg(feature = "cuda")]
     let mut optix_passes = 0;
     #[cfg(feature = "cuda")]
+    let mut optix_narrow_halo = false;
+    #[cfg(feature = "cuda")]
     if gpu_out.is_none() && device != RenderDevice::Cpu {
         let cam = crate::cuda_pt::Camera {
             eye: eye_f,
@@ -6175,6 +6186,7 @@ fn try_trace(
         ) {
             Ok(g) => {
                 optix_passes = g.optix_passes;
+                optix_narrow_halo = g.narrow_halo;
                 if let Some(rgba) = g.rgba {
                     // Denoised and display-transformed on the GPU: nothing left for the CPU.
                     let img = ImageBuffer {
@@ -6191,6 +6203,7 @@ fn try_trace(
                             denoiser: if gpu_denoise { g.denoiser } else { "none" },
                             device: "optix",
                             optix_passes,
+                            optix_narrow_halo,
                             denoise_scale: g.optix_intensity,
                         },
                     ));
@@ -6322,6 +6335,7 @@ fn try_trace(
         #[cfg(feature = "cuda")]
         {
             st.optix_passes = optix_passes;
+            st.optix_narrow_halo = optix_narrow_halo;
         }
     }
     Ok((img, st))
@@ -8399,6 +8413,7 @@ fn finish_hdr<E>(
         PathTraceStats {
             trace_ms,
             optix_passes: 0,
+            optix_narrow_halo: false,
             denoise_ms,
             denoiser,
             device,

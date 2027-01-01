@@ -43,7 +43,7 @@
 static_assert(sizeof(NbParams) == 1184, "NbParams layout");
 static_assert(sizeof(NbImageDesc) == 48 && sizeof(NbTexMat) == 48 && sizeof(NbTexTri) == 48, "texture records");
 static_assert(sizeof(NbcRenderDesc) == 1328, "NbcRenderDesc layout");
-static_assert(sizeof(NbcRenderOut) == 120 && offsetof(NbcRenderOut, optix_passes) == 112, "NbcRenderOut layout");
+static_assert(sizeof(NbcRenderOut) == 128 && offsetof(NbcRenderOut, narrow_halo) == 120, "NbcRenderOut layout");
 
 namespace {
 
@@ -1288,15 +1288,26 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
                     CUdeviceptr lst = g.act_list.ptr, cnt_p = g.adapt_cnt.ptr;
                     unsigned npx32 = (unsigned)npx;
                     float thr = rd->adapt_threshold;
-                    void *cargs[] = {&ac, &aa, &ah, &own, &npx32, &thr};
+                    unsigned tail = rd->P.quality & NB_TAIL_CHECK;
+                    void *cargs[] = {&ac, &aa, &ah, &own, &npx32, &thr, &tail};
                     launch_kernel(km.adapt_check, npx32, cargs);
-                    CK(cu.cuMemsetD8Async(cnt_p, 0, 4, st));
                     unsigned ww = w, hh = h;
-                    void *dargs[] = {&own, &ah, &lst, &cnt_p, &ww, &hh};
-                    launch_kernel(km.adapt_dilate, npx32, dargs, max_grid);
-                    uint32_t n_live = 0;
-                    CK(cu.cuMemcpyDtoHAsync(&n_live, cnt_p, 4, st));
-                    CK(cu.cuStreamSynchronize(st));
+                    auto compact = [&](unsigned narrow) {
+                        CK(cu.cuMemsetD8Async(cnt_p, 0, 4, st));
+                        void *dargs[] = {&own, &ah, &lst, &cnt_p, &ww, &hh, &narrow};
+                        launch_kernel(km.adapt_dilate, npx32, dargs, max_grid);
+                        uint32_t count = 0;
+                        CK(cu.cuMemcpyDtoHAsync(&count, cnt_p, 4, st));
+                        CK(cu.cuStreamSynchronize(st));
+                        return count;
+                    };
+                    // Only reconsider the halo if most of the film would
+                    // still trace the tail. Crops replay the original choice.
+                    uint32_t n_live = compact(tail && out->narrow_halo == 1);
+                    if (tail && out->narrow_halo < 0) {
+                        out->narrow_halo = n_live > npx32 / 2;
+                        if (out->narrow_halo) n_live = compact(1);
+                    }
                     out->adapt_checks++;
                     nact = n_live;
                     L.act_list = lst;

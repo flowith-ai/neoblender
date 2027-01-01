@@ -74,6 +74,7 @@ pub(crate) struct GpuImage {
     /// GPU time of the denoiser (0 without it).
     pub denoise_ms: f64,
     pub optix_passes: u32,
+    pub narrow_halo: bool,
     pub optix_intensity: Option<f32>,
     /// Which GPU denoiser produced `denoised`.
     pub denoiser: &'static str,
@@ -502,7 +503,8 @@ const _: () = assert!(std::mem::size_of::<ImageDescG>() == 48);
 const _: () = assert!(std::mem::size_of::<TexMatG>() == 48);
 const _: () = assert!(std::mem::size_of::<TexTriG>() == 48);
 const _: () = assert!(std::mem::size_of::<RenderDesc>() == 1328);
-const _: () = assert!(std::mem::size_of::<RenderOut>() == 120);
+const _: () = assert!(std::mem::size_of::<RenderOut>() == 128);
+const _: () = assert!(std::mem::offset_of!(RenderOut, narrow_halo) == 120);
 const _: () = assert!(std::mem::offset_of!(RenderOut, optix_passes) == 112);
 const _: () = assert!(std::mem::size_of::<TriG>() == 48);
 const _: () = assert!(std::mem::size_of::<TriV>() == 48);
@@ -803,6 +805,7 @@ struct RenderOut {
     adapt_samples: u64,
     optix_passes: u32,
     optix_intensity: f32,
+    narrow_halo: i32,
 }
 
 impl Default for RenderOut {
@@ -826,6 +829,7 @@ impl Default for RenderOut {
             adapt_samples: 0,
             optix_passes: 0,
             optix_intensity: 0.0,
+            narrow_halo: -1,
         }
     }
 }
@@ -1602,6 +1606,7 @@ pub(crate) fn render(
     const ORDERED_ENV: u32 = 2;
     const DUAL_FILTER: u32 = 4;
     const BUDGET_FILTER: u32 = 8;
+    const TAIL_CHECK: u32 = 16;
     let quality = plan != OptixStill::Legacy;
     let ordered = plan == OptixStill::Ordered;
     ctx.validate_cuda_visibility()?;
@@ -1699,7 +1704,10 @@ pub(crate) fn render(
         OptixStill::Legacy => 0,
         OptixStill::Compact => QUALITY,
         OptixStill::Refractive => QUALITY | DUAL_FILTER,
-        OptixStill::Ordered => QUALITY | ORDERED_ENV | DUAL_FILTER,
+        OptixStill::Ordered => {
+            let tail = adaptive.is_some() && OptixStill::auto_tail(spp, denoise);
+            QUALITY | ORDERED_ENV | DUAL_FILTER | if tail { TAIL_CHECK } else { 0 }
+        }
         OptixStill::Uniform => {
             QUALITY
                 | match opts.window.and(opts.optix_passes) {
@@ -1775,7 +1783,10 @@ pub(crate) fn render(
     let mut albedo = Vec::new();
     let mut normal = Vec::new();
     let mut den = Vec::new();
-    let mut out = RenderOut::default();
+    let mut out = RenderOut {
+        narrow_halo: opts.window.and(opts.optix_narrow_halo).map_or(-1, i32::from),
+        ..Default::default()
+    };
     if quality && opts.window.is_some() && opts.optix_passes.is_some_and(|p| p > 0) {
         out.optix_intensity = opts
             .denoise_scale
@@ -1834,6 +1845,7 @@ pub(crate) fn render(
         normal: to_rgb(normal),
         denoise_ms: if denoise { out.denoise_ms } else { 0.0 },
         optix_passes: out.optix_passes,
+        narrow_halo: out.narrow_halo == 1,
         optix_intensity: (out.optix_passes > 0 && out.optix_intensity.is_finite() && out.optix_intensity > 0.)
             .then_some(out.optix_intensity),
         denoised,
