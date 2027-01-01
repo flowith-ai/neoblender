@@ -14,6 +14,7 @@ fn triangle() -> (Asset, Material) {
             flags: 0,
             attrs: 6,
             channels: 2,
+            strand_channels: None,
             power: 0.,
         },
     )
@@ -34,9 +35,15 @@ fn hair_counts_control_points_and_roots_separately() {
     let (mut asset, mut material) = triangle();
     asset.stride = 4;
     material.attrs = 0;
+    material.channels = 1;
     assert!(mesh(&asset, &material, [0, 11, 0, 9]).is_ok());
     assert!(mesh(&asset, &material, [0, 11, 0, 8]).is_err());
     assert!(mesh(&asset, &material, [0, 10, 0, 9]).is_err());
+    material.channels = 2;
+    assert!(mesh(&asset, &material, [0, 11, 4, 9]).is_err());
+    material.strand_channels = Some([0, 7]);
+    assert!(mesh(&asset, &material, [0, 11, 4, 9]).is_ok());
+    assert!(mesh(&asset, &material, [0, 11, 3, 9]).is_err());
     asset.stride = 1;
     assert!(mesh(&asset, &material, [0, 11, 0, 9]).is_err());
 }

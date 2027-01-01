@@ -19,6 +19,8 @@ struct Spec {
     width: u32,
     height: u32,
     camera: [Row; 10],
+    basis: String,
+    round_strands: bool,
     assets: Vec<Asset>,
     materials: Vec<Value>,
     lamps: Vec<[Row; 6]>,
@@ -46,7 +48,7 @@ struct Mesh {
     shader: u32,
     channels: u32,
     flags: u32,
-    reserved: u32,
+    strand_start: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -136,6 +138,7 @@ struct Material {
     flags: u32,
     attrs: usize,
     channels: usize,
+    strand_channels: Option<[u32; 2]>,
     power: f32,
 }
 
@@ -219,6 +222,10 @@ fn material(
         flags,
         attrs,
         channels,
+        strand_channels: m
+            .get("strand_channels")
+            .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
+            .transpose()?,
         power,
     })
 }
@@ -233,11 +240,24 @@ fn mesh(s: &Asset, m: &Material, sizes: [usize; 4]) -> Result<Mesh, String> {
                 || ch + count * 3 * m.channels > channels
                 || (m.attrs != 0 && m.attrs != 3 * count)
         } else {
-            stride < 2 || base + count * stride > points || ch + count > roots || m.attrs != 0
+            stride < 4 || base + count * stride > points || ch + count > roots || m.attrs != 0
         }
     {
         return Err("invalid geometry span in evaluated project".into());
     }
+    let strand_start = if let Some([start, first]) = m.strand_channels {
+        let index = s.channel.checked_sub(first).ok_or("invalid strand ordinal")? as usize;
+        let offset = start as usize + index * m.channels;
+        if stride == 0 || m.channels < 2 || offset + count * m.channels > channels {
+            return Err("invalid strand channel span".into());
+        }
+        offset as u32
+    } else {
+        if stride != 0 && m.channels > 1 {
+            return Err("missing strand channels".into());
+        }
+        0
+    };
     Ok(Mesh {
         base: s.base,
         count: s.count,
@@ -246,7 +266,7 @@ fn mesh(s: &Asset, m: &Material, sizes: [usize; 4]) -> Result<Mesh, String> {
         shader: m.offset,
         channels: m.channels as u32,
         flags: m.flags,
-        reserved: 0,
+        strand_start,
     })
 }
 
@@ -284,8 +304,15 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
     let points = read::<4>(dir, "points.bin")?;
     let channels = read::<4>(dir, "channels.bin")?;
     let roots = read::<8>(dir, "roots.bin")?;
+    let arcs = read::<1>(dir, "arcs.bin")?;
+    if points.len() != arcs.len() || (!points.is_empty() && spec.basis != "catmull_rom") {
+        return Err("unsupported strand basis or invalid arc lengths".into());
+    }
     if !points.is_empty() {
-        notes.insert("OptiX preview: round linear segments in place of Catmull-Rom curves/ribbons, interpolated Hair Info and first root layer only".to_string());
+        notes.insert("OptiX preview: Hair Info random and surface shading on fibers are approximate".into());
+        if !spec.round_strands {
+            notes.insert("OptiX preview: round Catmull-Rom curves replace camera-facing ribbons".into());
+        }
     }
     let mut meshes = Vec::new();
     for asset in &spec.assets {
@@ -381,7 +408,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
         flags,
         reserved: 0,
     };
-    let buffers: [&[u8]; 11] = [
+    let buffers: [&[u8]; 12] = [
         cast_slice(&meshes),
         cast_slice(&placements),
         cast_slice(&corners),
@@ -393,6 +420,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
         cast_slice(&world),
         cast_slice(&lights),
         cast_slice(&emitters),
+        cast_slice(&arcs),
     ];
     let ptrs = buffers.map(<[u8]>::as_ptr);
     let bytes = buffers.map(<[u8]>::len);

@@ -8,7 +8,7 @@ struct ProjectGpu {
     OptixModule module = nullptr, curves = nullptr;
     OptixProgramGroup group[4] = {};
     OptixPipeline pipeline = nullptr;
-    DBuf input[11], film, records, params, temp, indices, placements, top;
+    DBuf input[12], film, records, params, temp, indices, placements, top;
     std::vector<DBuf> geometry;
     OptixShaderBindingTable sbt = {};
 
@@ -37,7 +37,7 @@ struct ProjectGpu {
         auto pco = pipeline_options();
         pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
         pco.pipelineLaunchParamsVariableName = "project";
-        if (hair) pco.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR;
+        if (hair) pco.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM;
         OptixModuleCompileOptions mco = {};
         mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_LEVEL_3;
         mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
@@ -47,7 +47,7 @@ struct ProjectGpu {
         if (r != OPTIX_SUCCESS) fail("project module: %s: %s", optixGetErrorName(r), log);
         if (hair) {
             OptixBuiltinISOptions opts = {};
-            opts.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR;
+            opts.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
             opts.buildFlags = build_flags;
             OX(optixBuiltinISModuleGet(g.optix, &mco, &pco, &opts, &curves));
         }
@@ -112,7 +112,7 @@ struct ProjectGpu {
             const auto &m = src.mesh[i];
             if (!m.stride) continue;
             for (unsigned j = 0; j < m.count; ++j)
-                for (unsigned k = 0; k + 1 < m.stride; ++k)
+                for (unsigned k = 0; k + 3 < m.stride; ++k)
                     segments.push_back(j * m.stride + k);
         }
         upload(indices, segments.data(), segments.size() * 4, g.stream);
@@ -137,8 +137,8 @@ struct ProjectGpu {
                 width = vb + 12;
                 bi.type = OPTIX_BUILD_INPUT_TYPE_CURVES;
                 auto &c = bi.curveArray;
-                c.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR;
-                c.numPrimitives = m.count * (m.stride - 1);
+                c.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
+                c.numPrimitives = m.count * (m.stride - 3);
                 c.numVertices = m.count * m.stride;
                 c.vertexBuffers = &vb;
                 c.widthBuffers = &width;
@@ -180,10 +180,10 @@ struct ProjectGpu {
         p.core.ftab = g.ftab.ptr;
         p.core.fc_transmission = 1;
         p.info = info;
-        const void *host[11];
-        CUdeviceptr device[11];
+        const void *host[12];
+        CUdeviceptr device[12];
         memcpy(host, &src, sizeof host);
-        for (int i = 0; i < 11; ++i) {
+        for (int i = 0; i < 12; ++i) {
             upload(input[i], host[i], bytes[i], g.stream);
             device[i] = input[i].ptr;
         }

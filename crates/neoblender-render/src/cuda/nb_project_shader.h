@@ -31,17 +31,27 @@ NB_INLINE SurfacePoint project_point(ProjectHit h, float3 p, float3 wi, const Pr
     q.pixel = fmaxf(1.e-6f, h.t * (project.info.camera[4][2] - project.info.camera[4][0]) / project.info.width);
     const float *a = project.buf.instance[h.inst].a;
     if (m.stride) {
-        unsigned strand = h.prim / (m.stride - 1), seg = h.prim % (m.stride - 1);
-        const float *v = project.buf.points + 4 * (m.base + strand * m.stride + seg);
+        unsigned strand = h.prim / (m.stride - 3), k = m.base + h.prim + 3 * strand + 1;
+        const float4 *v = reinterpret_cast<const float4 *>(project.buf.points) + k;
         const float *r = project.buf.roots + 8 * (m.channel + strand);
-        q.local = mix3(v3(v), v3(v + 4), h.u);
-        q.tangent = safe_normalize(direction(a, v3(v + 4) - v3(v)));
-        q.n = q.ng = safe_normalize(p - position(a, q.local));
+        // The snapshot includes one tangent control at either end. Interpolate
+        // position and radius with the same cubic basis as the built-in IS.
+        float4 va = (v[1] - v[-1]) * .5f, vb = (v[2] - v[0]) * .5f;
+        float4 c = (v[1] - v[0]) * 3.f - va * 2.f - vb, d = (v[0] - v[1]) * 2.f + va + vb;
+        float4 point = v[0] + (va + (c + d * h.u) * h.u) * h.u;
+        float4 deriv = va + (c * 2.f + d * (3.f * h.u)) * h.u;
+        q.local = xyz(point);
+        float3 tangent = direction(a, xyz(deriv));
+        q.tangent = safe_normalize(tangent);
+        float3 delta = p - position(a, q.local);
+        float slope = deriv.w / fmaxf(1.e-8f, length(tangent));
+        float3 radial = delta - q.tangent * dot(delta, q.tangent);
+        q.n = q.ng = safe_normalize(safe_normalize(radial) - q.tangent * slope);
         if (dot(q.n, wi) < 0.f) q.n = q.ng = -q.n;
         q.bitangent = cross(q.n, q.tangent);
         q.uv = f3(r[0], r[1], 0);
         q.color = (m.flags & 4u) ? f4(q.uv, 1) : f4(v3(r + 4), r[7]);
-        q.strand = make_float4((seg + h.u) / (m.stride - 1), r[2], 2 * mixf(v[3], v[7], h.u),
+        q.strand = make_float4(mixf(project.buf.arcs[k], project.buf.arcs[k + 1], h.u), r[2], 2 * point.w,
                                to_unit(hash_u32(unsigned(fabsf(r[3])))));
         return q;
     }
@@ -430,6 +440,11 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
                 x = value_at(reinterpret_cast<const float4 *>(project.buf.channels) + m.channel +
                                  (mode / 8) * m.count * 3,
                              hit.prim, q.bary);
+            else if (m.channels > 1) {
+                unsigned strand = hit.prim / (m.stride - 3);
+                x = reinterpret_cast<const float4 *>(
+                    project.buf.channels)[m.strand_start + strand * m.channels + mode / 8];
+            }
             unsigned field = mode % 8;
             v = field == 3 ? f3(x.w) : (field == 2 || field == 4) ? f3(avg3(xyz(x))) : xyz(x);
             break;

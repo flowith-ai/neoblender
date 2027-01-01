@@ -5,7 +5,7 @@
 
 struct ProjectMesh {
     uint32_t base, count, stride, channel;
-    uint32_t shader, channels, flags, reserved;
+    uint32_t shader, channels, flags, strand_start;
 };
 struct ProjectInstance {
     float a[16];
@@ -28,6 +28,7 @@ struct ProjectBuffers {
     const ProjectInstance *instance;
     const float *corners, *points, *channels, *roots, *nodes, *atlas, *world, *lights;
     const ProjectEmitter *emitter;
+    const float *arcs;
 };
 struct ProjectLaunch {
     NbLaunch core;
@@ -38,4 +39,4 @@ struct ProjectLaunch {
     uint32_t first, rows, sample, batch;
 };
 static_assert(sizeof(ProjectInfo) == 208 && sizeof(ProjectMesh) == 32 && sizeof(ProjectFilm) == 48, "project ABI");
-static_assert(sizeof(ProjectBuffers) == 11 * 8, "64-bit project pointers");
+static_assert(sizeof(ProjectBuffers) == 12 * 8, "64-bit project pointers");
