@@ -5054,15 +5054,6 @@ fn still_filter<T>(stage: &str, result: Result<T, String>) -> Result<T, String> 
     result.map_err(|e| format!("Metal still denoiser {stage} failed: {e}"))
 }
 
-// A command can finish while its owner is still preparing the next pass.
-// Keep each trace's scene setup, submission and shared scratch leases
-// together across these gaps. Do not hold this across frames, deferred
-// post-processing or the lifetime of a resident session.
-pub(crate) fn trace_lease() -> Result<std::sync::MutexGuard<'static, ()>, String> {
-    static LEASE: Mutex<()> = Mutex::new(());
-    LEASE.lock().map_err(|_| "Metal trace lock poisoned".into())
-}
-
 /// Trace the selected pixels. With MetalNn, run the denoiser on the same
 /// queue directly from the accumulation buffers, at nn_scale if supplied.
 #[allow(clippy::too_many_arguments)]
@@ -5078,7 +5069,6 @@ pub(crate) fn render(
     plan: Option<&crate::lightmix::GroupPlan>,
     mut still: Option<&mut StillBuffers>,
 ) -> Result<GpuImage, String> {
-    let _trace = trace_lease()?;
     let epoch = crate::metal_work::Epoch::current();
     let core = plan.is_some() || crate::renderer_core_enabled();
     let mut progress = ReferenceProgress::new(
@@ -10135,7 +10125,6 @@ impl GpuAnimSession {
     }
 
     pub(crate) fn new(ctx: &Ctx, had_opaque_ties: bool) -> Result<Self, String> {
-        let _trace = trace_lease()?;
         let epoch = crate::metal_work::Epoch::current();
         if ctx.mats.iter().any(|m| m.m.anisotropic > 0.0 || m.m.graph.is_some()) {
             return Err("anisotropic / node-graph materials render on the CPU path tracer".into());
@@ -10634,6 +10623,11 @@ impl GpuAnimSession {
         }
         ae.endEncoding();
         crate::metal_work::commit(&cb)?;
+        // Do not let a trace consume a failed refit. A subsequent buffer
+        // can look successful and even produce the expected sample count
+        // for rays which missed the entire scene.
+        wait_anim_command(&cb, "build/refit")?;
+        self.epoch.check()?;
         self.pending_as = Some((cb, do_rebuild));
         Ok(())
     }

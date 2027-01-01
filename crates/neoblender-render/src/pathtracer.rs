@@ -9749,9 +9749,6 @@ impl AnimSequenceRenderer {
             let Some(gpu) = gpu.filter(|_| !self.metal_failed) else {
                 break 'incremental;
             };
-            // Refitting a pose and tracing it are one operation. Keep the
-            // whole shutter together, even when a prior band has retired.
-            let _trace = crate::metal_pt::trace_lease()?;
             let (cam_main, ap_main, foc_main) = resolve_gpu_camera(scene, frame, aspect);
             let to_pt_cam = |cf: &crate::temporal::CameraFrame, ap: f32, foc: f32| crate::metal_pt::Camera {
                 eye: cf.eye,
