@@ -276,3 +276,34 @@ fn zoom_keeps_auto_framed_pose_and_roll_uses_animated_up() {
         }
     }
 }
+
+#[test]
+fn camera_crosses_the_world_up_pole_between_keys() {
+    let mut s = scene();
+    s.cameras[0].target = [0.; 3];
+    let mut path = track(
+        "main",
+        AnimChannel::CameraPos,
+        &[(10., -1., Easing::Linear), (14., 2., Easing::Linear)],
+    );
+    for key in &mut path.keyframes {
+        key.value = [0., key.value[0], 2.];
+    }
+    s.animations.push(path);
+    let bytes = export_glb_bytes(&s).unwrap();
+    let doc = Doc::parse(&bytes, None).unwrap();
+    assert!(verify(&doc, &s).issues.is_empty());
+    let (times, values) = samples(&doc, 1);
+    // The reference changes sign abruptly. SLERP must not spread that
+    // half-turn over the entire frame containing the pole.
+    let up_y = |q: &[f64]| -2. * (q[1] * q[2] + q[0] * q[3]);
+    let mut flips = 0;
+    for (i, t) in times.windows(2).enumerate() {
+        let q = &values[4 * i..];
+        if up_y(q) * up_y(&q[4..]) < 0. {
+            flips += 1;
+            assert!(t[1] - t[0] < 1e-6);
+        }
+    }
+    assert_eq!(flips, 1);
+}

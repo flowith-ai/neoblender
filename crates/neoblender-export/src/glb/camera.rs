@@ -1,7 +1,7 @@
 //! Camera channels use the same clip clock as node transforms. A linear
 //! change in millimetres gives a nonlinear change in vertical field of view.
 use super::{animation, view_pose};
-use neoblender_ir::{AnimTrack, Camera, CameraOptics, Easing, Keyframe, Quat, Scene, Timeline};
+use neoblender_ir::{AnimTrack, Camera, CameraOptics, Easing, Keyframe, Quat, Scene, Timeline, Vec3};
 use neoblender_kernel::{camera_at, FrameSampler};
 use serde_json::{json, Value};
 
@@ -56,9 +56,9 @@ impl<'a> Shot<'a> {
 
     /// Only automatic framing needs evaluated geometry. Zoom must leave
     /// the original lens in place while the kernel computes the distance.
-    pub fn pose(&self, scene: &Scene, frames: &mut FrameSampler<'_>, f: f64) -> ([f64; 3], [f64; 4]) {
+    fn eye_target(&self, scene: &Scene, frames: &mut FrameSampler<'_>, f: f64) -> ([f64; 3], [f64; 3]) {
         let c = self.camera;
-        let (p, t) = if self.auto {
+        if self.auto {
             let evaluated = camera_at(scene, frames.sample(f), Some(&c.id)).expect("camera belongs to the scene");
             (evaluated.position, evaluated.target)
         } else {
@@ -66,8 +66,12 @@ impl<'a> Shot<'a> {
                 self.position.and_then(|tr| tr.sample(f)).unwrap_or(c.position),
                 self.target.and_then(|tr| tr.sample(f)).unwrap_or(c.target),
             )
-        };
-        (p, view_pose(p, t, c.up_at(f)))
+        }
+    }
+
+    pub fn pose(&self, scene: &Scene, frames: &mut FrameSampler<'_>, f: f64) -> ([f64; 3], [f64; 4]) {
+        let (p, t) = self.eye_target(scene, frames, f);
+        (p, view_pose(p, t, self.camera.up_at(f)))
     }
 
     fn has_roll(&self) -> bool {
@@ -87,7 +91,21 @@ impl<'a> Shot<'a> {
             &self.camera.up_keys,
             false,
         )?;
-        if self.has_roll() {
+        // Even world-up shots can roll abruptly when the renderer switches
+        // reference axes overhead. Test the closest approach to the Z axis
+        // between samples, without retiming ordinary unrolled camera paths.
+        let mut crosses_pole = || {
+            let mut previous = None;
+            points.iter().any(|&(_, f)| {
+                let (p, t) = self.eye_target(scene, frames, f);
+                let v = Vec3::from_array(p) - Vec3::from_array(t);
+                let a = previous.replace(v).unwrap_or(v);
+                let xy = Vec3::new(v.x - a.x, v.y - a.y, 0.);
+                let closest = a.lerp(v, (-a.dot(xy) / xy.length_sq().max(1e-30)).clamp(0., 1.));
+                closest.z * closest.z > 0.998001 * closest.length_sq()
+            })
+        };
+        if self.has_roll() || crosses_pole() {
             // glTF SLERPs orientations. The IR interpolates eye, target and
             // up separately. A symmetric roll can agree at the midpoint
             // but disagree on both sides, so probe the quarters as well.
