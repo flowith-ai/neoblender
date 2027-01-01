@@ -645,6 +645,39 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_cpu_coating_matches_explicit_transport_defaults() {
+        let mut scene = build_rich_test_scene();
+        for mat in scene.materials.values_mut() {
+            *mat = Material::preset("car_paint");
+            mat.clearcoat = 1.;
+            mat.metallic = 0.;
+            mat.roughness = 0.38;
+        }
+        let opts = PathTraceOptions {
+            width: 96,
+            height: 64,
+            samples: 16,
+            seed: 9,
+            device: crate::RenderDevice::Cpu,
+            denoise: false,
+            ..Default::default()
+        };
+        let draw = |s: &Scene| {
+            let frame = evaluate_static(s, 0., &BTreeMap::new());
+            let (img, stats) = render_pathtrace_with_stats(s, &frame, &opts);
+            assert_eq!(stats.device, "cpu");
+            img.rgba
+        };
+        let ordinary = draw(&scene);
+        scene.render_settings.clamp_indirect = Some(10.);
+        scene.render_settings.filter_glossy = Some(1.);
+        let explicit = draw(&scene);
+        let changed = ordinary.iter().zip(explicit).filter(|(a, b)| **a != *b).count();
+        assert_eq!(changed, 0, "pinning existing defaults changed the coat");
+    }
+
     // Pinning the two existing defaults used to change the transport
     // convention on raw Metal stills, even with an identical camera,
     // mesh and sampling sequence. A coat makes this easy to detect.

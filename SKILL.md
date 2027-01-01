@@ -35,7 +35,7 @@ neoblender eval out/shot.nb --pathtrace out/final.png --quality final -W 1920 -H
    Denoised Metal stills at 12 or more samples and 262,144–8,847,360 pixels (including UHD)
    automatically use the improved sampler and two OIDN passes when supported. Leave the seed
    unset for automatic device selection. For a fixed seed request `--device gpu` explicitly.
-   Keep the full frame's settings for region edits. To restore the older path, set
+   Keep the full frame's settings for region edits. To restore the older sampling and denoising path, set
    `NB_METAL_QUALITY=0` before starting the CLI or worker and render a new full frame.
    See [Metal stills](docs/metal-stills.md) for fallback conditions.
    For a cutout PNG use `--pathtrace out.png --device cpu --transparent`. Remove any visible

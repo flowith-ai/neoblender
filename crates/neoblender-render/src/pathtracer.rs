@@ -5732,6 +5732,27 @@ fn project_camera(
     (post_rays, aperture, focus)
 }
 
+fn has_partial_coverage(ctx: &Ctx<'_>) -> bool {
+    ctx.mats
+        .iter()
+        .any(|m| m.transparency > 0.0 || m.maps.as_ref().is_some_and(|mp| mp.has_alpha()))
+}
+
+// Transport is film-wide, including secondary rays. Keep the same coat
+// convention for native stills, regardless of denoiser and memory budget.
+// Preserve author settings under alpha traversal and in reference modes.
+fn resolve_still_coat(ctx: &mut Ctx<'_>) {
+    if !cfg!(target_arch = "wasm32")
+        && ctx.transport.directional == 0
+        && !crate::renderer_core_enabled()
+        && !physics_reference()
+        && ctx.mats.iter().any(|m| m.m.clearcoat > WEIGHT_CUTOFF)
+        && !has_partial_coverage(ctx)
+    {
+        ctx.transport.directional = 1;
+    }
+}
+
 fn prepare_still(
     scene: &Scene,
     frame: &EvaluatedFrame,
@@ -5740,7 +5761,12 @@ fn prepare_still(
     sample_emission_maps: bool,
     lap: impl Fn(&str, Instant),
 ) -> (Ctx<'static>, crate::haze::CameraRays, f32, f32) {
-    prepare_still_with_motion(scene, frame, opts, want_cpu_bvh, sample_emission_maps, lap, None)
+    // Includes both LightMix capture paths, whose unmodified group sum
+    // must reproduce an ordinary still.
+    let (mut ctx, rays, aperture, focus) =
+        prepare_still_with_motion(scene, frame, opts, want_cpu_bvh, sample_emission_maps, lap, None);
+    resolve_still_coat(&mut ctx);
+    (ctx, rays, aperture, focus)
 }
 
 fn prepare_still_with_motion(
@@ -5926,13 +5952,17 @@ fn try_trace(
             device == RenderDevice::Cpu,
         )
     } else {
-        let (built, rays, aperture, focus) = prepare_still(
+        // This entry also serves movie samples and other GPU backends.
+        // Apply native still conventions only inside the relevant render
+        // branch, including a CPU fallback after a failed GPU submission.
+        let (built, rays, aperture, focus) = prepare_still_with_motion(
             scene,
             frame,
             opts,
             device == RenderDevice::Cpu || !gpu_backend_available(),
             device == RenderDevice::Cpu,
             lap,
+            None,
         );
         fresh = built;
         (&mut fresh, rays, aperture, focus)
@@ -5980,7 +6010,7 @@ fn try_trace(
         let cycles = scene.cycles.is_some() || source().is_some();
         // Raw beauty must not need an OIDN device just to match the
         // denoised beauty's coating and specular attenuation. Keep the
-        // old transport for opt-outs and the low-memory fallback.
+        // profile decision independent of the shared coating rule.
         let profile = eligible
             && neoblender_ir::envvar::var("METAL_QUALITY").as_deref() != Ok("0")
             && resident_metal_still(true, cycles, spp, win.film_npx(), true, || {
@@ -6000,11 +6030,7 @@ fn try_trace(
     #[cfg(not(target_os = "macos"))]
     let quality_still = false;
     #[cfg(target_os = "macos")]
-    let partial_coverage = directional_still
-        && ctx
-            .mats
-            .iter()
-            .any(|m| m.transparency > 0.0 || m.maps.as_ref().is_some_and(|mp| mp.has_alpha()));
+    let partial_coverage = directional_still && has_partial_coverage(ctx);
     #[cfg(not(target_os = "macos"))]
     let partial_coverage = false;
     #[cfg(target_os = "macos")]
@@ -6060,6 +6086,8 @@ fn try_trace(
         let original_directional = ctx.transport.directional;
         if directional_still && !partial_coverage {
             ctx.transport.directional = 1;
+        } else if pass.is_none() {
+            resolve_still_coat(ctx);
         }
         let traced = crate::metal_pt::render(
             ctx,
@@ -6192,6 +6220,9 @@ fn try_trace(
         Some(g) => g,
         None if require_gpu => return Err("GPU tracing failed".into()),
         None => {
+            if single_frame {
+                resolve_still_coat(ctx);
+            }
             // If GPU fallback occurred after skipping CPU BVH, build the CPU BVH and rebuild mesh light indices.
             if ctx.cpu_bvh.get().is_none() {
                 let bvh = Bvh::build_still(std::mem::take(&mut ctx.tris));

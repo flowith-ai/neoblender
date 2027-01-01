@@ -1999,7 +1999,7 @@ USAGE:
     --shots <out.png>      Contact sheet of studio presets
     --pathtrace <out.png>  Built-in path tracer (Metal, NVIDIA OptiX with CUDA builds, or CPU) with denoising
                            On Mac, supported denoised Metal stills use two OIDN passes automatically
-                           (12+ spp, 262144 to 8847360 pixels). NB_METAL_QUALITY=0 restores the older path.
+                           (12+ spp, 262144 to 8847360 pixels). NB_METAL_QUALITY=0 restores older sampling and denoising.
       --region x,y,w,h       Re-render only this rectangle (pixels, or fractions like 0.25,0.2,0.5,0.4) and lay it
                              into the last render (<out.png>, or --over <last.png>); same -W/-H/-s/--look/--exposure
       --revert               Put back the pixels the last --region render replaced (again: lay them in again)
