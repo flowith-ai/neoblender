@@ -917,8 +917,14 @@ fn render_inner<'scope>(
         Err(std::env::VarError::NotPresent) => spec.camera_passes.map_or(spec.camera[5][3] > 0., |v| v[3] > 0.),
         _ => return Err("invalid film AO request".into()),
     };
-    let debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
+    let mut debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
     let project_denoise = spec.project && spec.project_denoise;
+    // OIDN assumes independent pixel noise. Keep the saved camera filter
+    // but draw from its inverse CDF, so a noisy path never enters neighbouring
+    // pixels. Keep the per-group film and its interruption recovery.
+    if project_denoise {
+        debug.push_str("#define NB_PROJECT_DENOISE 1\n");
+    }
     let with_guides = project_denoise || std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
     if with_guides && (profile || staged || (!project_denoise && std::env::var_os("NB_DENOISED_FD").is_none())) {
         return Err("camera guides require in-frame denoising".into());
@@ -1363,7 +1369,8 @@ fn render_inner<'scope>(
         .collect();
     // Independent inverse-CDF camera samples allow each pixel to stop
     // without tracing a halo or correlating the inputs to the denoiser.
-    let filter = if noise_target.is_some() {
+    let independent = noise_target.is_some() || project_denoise;
+    let filter = if independent {
         buf_with(d, &spec.pixel_filter.inverse())
     } else if reconstruct && spec.pixel_filter == footprint::Filter::Gaussian {
         buf_with(d, &footprint::gaussian(radius))
@@ -1428,7 +1435,7 @@ fn render_inner<'scope>(
     // A shared footprint can spread one outlier to adjacent pixels.
     // The adaptive inverse-CDF path has independent footprints instead.
     let scattered_guides = with_guides && reconstruct && wave && shadows.scattering;
-    let shared_scatter = scattered_guides && noise_target.is_none();
+    let shared_scatter = scattered_guides && !independent;
     let post_filter = !optical_tree && (noise_target.is_none() || detail);
     let primary_match = post_filter && scattered_guides && noise_target.is_some() && !extended_film;
     let mut peak = d.currentAllocatedSize();
@@ -1878,11 +1885,7 @@ fn render_inner<'scope>(
         None
     };
     let reconstruction = if reconstruct {
-        let weight_bytes = if estimate.is_some() {
-            8
-        } else {
-            (w * h * group) as usize * 8
-        };
+        let weight_bytes = if independent { 8 } else { (w * h * group) as usize * 8 };
         let weights = d
             .newBufferWithLength_options(weight_bytes, MTLResourceOptions::StorageModePrivate)
             .ok_or("filter weights")?;
@@ -2936,7 +2939,7 @@ fn render_inner<'scope>(
     } else {
         Value::Null
     };
-    let mut report = json!({"geometry_wait_ms":geometry_wait_ms,"bootstrap_ms":bootstrap_ms,"setup_ms":setup_ms,"timestamps":timestamps,"archive":cache,"staged":staged,"attribute_wait_ms":wait_ms,"texture_ms":texture_ms,"shared_filter":reconstruct && estimate.is_none(),"effective_controls":effective,"specialized_layouts":if specialize {layouts.bodies.len()} else {0},"sample_group":group,"compact":!features.extended,"lobe_slots":features.slots(),"border":spec.border,"continuations":stream_counts,"stages":stages,"ribbon":round,"query":query,"resolve_ms":shadows_ms,"shadow_variants":shadows.bodies.len(),"shadow_vm":shadows.fallback,"scattering":shadows.scattering,"device":d.name().to_string(),"metal_rt":d.supportsRaytracing(),"apple9":d.supportsFamily(MTLGPUFamily::Apple9),"replay":diagnostic,"handoff_ms":handoff,"spp":spp,"seed":seed,"width":w,"height":h,"prep_ms":prep,"load_ms":ready,"pipeline_ready_ms":pipeline_ms,"bvh_ready_ms":bvh_done,"intervals":intervals,"ms":times,"trace_ms":gpu,"metal":peak,"max_registers":max_regs});
+    let mut report = json!({"geometry_wait_ms":geometry_wait_ms,"bootstrap_ms":bootstrap_ms,"setup_ms":setup_ms,"timestamps":timestamps,"archive":cache,"staged":staged,"attribute_wait_ms":wait_ms,"texture_ms":texture_ms,"shared_filter":reconstruct && !independent,"effective_controls":effective,"specialized_layouts":if specialize {layouts.bodies.len()} else {0},"sample_group":group,"compact":!features.extended,"lobe_slots":features.slots(),"border":spec.border,"continuations":stream_counts,"stages":stages,"ribbon":round,"query":query,"resolve_ms":shadows_ms,"shadow_variants":shadows.bodies.len(),"shadow_vm":shadows.fallback,"scattering":shadows.scattering,"device":d.name().to_string(),"metal_rt":d.supportsRaytracing(),"apple9":d.supportsFamily(MTLGPUFamily::Apple9),"replay":diagnostic,"handoff_ms":handoff,"spp":spp,"seed":seed,"width":w,"height":h,"prep_ms":prep,"load_ms":ready,"pipeline_ready_ms":pipeline_ms,"bvh_ready_ms":bvh_done,"intervals":intervals,"ms":times,"trace_ms":gpu,"metal":peak,"max_registers":max_regs});
     if spec.project {
         let mut contacts = std::collections::BTreeSet::new();
         for slot in &faults {

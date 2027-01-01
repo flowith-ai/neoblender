@@ -217,6 +217,7 @@ mod metal {
         let seed = job["seed"].as_u64().unwrap() as u32;
         let report = neoblender_render::huge::instanced::render(&scratch.0, samples, seed, 1, "combined")
             .map_err(|e| format!("NeoBlender Metal render failed: {e}"))?;
+        details["shared_filter"] = report["shared_filter"].clone();
         if details["denoising"] == true {
             details["denoiser"] = report["denoiser"].clone();
         }

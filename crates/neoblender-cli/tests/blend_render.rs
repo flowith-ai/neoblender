@@ -179,6 +179,7 @@ fn native_combined_passes_through_the_saved_compositor() {
     let details = &result["artifacts"][0]["details"];
     assert_eq!(details["engine"], "neoblender-metal");
     assert_eq!(details["denoising"], true);
+    assert_eq!(details["shared_filter"], false);
     assert!(details["denoiser"].as_str().unwrap().starts_with("oidn_"));
     assert_eq!(details["compositing"], true);
     let mut reader = png::Decoder::new(fs::File::open(dir.join("negative.png")).unwrap())

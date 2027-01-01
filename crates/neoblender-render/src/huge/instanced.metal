@@ -1434,7 +1434,7 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
 #endif
     // With independent inverse-CDF draws the camera filter is already
     // in the sampling density. All AOVs and guides use the same prefix.
-#if NB_ADAPTIVE
+#if NB_ADAPTIVE || NB_PROJECT_DENOISE
     constexpr int extent=0;
 #elif NB_FILTER_GAUSS
     constexpr int extent=2;
@@ -1457,6 +1457,8 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
                 uint a=(lane*batch.h+sy)*batch.w+sx;
 #if NB_ADAPTIVE
                 if(camera_class_a(prefix + lane)) halfSum += paths[a].rgb.xyz;
+#endif
+#if NB_ADAPTIVE || NB_PROJECT_DENOISE
                 constexpr float weight=1.f;
 #else
                 float4 w=float4(weights[a]);
@@ -2237,12 +2239,12 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         seed=hash_u32(pixel^hash_u32(sid+1u));
         float4 cameraSample=next4(stream,net);
         float2 jitter=cameraSample.xy;
-#if NB_ADAPTIVE
+#if NB_ADAPTIVE || NB_PROJECT_DENOISE
         // Cycles integrate_camera_sample centres the first filter draw even
         // without a Z pass. Keep the lens sample and the rest of the stream.
         if(!sid)jitter=float2(.5f);
 #endif
-#if NB_FOOTPRINT && !NB_ADAPTIVE
+#if NB_FOOTPRINT && !NB_ADAPTIVE && !NB_PROJECT_DENOISE
         device const float4 *cdf=reinterpret_cast<device const float4 *>(filter);
         float4 fx=camera_cell(cdf,jitter.x,cell.x,batch.w);
         float4 fy=camera_cell(cdf,jitter.y,cell.y,batch.h);
