@@ -3820,6 +3820,57 @@ fn still_guided_filter_preserves_texture_and_removes_an_independent_residual() {
 }
 
 #[test]
+fn still_guided_filter_preserves_relief_at_constant_albedo() {
+    if !system_default_device().is_some_and(|d| d.supportsRaytracing()) {
+        return;
+    }
+    // A shallow three-pixel ridge changes irradiance without changing
+    // albedo. Both still profiles must keep its lit and shaded facets.
+    let w = 19usize;
+    let albedo = vec![[0.32; 3]; w * w];
+    let normals: Vec<_> = (0..w * w)
+        .map(|i| {
+            let x = [0.016_f32, 0., -0.016][i % w % 3];
+            [x, 0., (1. - x * x).sqrt()]
+        })
+        .collect();
+    let lit: Vec<_> = normals.iter().map(|n| [0.5 + n[0] * 0.4; 3]).collect();
+    for trans in [false, true] {
+        let mut out = lit.clone();
+        smooth_still(w as u32, w as u32, &mut out, &albedo, &normals, trans).unwrap();
+        for x in 6..=11 {
+            let i = 9 * w + x;
+            assert!(
+                (out[i][0] - lit[i][0]).abs() < 1e-6,
+                "trans={trans} x={x}: {:?} vs {:?}",
+                out[i],
+                lit[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn still_guided_filter_preserves_coherent_bands_with_flat_guides() {
+    if !system_default_device().is_some_and(|d| d.supportsRaytracing()) {
+        return;
+    }
+    let w = 19usize;
+    let albedo = vec![[0.32; 3]; w * w];
+    let normals = vec![[0., 0., 1.]; w * w];
+    // A diagonal shadow has no albedo or normal boundary. Its coherent
+    // gradients must not be mistaken for isolated reconstruction error.
+    let lit: Vec<_> = (0..w * w)
+        .map(|i| [if (i % w + i / w) % 4 < 2 { 0.50 } else { 0.51 }; 3])
+        .collect();
+    for trans in [false, true] {
+        let mut out = lit.clone();
+        smooth_still(w as u32, w as u32, &mut out, &albedo, &normals, trans).unwrap();
+        assert_eq!(out, lit);
+    }
+}
+
+#[test]
 #[ignore = "requires an idle Metal ray-tracing GPU"]
 fn core_metal_plane_filter_gradients() {
     let (w, h) = (17usize, 49usize);

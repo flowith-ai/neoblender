@@ -2735,14 +2735,17 @@ inline float projected_weight(thread const Ctx &c,float3 p,uint i,float3 normal)
     float g=light_local_weight(c,p,i);
     if (c.P->env_solid & STILL_RECEIVER) {
         if (i >= c.P->n_lights || is_zero(normal)) return g;
-        // A uniform world is sampled through the BSDF alone. Compare
-        // a sun to area emitters using both projected weights. Keep
-        // positive support for finite discs and quantized grazing normals.
-        if (c.lights[i].kind == 2u && (c.P->env_solid & 1u)) {
-            float cosine = dot(c.lights[i].a.xyz, normal);
-            return g * (.05f + .95f * max(cosine, 0.f));
+        // A specialized panel list proves every finite light is a rectangle.
+        if (FC_RECT_ENTRIES == 0u) {
+            // A uniform world is sampled through the BSDF alone. Compare
+            // a sun to area emitters using both projected weights. Keep
+            // positive support for finite discs and quantized grazing normals.
+            if (c.lights[i].kind == 2u && (c.P->env_solid & 1u)) {
+                float cosine = dot(c.lights[i].a.xyz, normal);
+                return g * (.05f + .95f * max(cosine, 0.f));
+            }
+            if (c.lights[i].kind != 0u) return g;
         }
-        if (c.lights[i].kind != 0u) return g;
         float3 to = c.lights[i].a.xyz - p;
         float cosine = dot(to,normal) * rsqrt(dot(to,to) + 1.e-12f);
         return g * (.03f + .97f * max(cosine, 0.f));
@@ -2845,8 +2848,7 @@ inline float light_sel_pdf(thread const Ctx &c, float3 p, uint target, float3 no
     return (1.0f - LIGHT_MIX_FLOOR) * (tw / sum_w) + LIGHT_MIX_FLOOR / float(n_pos);
 }
 
-inline bool select_light(thread const Ctx &c, float3 p, float u, thread uint &out_idx, thread float &out_psel,
-                         float3 normal, thread float *part = nullptr) {
+inline bool select_light(thread const Ctx &c, float3 p, float u, thread uint &out_idx, thread float &out_psel, float3 normal) {
     uint n = FC_RECT_ENTRIES != 0u ? FC_RECT_ENTRIES : (FC_ANIM_LIGHTS ? FC_ANIM_LIGHTS : c.P->n_sel);
     if (n == 0u) return false;
     float mode = SOLID_STILL ? 0.f : c.P->fast_gi.z;
@@ -2920,10 +2922,8 @@ inline bool select_light(thread const Ctx &c, float3 p, float u, thread uint &ou
     for (uint i = 0u; i < n; ++i) {
         if (ws[i] > 0.0f) {
             float prob = ws[i] * inv_sum + floor_p;
-            float start = acc;
             acc += prob;
             if (u < acc || i == last_pos) {
-                if (part) *part = clamp((u - start) / prob, 0.f, 0.99999994f);
                 out_idx = i; out_psel = prob;
                 return true;
             }
@@ -3215,16 +3215,10 @@ inline bool sample_light(thread const Ctx &c, float3 p, float4 u, thread LightSa
     if (!FC_GRID || mode==0u) {
         if (FC_RECT_PROJECTED && primary && guide.rough>=0.3f && guide.metal<0.35f)
             return projected_emitter(c,p,normal,u,out);
-        // Short panel lists share one ordered partition with the map.
-        // The position within a chosen CDF interval is uniform and can
-        // drive its first coordinate. Other light types keep an independent
-        // emitter choice. Neither selection mass nor reverse MIS changes.
-        bool ordered = (c.P->env_solid & STILL_ORDERED) != 0u;
-        bool partition = ordered && FC_RECT_ENTRIES != 0u;
-        if (ordered && !partition) u = u.zxyw;
-        float part = u.z;
-        if (!select_light(c,p,u.x,idx,psel,normal,partition ? &part : nullptr)) return false;
-        if (partition) u.yz = float2(part, u.y);
+        // Feed the ordered map the first Sobol pair. The independently
+        // scrambled third coordinate selects the emitter.
+        if (c.P->env_solid & STILL_ORDERED) u = u.zxyw;
+        if (!select_light(c,p,u.x,idx,psel,normal)) return false;
         return sample_emitter(c,p,u,idx,psel,out);
     }
     float correction;
@@ -10677,19 +10671,28 @@ kernel void still_smooth_plane(device const packed_float3 *color [[buffer(0)]],
         dst[i] = packed_float3(c + delta * (1.f/33.f));
         return;
     }
-    // Test local texture agreement on a denser stencil when the
-    // guides are not constant. Correlated detail belongs to the
-    // material. Independent fluctuations are residual lighting noise.
-    if (args.w != 0u) {
+    // Normal-only relief has no albedo correlation. Check every tap,
+    // including the odd offsets skipped by the wider plane stencil.
+    // Defer to the original plane test when the dense neighbourhood
+    // is not flat. This also keeps its response to very shallow relief.
+    bool flat = args.w != 0u;
+    if (flat) {
         float3 d = 0.f, q = 0.f, u = 0.f, r = 0.f, cov = 0.f;
-        float3 lo = 0.f, hi = 0.f;
-        for (int y = -2; y <= 2; ++y) {
+        float3 lo = 0.f, hi = 0.f, tensor = 0.f;
+        for (int y = -2; flat && y <= 2; ++y) {
             for (int x = -2; x <= 2; ++x) {
                 int j = int(i) + y*int(size.x) + x;
+                float3 dn = float3(normal[j]) - n;
+                if (dot(dn,dn) > 1e-8f) { flat = false; break; }
                 float3 v = float3(color[j]) - c;
                 float3 f = float3(albedo[j]) - a;
                 lo = min(lo, v);
                 hi = max(hi, v);
+                if (abs(x) < 2 && abs(y) < 2) {
+                    float3 dx = float3(color[j+1]) - float3(color[j-1]);
+                    float3 dy = float3(color[j+size.x]) - float3(color[j-size.x]);
+                    tensor += float3(dot(dx,dx), dot(dx,dy), dot(dy,dy));
+                }
                 d += v;
                 q += v*v;
                 u += f;
@@ -10697,27 +10700,36 @@ kernel void still_smooth_plane(device const packed_float3 *color [[buffer(0)]],
                 cov += v*f;
             }
         }
-        float3 m = d * 0.04f;
-        float3 b = u * 0.04f;
-        float3 vc = max(q * 0.04f - m*m, 0.f);
-        float3 va = max(r * 0.04f - b*b, 0.f);
-        float cc = dot(cov * 0.04f - b*m, float3(1.f));
-        float corr = saturate(cc * rsqrt(max(1.e-20f, dot(vc,float3(1.f))*dot(va,float3(1.f)))));
-        float t = maxc(abs(c)) * (args.w == RESIDUAL_OPAQUE ? 0.022f : 0.04f) + 0.00015f;
-        float v = maxc(vc) / (t*t);
-        float texture = smoothstep(0.25f, 0.65f, corr);
-        // With transmission the guide can describe a different layer.
-        // Exclude correlated detail instead of fitting that layer.
-        float gain = 0.72f * (1.f - texture);
-        if (args.w == RESIDUAL_OPAQUE) {
-            // Fit a scalar lighting term in the near neighbourhood,
-            // then smooth the residual only. Preserve an albedo edge
-            // with a proportional change in outgoing radiance.
-            float fit = max(0.f, cc) / (dot(va,float3(1.f)) + 1.e-8f);
-            m = clamp(m - b * fit, lo, hi);
-            gain = (1.f - texture * .45f) * (1.f - smoothstep(.0025f,.02f,maxc(va)));
+        if (flat) {
+            // Narrow shadows and gloss bands can have two flat guides.
+            // Preserve them when the smaller eigenvalue of the local
+            // structure tensor is below 3% of total gradient energy.
+            // Require RMS contrast across the nine gradients to exceed
+            // the same residual scale used by the variance test below.
+            float t = maxc(abs(c)) * (args.w == RESIDUAL_OPAQUE ? 0.022f : 0.04f) + 0.00015f;
+            float trace = tensor.x + tensor.z;
+            if (trace > 9.f*t*t && tensor.x*tensor.z - tensor.y*tensor.y < .0291f*trace*trace) return;
+            float3 m = d * 0.04f;
+            float3 b = u * 0.04f;
+            float3 vc = max(q * 0.04f - m*m, 0.f);
+            float3 va = max(r * 0.04f - b*b, 0.f);
+            float cc = dot(cov * 0.04f - b*m, float3(1.f));
+            float corr = saturate(cc * rsqrt(max(1.e-20f, dot(vc,float3(1.f))*dot(va,float3(1.f)))));
+            float v = maxc(vc) / (t*t);
+            float texture = smoothstep(0.25f, 0.65f, corr);
+            // With transmission the guide can describe a different layer.
+            // Exclude correlated detail instead of fitting that layer.
+            float gain = 0.72f * (1.f - texture);
+            if (args.w == RESIDUAL_OPAQUE) {
+                // Fit a scalar lighting term in the near neighbourhood,
+                // then smooth the residual only. Preserve an albedo edge
+                // with a proportional change in outgoing radiance.
+                float fit = max(0.f, cc) / (dot(va,float3(1.f)) + 1.e-8f);
+                m = clamp(m - b * fit, lo, hi);
+                gain = (1.f - texture * .45f) * (1.f - smoothstep(.0025f,.02f,maxc(va)));
+            }
+            dst[i] = packed_float3(c + m * (gain / (1.f + v*v)));
         }
-        dst[i] = packed_float3(c + m * (gain / (1.f + v*v)));
     }
     float3 sum = 0.f, sq = 0.f;
     for (uint y = p.y - 4u; y <= p.y + 4u; y += 2u) {
@@ -10735,7 +10747,7 @@ kernel void still_smooth_plane(device const packed_float3 *color [[buffer(0)]],
     float r = maxc(max(sq * 0.04f - mean * mean, 0.f)) / (sigma * sigma);
     // Narrow shadows and caustics on uniform receivers have no
     // material edge. Attenuate the wide blur earlier on those films.
-    if (args.w == RESIDUAL_TRANSMISSION) r *= 3.f;
+    if (flat && args.w == RESIDUAL_TRANSMISSION) r *= 3.f;
     dst[i] = packed_float3(c + mean / (1.f + r*r));
 }
 
