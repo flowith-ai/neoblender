@@ -225,6 +225,12 @@ class ProjectSurface(Surface):
                 "legacy Hair BSDF on curves: reflection/transmission can leave backlit strands too dark"
             )
         if n.type == "BSDF_PRINCIPLED" and not n.mute:
+            sss = n.inputs["Subsurface Weight"]
+            if depth and (sss.is_linked or sss.default_value > 0):
+                self.issues.append(
+                    "mixed subsurface profiles share a sampled continuation, "
+                    "scattering near overlapping surfaces can differ"
+                )
             transmission = n.inputs["Transmission Weight"]
             normal = n.inputs["Normal"]
             if normal.is_linked and (transmission.is_linked or transmission.default_value > 0):

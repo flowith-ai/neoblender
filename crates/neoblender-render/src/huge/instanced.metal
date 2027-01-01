@@ -998,7 +998,7 @@ inline bool lamp_next(float2 mass,float x,float2 upper,float budget){
     float low=fma(-upper.x,budget,edge);
     return high>=fma(upper.y,budget,-fma(mass.y,x,low));
 }
-__attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBuffers &b,uint count,float3 p,float3 u,bool spatialMis=false,uint receiver=0u,bool surface=true,float skyColumn=-1.f,uint bounce=0u,bool temper=false,uint excluded=0u){
+__attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBuffers &b,uint count,float3 p,float3 u,bool spatialMis=false,uint receiver=0u,bool surface=true,float skyColumn=-1.f,uint bounce=0u,bool temper=false,uint excluded=0u,uint reservoirSeed=0u,float3 receiverNormal=float3(0.f)){
     SampledLamp v={};
 #ifdef NB_FIXED_LAMP_COUNT
     count=NB_FIXED_LAMP_COUNT;
@@ -1025,7 +1025,41 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
     total/=budget;
     v.total=total;
     if(u.x<prob){
+#if NB_MESH_LIGHTS
+        // For a scene lit by mesh lights, distant bright emitters and nearby
+        // small ones can have very different solid angles. Resample candidates
+        // at the receiver before tracing one visibility ray. The original
+        // draw already includes 1/pdf. Conditional on the set, the multiplier
+        // below gives each candidate exactly 1/N in expectation. Keep the
+        // original MIS pair (also used on BSDF hits) and scale its clamp.
+        uint trials=bounce==0u?64u:8u;
+        float sum=0.f,chosen=0.f;
+        uint key=hash_u32(reservoirSeed^0xf409acb5u);
+#pragma clang loop unroll(disable)
+        for(uint j=0u;j<trials;++j){
+            uint base=key+4u*j;
+            float3 point=j==0u?u:float3(prob*to_unit(hash_u32(base)),
+                                         to_unit(hash_u32(base+1u)),to_unit(hash_u32(base+2u)));
+            SampledLamp candidate={};
+            if(!draw_emitter(b,cdf,p,point,b.cam[13].z,candidate))continue;
+            float cosine=abs(dot(receiverNormal,candidate.dir));
+            float importance=maxc(candidate.le)*(.05f+.95f*cosine);
+            if(!(importance>0.f && isfinite(importance)))continue;
+            sum+=importance;
+            if(to_unit(hash_u32(base+3u))*sum<importance){
+                chosen=importance;
+                v=candidate;
+                v.total=total;
+            }
+        }
+        if(chosen>0.f){
+            float scale=(sum/float(trials))/chosen;
+            v.le*=scale;
+            v.clampWeight*=scale;
+        }
+#else
         draw_emitter(b,cdf,p,u,b.cam[13].z,v);
+#endif
         return v;
     }
     u.x-=prob;
@@ -2994,8 +3028,14 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #else
         bool useWalk=profile.x==1.f && profile.y==0.f;
 #endif
-        bool walk=useWalk && all(scatter.xyz>=1.e-8f) &&
-                  !mesh.stride && g[11].y==1.f && leaf[0].x==0.f;
+        bool walk=useWalk && all(scatter.xyz>=1.e-8f) && !mesh.stride;
+#ifdef NB_MIXED_PROFILES
+        // node_surface selects the profile and retains the matching
+        // surface frame even when another Principled leaf follows it.
+        walk=walk && (g[11].y>1.f || leaf[0].x==0.f);
+#else
+        walk=walk && g[11].y==1.f && leaf[0].x==0.f;
+#endif
 #else
         constexpr bool walk=false;
 #endif
@@ -3018,7 +3058,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 // A sole remaining lobe has one visibility class.
                 entrySpatialMis=info.depth.x==0u && cl.n==2 && amount==1.f;
 #endif
-                SampledLamp light=draw_lamp(b,batch.lights,p,next4(stream,net).xyz,entrySpatialMis,receiver,true,-1.f,info.depth.x,false,excluded_lights(b,h.instance_id));
+                SampledLamp light=draw_lamp(b,batch.lights,p,next4(stream,net).xyz,entrySpatialMis,receiver,true,-1.f,info.depth.x,false,excluded_lights(b,h.instance_id),hash_u32(seed^step^0x7947d21bu),ng);
                 lamp.total=light.total;
                 if(maxc(light.le)>0.f){
                     float4 eval=visible_bsdf(cl,wi,light.dir,light.mask);
@@ -3126,7 +3166,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 }
             }
 #endif
-            lamp=draw_lamp(b,batch.lights,p,lu.xyz,previousSpatialMis,receiver,true,skyColumn,info.depth.x,temper,excluded_lights(b,h.instance_id));
+            lamp=draw_lamp(b,batch.lights,p,lu.xyz,previousSpatialMis,receiver,true,skyColumn,info.depth.x,temper,excluded_lights(b,h.instance_id),hash_u32(seed^step),ng);
         }
         if(maxc(lamp.le)>0.f){
             float4 eval=visible_bsdf(cl,wi,lamp.dir,lamp.mask);

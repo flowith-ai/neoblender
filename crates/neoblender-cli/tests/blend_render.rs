@@ -268,5 +268,16 @@ fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
             assert!(width > 27, "relative motion at row {y}: {width}");
         }
     }
+
+    // An insufficient shutter budget still produces a named, usable still.
+    let still = invoke(&dir, &["shutter.blend", "--out", "still.png", "--samples", "1"], true);
+    let meta = &still["artifacts"][0]["details"];
+    assert_eq!(meta["frame"], 7);
+    assert!(meta.get("shutter").is_none());
+    assert!(still["warnings"].as_array().unwrap().iter().any(|w| {
+        let note = w.as_str().unwrap();
+        note.contains("Camera / Motion Blur") && note.contains("rendering without motion blur")
+    }));
+    assert!(dir.join("still.png").is_file());
     fs::remove_dir_all(dir).unwrap();
 }

@@ -41,14 +41,15 @@ impl Features {
                 .flatten()
         };
         let mut bound = 0;
-        let mut profiles = 0;
-        for leaf in graph["leaves"].as_array().unwrap() {
+        let leaves = graph["leaves"].as_array().unwrap();
+        for leaf in leaves {
             let sockets = &leaf[2];
             let enabled = |i: usize| literal(&sockets[i]) != Some(0.);
             let kind = leaf[0].as_u64().unwrap();
             if self.project && matches!(kind, 0 | 1) && enabled(27) {
-                profiles += 1;
-                self.mixed_profiles |= profiles > 1;
+                // Even a single scattering profile needs its own frame
+                // if the next leaf can replace normal, roughness or IOR.
+                self.mixed_profiles |= leaves.len() > 1;
             }
             self.beckmann |= kind == 2 && leaf[1] == 2;
             // This is a proposal hint. A linked color may be black at some
@@ -160,6 +161,27 @@ mod tests {
             .push(json!(["bump", 0, [0, 1, 2, 1, 2, 2], []]));
         f.observe(&m);
         assert!(f.bump && !f.mixed);
+    }
+
+    #[test]
+    fn a_single_walk_profile_next_to_other_lobes_preserves_its_entry_frame() {
+        let mut m = program();
+        m["node_graph"]["ops"][2][3][0][0] = json!(1);
+        for project in [false, true] {
+            let mut f = Features {
+                project,
+                ..Default::default()
+            };
+            f.observe(&m);
+            assert_eq!(f.mixed_profiles, project);
+        }
+        m["node_graph"]["leaves"].as_array_mut().unwrap().truncate(1);
+        let mut f = Features {
+            project: true,
+            ..Default::default()
+        };
+        f.observe(&m);
+        assert!(!f.mixed_profiles);
     }
 
     #[test]

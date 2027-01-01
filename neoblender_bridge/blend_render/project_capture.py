@@ -182,14 +182,14 @@ def register_domain(index, material):
         kind in (11, 12, 13) for kind, *_ in material["node_graph"]["leaves"]
     )
     if medium:
-        domains[index] = material["name"]
+        domains[index] = (material.get("project_object", current_object), material["name"])
 
 
 def place_domain(index, placement, o, matrix):
     global initial_domain
     if index not in domains or o.type != "MESH" or not o.visible_camera:
         return
-    label = f"{o.name_full} / {domains[index]} / Volume"
+    label = f"{o.name_full} / {domains[index][1]} / Volume"
     p = matrix.inverted_safe() @ render_camera.matrix_world.translation
     if any(x < lo or x > hi for x, lo, hi in zip(p, o.bound_box[0], o.bound_box[6])):
         return
@@ -405,9 +405,20 @@ def finish(scene, dg, out):
     )
     if initial_domain is not None:
         scene["camera_medium"] = initial_domain[0]
-        if len(domains) > 1:
-            names = ", ".join(sorted(set(domains.values())))
-            notes.add(f"{initial_domain[1]}: overlapping media use a single active interval ({names})")
+    if len(domains) > 1:
+        for obj, material in domains.values():
+            notes.add(f"{obj} / {material} / Volume: overlapping media use a single active interval")
+    if not scene["lamps"]:
+        seen = set()
+        for material in scene["materials"]:
+            if not material.get("emission") or material["name"] in seen:
+                continue
+            seen.add(material["name"])
+            node = material.get("surface_node", "Material Output")
+            notes.add(
+                f"{material.get('project_object', 'Mesh')} / {material['name']} / {node}: "
+                "mesh lighting may appear dark or noisy at low sample counts"
+            )
     if cy.use_fast_gi and dg.scene_eval.world:
         ao = dg.scene_eval.world.light_settings
         if cy.fast_gi_method == "REPLACE" and cy.ao_bounces_render > 0:
