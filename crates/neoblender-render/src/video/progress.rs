@@ -116,6 +116,24 @@ pub struct Estimate {
     costs: Vec<f64>,
 }
 
+struct Forecast {
+    seconds: f64,
+    low: f64,
+    high: f64,
+}
+
+impl Forecast {
+    // Show the spread of observed rates as well as the 15% planning
+    // tolerance. This is a range of scenarios, not a confidence interval.
+    fn new(seconds: f64, low: f64, high: f64) -> Self {
+        Self {
+            seconds,
+            low: seconds.min(low) / 1.15,
+            high: seconds.max(high) / 0.85,
+        }
+    }
+}
+
 impl Estimate {
     pub fn seconds(&self) -> f64 {
         self.remaining(0)
@@ -138,10 +156,10 @@ impl Estimate {
     // current backend speed. A sharp transition can start between probes:
     // avoid applying a drop twice, once in the measured rate and again in
     // the future cost curve. Ignore CPU substitutions without shifting time.
-    fn forecast(&self, times: &[f64]) -> f64 {
+    fn forecast(&self, times: &[f64]) -> Forecast {
         let done = times.len();
         if done >= self.count {
-            return 0.;
+            return Forecast::new(0., 0., 0.);
         }
         let remaining = self.remaining(done);
         let mut elapsed = Vec::with_capacity(60);
@@ -154,31 +172,42 @@ impl Estimate {
             }
         }
         if scales.is_empty() {
-            return remaining;
-        }
-        if self.costs.len() == 1 {
-            return remaining * rate(&scales).unwrap_or(1.);
+            return Forecast::new(remaining, remaining, remaining);
         }
         let i = scales.len().saturating_sub(5);
         let recent = median(&scales[i..]);
-        let typical = median(&scales);
         let projected = recent * remaining;
-        let shifted = scales[i..]
-            .iter()
-            .filter(|&&r| r < 0.85 * typical || r > 1.15 * typical)
-            .count();
-        if shifted < 3 {
-            return projected;
-        }
-        let flat = median(&elapsed[i..]) * (self.count - done) as f64;
-        if recent < typical {
-            // A newly cheaper pose has already arrived.
-            flat
+        let seconds = if self.costs.len() == 1 {
+            remaining * rate(&scales).unwrap_or(1.)
         } else {
-            // A slowdown may be transient. Limit its projection to the two
-            // measured rates rather than extrapolating an isolated peak.
-            flat.clamp(typical * remaining, projected)
-        }
+            let typical = median(&scales);
+            let shifted = scales[i..]
+                .iter()
+                .filter(|&&r| r < 0.85 * typical || r > 1.15 * typical)
+                .count();
+            let flat = median(&elapsed[i..]) * (self.count - done) as f64;
+            if shifted < 3 {
+                projected
+            } else if recent < typical {
+                // A newly cheaper pose has already arrived.
+                flat
+            } else {
+                // Avoid projecting a short expensive passage over the
+                // whole movie. Near the end the local rate matters more.
+                let baseline = typical * remaining;
+                let local = flat.clamp(baseline, projected);
+                baseline + (local - baseline) * done as f64 / self.count as f64
+            }
+        };
+        // Include both the fast/slow deciles and the current pace, even
+        // when a cut has just moved that pace outside the historical band.
+        scales.sort_by(f64::total_cmp);
+        let trim = scales.len() / 10;
+        Forecast::new(
+            seconds,
+            projected.min(remaining * scales[trim]),
+            projected.max(remaining * scales[scales.len() - 1 - trim]),
+        )
     }
 
     // Integrate the remaining piecewise-linear segments. Bounded by the
@@ -244,18 +273,23 @@ impl Progress {
         let seconds = self.seconds();
         self.reset_clock();
         self.times.push(if fallback { 0. } else { seconds });
-        let eta = self.estimate.forecast(&self.times);
+        let Forecast {
+            seconds: eta,
+            low,
+            high,
+        } = self.estimate.forecast(&self.times);
         let frame = self.first + (done - 1) as u32;
         if self.json {
             eprintln!(
                 "{}",
                 serde_json::json!({"event":"video_frame","frame":frame,"done":done,"total":self.count,
-                "frame_seconds":seconds,"eta_seconds":eta,"cpu_fallback":fallback})
+                "frame_seconds":seconds,"eta_seconds":eta,"eta_min_seconds":low,"eta_max_seconds":high,
+                "cpu_fallback":fallback})
             );
         } else {
             let label = if fallback { " · CPU fallback" } else { "" };
             eprintln!(
-                "Frame {frame} · {done}/{} · {seconds:.2}s · {eta:.1}s remaining{label}",
+                "Frame {frame} · {done}/{} · {seconds:.2}s · {eta:.1}s remaining ({low:.1}–{high:.1}s){label}",
                 self.count
             );
         }
@@ -311,8 +345,24 @@ fn forecast_handles_a_cost_drop_between_pilot_locations() {
     // A zero duration is the marker for a one-off CPU substitution.
     for i in 16..41 {
         let expected = 2. * (41 - i) as f64;
-        assert!((profile.forecast(&elapsed) / expected - 1.).abs() < 0.15);
+        assert!((profile.forecast(&elapsed).seconds / expected - 1.).abs() < 0.15);
         elapsed.push(if i == 22 { 0. } else { 2. });
     }
-    assert_eq!(profile.forecast(&elapsed), 0.);
+    let end = profile.forecast(&elapsed);
+    assert_eq!((end.low, end.seconds, end.high), (0., 0., 0.));
+}
+
+#[test]
+fn short_slowdown_widens_the_range_without_repricing_the_whole_movie() {
+    let profile = Estimate {
+        count: 80,
+        costs: vec![2., 2., 2.],
+    };
+    let mut elapsed = vec![2.; 15];
+    elapsed.extend([3., 3., 0., 3., 3.]); // One CPU frame has no GPU timing.
+    let eta = profile.forecast(&elapsed);
+    assert!((120.0..=138.0).contains(&eta.seconds));
+    assert!(eta.low <= 120. && eta.high >= 180.);
+    let unknown = profile.forecast(&[0., 0.]);
+    assert_eq!(unknown.seconds, 156.);
 }

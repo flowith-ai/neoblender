@@ -24,8 +24,16 @@ neoblender render scene.json --mp4 clip.mp4 --mp4-pathtrace -W 1280 -H 720 -s 32
   Longer GPU clips use the median of three passes at each probe location.
   The start event includes these per-frame estimates in `probe_seconds`.
   The forecast excludes isolated CPU replacements from the GPU rate.
-  Changes in machine load, camera cuts and unusually expensive frames can
-  move the estimate.
+  Each `video_frame` includes `eta_seconds` and a planning range in
+  `eta_min_seconds` and `eta_max_seconds`. The range covers the central
+  80% of up to 60 observed cost ratios and the recent pace, with a 15%
+  allowance for forecast error. All three reach zero at completion.
+  Unexpected stalls or camera cuts can take the actual time outside this range.
+- With a positive shutter and a timeline evaluator, each GPU refit holds
+  objects at the midpoint of its interval, just like CPU motion steps.
+  GPU camera rays still interpolate between one-sided boundary poses.
+  Metal video filtering mirrors color, albedo and normals beyond the frame.
+  It measures exposure on the original image and preserves the output size.
 - Metal retries interrupted fixed-rate trace commands in shorter row
   ranges. It restores the previous color, albedo, normal and count data
   before replay. A command initially targets at most one million expanded
