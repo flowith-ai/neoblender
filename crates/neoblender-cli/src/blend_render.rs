@@ -1,5 +1,5 @@
 //! Render one evaluated .blend frame. Blender runs only as the dependency
-//! graph reader, optional compositor and color-managed PNG writer.
+//! graph reader, optional UV field baker, compositor and color-managed PNG writer.
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,10 @@ fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
         let flag = option.as_str();
         if !seen.insert(flag) {
             return Err(format!("duplicate option {flag}"));
+        }
+        if flag == "--strict" {
+            job["strict"] = json!(true);
+            continue;
         }
         if matches!(flag, "--no-denoise" | "--no-compositor") {
             job[&flag[5..]] = json!(false);
@@ -116,6 +120,8 @@ mod metal {
         "neoblender_bridge/blend_render/compositor.py",
         "neoblender_bridge/blend_render/displacement_values.py",
         "neoblender_bridge/blend_render/surfaces.py",
+        "neoblender_bridge/blend_render/fragments.py",
+        "neoblender_bridge/blend_render/fallback_camera.py",
         "neoblender_bridge/blend_render/generated_coords.py",
         "neoblender_bridge/blend_render/light_range.py",
         "neoblender_bridge/blend_render/lamp_texture.py",
@@ -215,6 +221,16 @@ mod metal {
         }
         let bytes = fs::read(scratch.0.join("summary.json")).map_err(|e| format!("missing project summary: {e}"))?;
         let details = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        // Only retry when an unsupported field is UV-local. A fresh snapshot
+        // keeps partial atlas writes out of the result, including on failure.
+        let mut details: Value = details;
+        if let Some(fields) = details.as_object_mut().and_then(|d| d.remove("bake_fields")) {
+            if job.get("bake_fields").is_none() && fields.as_array().is_some_and(|a| !a.is_empty()) {
+                job["bake_fields"] = fields;
+                drop(scratch);
+                return capture(output, job, motion);
+            }
+        }
         Ok((scratch, details))
     }
 
@@ -310,6 +326,9 @@ mod metal {
         let (scratch, mut details, warnings) = match trace(output, &mut job, &mut motion) {
             Ok(result) => result,
             Err(error) => {
+                if job["strict"] == true {
+                    return Err(error);
+                }
                 let Some(camera) = motion else { return Err(error) };
                 // Never publish a partial exposure. A discontinuity or an
                 // unsupported animated node may still have a valid still.

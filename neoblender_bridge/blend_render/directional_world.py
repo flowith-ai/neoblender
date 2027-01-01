@@ -169,7 +169,12 @@ class WorldGraph:
             return (read(0) * read(3)) @ matrix.T + loc
         if t == "TEX_SKY":
             direction = unit(read(0)) if node.inputs[0].is_linked else self.direction
-            if node.sky_type not in {"PREETHAM", "HOSEK_WILKIE", "SINGLE_SCATTERING", "MULTIPLE_SCATTERING"}:
+            if node.sky_type not in {
+                "PREETHAM",
+                "HOSEK_WILKIE",
+                "SINGLE_SCATTERING",
+                "MULTIPLE_SCATTERING",
+            }:
                 raise Unsupported(f"{label}: unsupported sky {node.sky_type}")
             if self.check_only:
                 return direction
@@ -190,8 +195,10 @@ class WorldGraph:
             return self.skies[node].radiance(direction)
         if t == "TEX_ENVIRONMENT" and output.name == "Color":
             require(
-                node.image and node.projection == "EQUIRECTANGULAR" and node.interpolation == "Linear",
-                f"{label}: expected a linear-filtered equirectangular texture",
+                node.image
+                and node.projection in {"EQUIRECTANGULAR", "MIRROR_BALL"}
+                and node.interpolation in {"Linear", "Cubic", "Closest", "Smart"},
+                f"{label}: unsupported environment projection or filter",
             )
             direction = unit(read(0)) if node.inputs[0].is_linked else self.direction
             if self.check_only:
@@ -200,7 +207,12 @@ class WorldGraph:
                 self.images[node.image] = read_image(node.image)
             u = 0.5 - np.arctan2(direction[..., 1], direction[..., 0]) / math.tau
             v = 0.5 + np.arcsin(np.clip(direction[..., 2], -1, 1)) / math.pi
-            return repeat_image(self.images[node.image], np.stack((u, v), axis=-1), poles=True)
+            if node.projection == "MIRROR_BALL":
+                q = direction.copy()
+                q[..., 1] -= 1
+                q = unit(q)
+                u, v = 0.5 + 0.5 * q[..., 0], 0.5 + 0.5 * q[..., 2]
+            return filter_environment(self.images[node.image], np.stack((u, v), axis=-1), node.interpolation)
         if t == "TEX_IMAGE" and output.name == "Color":
             require(
                 node.image
@@ -384,3 +396,33 @@ def repeat_image(rgb, uv, poles=False):
     if poles:
         return (1 - v) * row(np.clip(y, 0, h - 1)) + v * row(np.clip(y + 1, 0, h - 1))
     return (1 - v) * row(y % h) + v * row((y + 1) % h)
+
+
+def filter_environment(rgb, uv, mode):
+    """Wrap at the longitude seam and extend at each pole."""
+    if mode == "Linear":
+        return repeat_image(rgb, uv, poles=True)
+    h, w = rgb.shape[:2]
+    if mode == "Closest":
+        x, y = np.moveaxis(np.floor(uv * [w, h]).astype(np.int64), -1, 0)
+        return rgb[y.clip(0, h - 1), x % w]
+    pos = uv * [w, h] - 0.5
+    base = np.floor(pos).astype(np.int64)
+    x, y = np.moveaxis(base, -1, 0)
+    u, v = np.moveaxis(pos - base, -1, 0)
+
+    def cubic(t):
+        return (
+            (1 - t) ** 3 / 6,
+            (3 * t**3 - 6 * t * t + 4) / 6,
+            (-3 * t**3 + 3 * t * t + 3 * t + 1) / 6,
+            t**3 / 6,
+        )
+
+    wx = cubic(u)
+    result = np.zeros((*x.shape, 3), dtype=np.float32)
+    for j, wy in enumerate(cubic(v)):
+        iy = (y + j - 1).clip(0, h - 1)
+        for i, weight in enumerate(wx):
+            result += rgb[iy, (x + i - 1) % w] * (wy * weight)[..., None]
+    return result

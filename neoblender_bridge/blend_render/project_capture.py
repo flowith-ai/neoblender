@@ -42,8 +42,12 @@ def dimensions(render, height):
 
 
 def configure(req):
-    global layer, default, current_object
-    require(bpy.app.version[:2] == (5, 3), f"expected Blender 5.3, found {bpy.app.version_string}")
+    global layer, default, current_object, strict, world_medium
+    strict = req.get("strict", False)
+    require(
+        bpy.app.version[:2] == (5, 3),
+        f"expected Blender 5.3, found {bpy.app.version_string}",
+    )
     # The CLI always uses --disable-autoexec and use_scripts=False. A
     # registered Text block may be unrelated to the frame. A blocked
     # driver, on the other hand, can change the evaluated scene.
@@ -67,6 +71,12 @@ def configure(req):
                         # A comment makes an otherwise constant driver
                         # non-simple. Never run it. Verify the saved boolean
                         # already has the requested value, even in a library.
+                        if curve.data_path.endswith(".show_viewport") or curve.data_path == "hide_viewport":
+                            harmless.add(f"Driver '{d.expression}'")
+                            notes.add(
+                                f"{data.name_full} / {curve.data_path}: ignored disabled viewport-only driver"
+                            )
+                            continue
                         literal = d.expression.partition("#")[0].strip()
                         if literal in {"True", "False"} and "\n" not in d.expression:
                             saved = data.path_resolve(curve.data_path, True)
@@ -76,9 +86,11 @@ def configure(req):
                                     f"{data.name_full} / {curve.data_path}: disabled constant driver, using saved {literal}"
                                 )
                                 continue
-                        raise ValueError(
-                            f"{data.name_full} / {curve.data_path}: disabled script driver {d.expression}"
-                        )
+                        label = f"{data.name_full} / {curve.data_path}: disabled script driver"
+                        if strict:
+                            raise ValueError(label)
+                        harmless.add(f"Driver '{d.expression}'")
+                        notes.add(f"{label}, using saved value; animation may differ")
         require(
             reason in harmless or reason in {f"Text '{name}'" for name in texts},
             f"embedded scripts are disabled: {reason}",
@@ -86,12 +98,17 @@ def configure(req):
         for name in texts:
             notes.add(f"{bpy.context.scene.name} / {name}: registered text script disabled, using saved data")
     for library in bpy.data.libraries:
-        require(not library.is_missing, f"missing linked library {library.name_full}: {library.filepath}")
+        if library.is_missing:
+            label = f"missing linked library {library.name_full}: {library.filepath}"
+            require(not strict, label)
+            notes.add(f"{label}, linked objects or materials may be absent")
     scene = bpy.context.scene
     if req.get("frame") is not None:
         scene.frame_set(req["frame"])
     r = scene.render
-    require(scene.camera, f"scene {scene.name}: no active camera")
+    from fallback_camera import ensure_camera
+
+    ensure_camera(scene, strict, notes)
     current_object = scene.camera.name_full
     require(not r.use_multiview, f"{current_object}: multiview is unsupported")
     check_camera(scene.camera)
@@ -103,6 +120,9 @@ def configure(req):
         )
     layers = [v for v in scene.view_layers if v.use]
     name = req.get("layer")
+    if not name and not layers and not strict:
+        layers = [bpy.context.view_layer]
+        notes.add(f"{scene.name}: no enabled layer, using {layers[0].name} for this render")
     if name:
         layers = [v for v in layers if v.name == name]
     if not name and len(layers) > 1:
@@ -113,7 +133,8 @@ def configure(req):
         )
         layers = [selected]
     require(
-        len(layers) == 1, f"select one enabled --layer from {[v.name for v in scene.view_layers if v.use]}"
+        len(layers) == 1,
+        f"select one enabled --layer from {[v.name for v in scene.view_layers if v.use]}",
     )
     layer = bpy.context.scene.view_layers[layers[0].name]
     bpy.context.window.view_layer = layer
@@ -130,7 +151,12 @@ def configure(req):
             )
     if r.use_sequencer and scene.sequence_editor and scene.sequence_editor.strips:
         notes.add(f"{scene.name}: rendering the camera, skipping the video sequencer")
-    if r.use_border and (r.border_min_x, r.border_min_y, r.border_max_x, r.border_max_y) != (0, 0, 1, 1):
+    if r.use_border and (
+        r.border_min_x,
+        r.border_min_y,
+        r.border_max_x,
+        r.border_max_y,
+    ) != (0, 0, 1, 1):
         notes.add(f"{current_object}: rendering the full camera frame, skipping the render border")
     # A custom RenderEngine callback can run once for every enabled
     # layer even with render(layer=...). Keep only the selected one live.
@@ -140,7 +166,8 @@ def configure(req):
         with context("World", scene.world.name_full):
             from world import preflight
 
-            preflight(scene.world)
+            if strict:
+                preflight(scene.world)
     default = bpy.data.materials.new("Default surface")
     default.use_nodes = True
     request_rest_positions(bpy.data.objects)
@@ -148,6 +175,73 @@ def configure(req):
 
     global fixed
     fixed = apply(scene, req, notes, post)
+    import fragments
+
+    fragments.prepare(req, scene, notes)
+    world_medium = make_world_medium(scene)
+
+
+def make_world_medium(scene):
+    """Reuse the native medium integrator for a homogeneous world.
+
+    A finite boundary lets the tracer sample a flight even for camera rays
+    that would otherwise miss the scene. Put it just inside the clip planes.
+    """
+    from world import empty_medium, source
+
+    world = scene.world
+    if not world or not world.node_tree:
+        return None
+    output = world.node_tree.get_output_node("CYCLES")
+    if not output or empty_medium(output.inputs[1]):
+        return None
+    node = source(output.inputs[1])
+    label = f"World / {world.name_full} / {node.name if node else output.name}.Volume"
+    if not node or node.type not in {"VOLUME_SCATTER", "VOLUME_ABSORPTION"} or node.mute:
+        require(not strict, f"{label}: unsupported world medium")
+        notes.add(f"{label}: skipping unsupported world medium, haze and absorption may differ")
+        return None
+    material = bpy.data.materials.new("World medium")
+    material.use_nodes = True
+    tree = material.node_tree
+    result = tree.get_output_node("CYCLES")
+    tree.links.remove(result.inputs[0].links[0])
+    volume = tree.nodes.new(node.bl_idname)
+    for socket in node.inputs:
+        if not socket.enabled or not hasattr(socket, "default_value"):
+            continue
+        if socket.is_linked:
+            require(not strict, f"{label}: linked {socket.name}")
+            notes.add(f"{label}: approximating linked {socket.name} with a constant")
+        volume.inputs[socket.name].default_value = socket.default_value
+    tree.links.new(volume.outputs[0], result.inputs[1])
+    camera = scene.camera
+    distance = camera.data.clip_end * 0.99
+    mesh = bpy.data.meshes.new("World extent")
+    corners = [
+        (x * distance, y * distance, z * distance)
+        for z in (-1, 1)
+        for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))
+    ]
+    mesh.from_pydata(
+        corners,
+        [],
+        [
+            (3, 2, 1, 0),
+            (4, 5, 6, 7),
+            (0, 1, 5, 4),
+            (1, 2, 6, 5),
+            (2, 3, 7, 6),
+            (3, 0, 4, 7),
+        ],
+    )
+    mesh.materials.append(material)
+    boundary = bpy.data.objects.new("World extent", mesh)
+    scene.collection.objects.link(boundary)
+    boundary.location = camera.matrix_world.translation
+    boundary.rotation_euler = camera.matrix_world.to_euler()
+    notes.add(f"{label}: world medium integrated to the camera clip extent, distant light may differ")
+    return material
 
 
 def transform(instance):
@@ -168,7 +262,10 @@ def check_view(dg):
     render_camera = camera = dg.scene_eval.camera
     current_object = camera.name_full
     check_camera(camera)
-    require(dg.view_layer.name == layer.name, f"expected layer {layer.name}, got {dg.view_layer.name}")
+    require(
+        dg.view_layer.name == layer.name,
+        f"expected layer {layer.name}, got {dg.view_layer.name}",
+    )
 
 
 # Only an actual inward domain can cover the first camera segment. The
@@ -183,7 +280,10 @@ def register_domain(index, material):
         kind in (11, 12, 13) for kind, *_ in material["node_graph"]["leaves"]
     )
     if medium:
-        domains[index] = (material.get("project_object", current_object), material["name"])
+        domains[index] = (
+            material.get("project_object", current_object),
+            material["name"],
+        )
 
 
 def place_domain(index, placement, o, matrix):
@@ -217,8 +317,14 @@ def check_object(obj):
 
 
 def material_slot(mat):
-    selected = layer.material_override or mat or default
-    require(selected.node_tree, f"{current_object} / {selected.name_full}: missing node tree")
+    selected = mat if mat and mat.original == world_medium else layer.material_override or mat or default
+    if not selected.node_tree and not strict:
+        notes.add(f"{current_object} / {selected.name_full}: missing node tree, using default surface")
+        return default
+    require(
+        selected.node_tree,
+        f"{current_object} / {selected.name_full}: missing node tree",
+    )
     return selected
 
 
@@ -248,11 +354,42 @@ def strand_diagnostics(material, system):
         )
 
 
+def finite_attribute(values, material, name):
+    if not np.isfinite(values).all():
+        issue = f"{current_object} / {material['name']} / {name}: non-finite attribute"
+        require(not strict, issue)
+        notes.add(f"{issue}, invalid components replaced with zero")
+        return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+    return values
+
+
+def object_values(o, name, material, n):
+    # Resolve Blender ID properties from the evaluated object, not the first
+    # object sharing this material. Do not evaluate Python expressions.
+    try:
+        value = o.path_resolve(name) if name.startswith("[") else o.get(name)
+        if value is None and name.isidentifier():
+            value = getattr(o, name, None)
+        a = np.asarray(value, dtype=np.float32).reshape(-1)
+        if len(a) not in (1, 3, 4) or not np.isfinite(a).all():
+            raise ValueError("not a color or a scalar")
+    except (TypeError, ValueError, AttributeError, KeyError):
+        message = f"{o.name_full} / {material['name']} / Attribute {name}: missing object value"
+        require(not strict, message)
+        notes.add(message + ", using black")
+        a = np.zeros(3, np.float32)
+    if len(a) == 1:
+        a = np.repeat(a, 3)
+    return np.broadcast_to(a, (n, len(a)))
+
+
 def missing_channel(material, kind, name, layer):
     node = material["input_nodes"].get(name, kind)
     label = f"{current_object} / {material['name']} / {node} / {name}"
     if layer is not None:
-        raise ValueError(f"{label}: unsupported {layer.domain} {layer.data_type}")
+        require(not strict, f"{label}: unsupported {layer.domain} {layer.data_type}")
+        notes.add(f"{label}: unsupported {layer.domain} {layer.data_type}, using default values")
+        return
     notes.add(f"{label}: missing {kind} channel, using default values")
 
 
@@ -264,6 +401,12 @@ def generated(o, mesh, program, points, lo, hi):
     if graph["original_coordinates"] and rest is None:
         rest = np.divide(points - lo, hi - lo, out=np.full_like(points, 0.5), where=hi != lo)
     if rest is not None:
+        if len(program["channels"]) >= 8 and not strict:
+            notes.add(
+                f"{o.name_full} / {program['name']} / Generated: no free rest channel, "
+                "using the evaluated bounds, textures may move with deformation"
+            )
+            return None
         bind_generated(program)
     return rest
 
@@ -280,7 +423,10 @@ def displace(o, mat, points, loops, corners, normals, vertices, mesh, data, stat
     if not socket.is_linked:
         return
     node = socket.links[0].from_node
-    require(getattr(node, "space", "") == "OBJECT", f"{node.name}: require object-space displacement")
+    require(
+        getattr(node, "space", "") == "OBJECT",
+        f"{node.name}: require object-space displacement",
+    )
 
     def displacement_input(source, output, get, generated):
         if source.type == "OBJECT_INFO" and output.name == "Random":
@@ -350,7 +496,10 @@ def lamp_power(o, em, rgb, folder):
             if node and node.type not in {"RGB", "BLACKBODY"} and o.data.type in {"POINT", "SPOT"}:
                 from lamp_texture import write_profile
 
-                require(not profile[1], f"{node.name}: combined range and directional light texture")
+                require(
+                    not profile[1],
+                    f"{node.name}: combined range and directional light texture",
+                )
                 with context(o.name_full, node.name):
                     rgb *= write_profile(color, folder / f"lamp-{len(ranges)}.rgb") * strength
                 profile = [0.0, -4.0, 0.0, 0.0]
@@ -385,8 +534,18 @@ def spot_cone(light):
 def background(world, out, camera, ortho):
     global environment
     with context("World", world.name_full if world else "None"):
-        sky, environment = radiance(world, out, camera, notes, post, ortho)
-        return sky
+        try:
+            sky, environment = radiance(world, out, camera, notes, post, ortho)
+            return sky
+        except (ValueError, KeyError, NotImplementedError) as error:
+            if strict or not world:
+                raise
+            notes.add(
+                f"World / {world.name_full} / {error}: using world color, environment lighting may differ"
+            )
+            environment = None
+            post.pop("camera_environment", None)
+            return list(world.color)
 
 
 def finish(scene, dg, out):
@@ -433,8 +592,14 @@ def finish(scene, dg, out):
         scene["environment_bsdf_only"] = True
     scene["notes"].extend(sorted(notes))
     summary = {k: scene[k] for k in ("frame", "width", "height", "stats", "view_layer", "notes")}
+    if post.get("empty_geometry"):
+        summary["stats"] = dict(summary["stats"], placements=0, triangles=0, corners=0)
     summary["camera"] = dg.scene_eval.camera.name_full
     summary.update(post)
+    import fragments
+
+    if fragments.pending:
+        summary["bake_fields"] = sorted(fragments.pending)
     labels = []
     for asset in scene["assets"]:
         material = scene["materials"][asset["mat"]]

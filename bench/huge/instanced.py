@@ -306,7 +306,16 @@ def bind(mat, lo, hi, o):
     if project:
         mat = project.material_slot(mat)
         with project.context(o.name_full, mat.name_full):
-            m = program(mat).copy()
+            try:
+                m = program(mat).copy()
+            except (ValueError, KeyError, IndexError, NotImplementedError) as error:
+                if project.strict:
+                    raise
+                # Exhausted instruction/closure budgets cannot be recovered
+                # inside a full register file. Keep other material slots.
+                project.notes.add(f"{o.name_full} / {mat.name_full} / {error}: using default surface")
+                m = program(project.default).copy()
+                m["name"] = mat.name_full
             project.diagnostics(m)
         m["project_object"] = o.name_full
         m["emission_sampling"] = getattr(mat.cycles, "emission_sampling", "AUTO")
@@ -445,6 +454,14 @@ def mesh_object(o, mesh):
         lo, hi = texture_bounds(mesh, lo, hi)
     sphere_tangents = None
     for group_index, (slot, loops) in enumerate(slots):
+        if project and not 0 <= slot < len(o.material_slots) and slot != 0:
+            # Evaluated meshes with missing library overrides can have stale
+            # polygon indices. Clamp to a real slot before touching RNA.
+            issue = f"{o.name_full} / {mesh.name_full}: missing material slot {slot}"
+            if project.strict:
+                raise ValueError(issue)
+            project.notes.add(f"{issue}, using first available surface")
+            slot = 0
         mat = o.material_slots[slot].material if slot < len(o.material_slots) else None
         m = bind(mat, lo, hi, o)
         graph = m["node_graph"]
@@ -477,6 +494,8 @@ def mesh_object(o, mesh):
                 tex = batch.array(uv.data, "uv", 2) if uv else None
         else:
             tex = data(uv.data, "uv", 2)[idx] if uv else np.zeros((n, 2), np.float32)
+        if project and tex is not None:
+            tex = project.finite_attribute(tex, m, uv.name if uv else "UV")
         attr = graph["attribute"]
         if attr == "__POINTINESS__":
             v = pointiness(
@@ -509,15 +528,20 @@ def mesh_object(o, mesh):
         else:
             values = None
         if values is not None:
+            if project:
+                values = project.finite_attribute(values, m, attr or "Tangent")
             m["node_attr"] = len(materials) - 1
             values.astype("<f4", copy=False).tofile(
                 out / f"attr{len(materials) - 1}.rgba"
             )
         for kind, name in m["channels"]:
-            v = rest[cn[idx]] if kind == "generated" else channel(mesh, kind, name, cn, idx, m)
+            if project and kind == "object":
+                v = project.object_values(o, name, m, n)
+            else:
+                v = rest[cn[idx]] if kind == "generated" else channel(mesh, kind, name, cn, idx, m)
             rgba = np.zeros((n, 4), np.float32)
             rgba[:, 3] = 1
-            rgba[:, : v.shape[1]] = v
+            rgba[:, : v.shape[1]] = project.finite_attribute(v, m, name) if project else v
             rgba.tofile(extra)
         if batch:
             batch.submit(record, loops, None, None, False, tex, local=True)
@@ -525,7 +549,13 @@ def mesh_object(o, mesh):
             vertices = np.column_stack([p[cn[idx]], normals[idx], tex]).astype("<f4", copy=False)
             if project:
                 with project.context(o.name_full, m["name"]):
-                    project.displace(o, mat, p, loops, cn, normals, vertices, mesh, data, stats)
+                    try:
+                        project.displace(o, mat, p, loops, cn, normals, vertices, mesh, data, stats)
+                    except (ValueError, KeyError, NotImplementedError) as error:
+                        if project.strict:
+                            raise
+                        vertices[:, :3] = p[cn[idx]]
+                        project.notes.add(f"{o.name_full} / {m['name']} / Displacement: {error}, using evaluated mesh")
             vertices.tofile(geom)
         if project:
             project.register_domain(len(assets), m)
@@ -905,6 +935,28 @@ def publish_programs(dg, cam):
     return time.perf_counter()
 
 
+def empty_acceleration_structure(dg):
+    # Metal requires an instance descriptor and a nonempty primitive buffer.
+    # A zero intersection mask excludes this primitive from every ray. The
+    # native camera, sky, transparency and postprocessing stay unchanged.
+    project.post["empty_geometry"] = True
+    project.notes.add(f"{sc.name} / {project.layer.name}: no renderable geometry, rendering background only")
+    m = program(project.default).copy()
+    m["node_instance"] = [*np.eye(4)[:3].tolist(), [0,0,0,0], [1,1,1,0], [1,1,1,1],
+                          [0,0,0,0], [0,0,0,0], *np.eye(4)[:3].tolist()]
+    materials.append(m)
+    assets.append(dict(name=dg.scene_eval.name, mat=len(materials)-1, base=stats["corners"],
+                       count=1, stride=0, channel=stats["extra"], shadow_terminator_geometry_offset=0.0))
+    vertices = np.zeros((3,8), dtype="<f4")
+    vertices[1,0] = vertices[2,1] = 1
+    vertices[:,5] = 1
+    vertices.tofile(geom)
+    stats["corners"] += 3
+    stats["triangles"] += 1
+    records.append((np.eye(4,dtype=np.float32)[:3], (len(assets)-1, 0, 0, 1)))
+    flush()
+
+
 class Export(bpy.types.RenderEngine):
     bl_idname = "NB_INSTANCE_CAPTURE"
     bl_label = "Native instance capture"
@@ -980,11 +1032,16 @@ class Export(bpy.types.RenderEngine):
                             project.random_id(i) if project else (i.random_id & 0xFFFFFFFF) / 4294967296.0,
                         )
                     elif o.type in ("VOLUME", "POINTCLOUD", "CURVES", "META"):
-                        raise ValueError(f"{o.name_full}: unsupported {o.type} geometry")
+                        message = f"{o.name_full}: unsupported {o.type} geometry"
+                        if not project or project.strict:
+                            raise ValueError(message)
+                        project.notes.add(f"{message}, object omitted")
                     elif project:
                         project.check_object(o)
                 flush()
                 strands.finish()
+                if project and not stats["placements"]:
+                    empty_acceleration_structure(dg)
                 scene = {
                     "basis": "catmull_rom",
                     "assets": assets,

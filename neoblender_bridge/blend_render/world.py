@@ -104,6 +104,12 @@ def _directional(root):
     if root.type != "BACKGROUND":
         return True
     texture = source(root.inputs[0])
+    if (
+        texture
+        and texture.type == "TEX_ENVIRONMENT"
+        and (texture.interpolation != "Linear" or texture.projection != "EQUIRECTANGULAR")
+    ):
+        return True
     return root.inputs[1].is_linked or (
         texture is not None and texture.type not in {"BLACKBODY", "RGB", "TEX_ENVIRONMENT", "COMBINE_COLOR"}
     )
@@ -126,7 +132,8 @@ def preflight(world):
     output = world.node_tree.get_output_node("CYCLES")
     require(output, "missing World Output")
     require(
-        empty_medium(output.inputs[1]),
+        empty_medium(output.inputs[1])
+        or source(output.inputs[1]).type in {"VOLUME_SCATTER", "VOLUME_ABSORPTION"},
         f"{output.name}.Volume: unsupported world medium {getattr(source(output.inputs[1]), 'name', '')}",
     )
     root = source(output.inputs[0])
@@ -143,10 +150,6 @@ def radiance(world, folder, camera=None, notes=None, metadata=None, ortho=False)
         return list(world.color), None
     output = world.node_tree.get_output_node("CYCLES")
     require(output, "missing World Output")
-    require(
-        empty_medium(output.inputs[1]),
-        f"{output.name}.Volume: unsupported world medium {getattr(source(output.inputs[1]), 'name', '')}",
-    )
     if not output.inputs[0].is_linked:
         return [0.0, 0.0, 0.0], None
     root = source(output.inputs[0])
@@ -163,7 +166,8 @@ def radiance(world, folder, camera=None, notes=None, metadata=None, ortho=False)
         return result
     bg = _link(output.inputs[0], "BACKGROUND")
     require(
-        not bg.inputs[1].is_linked, f"{bg.name}.Strength: linked {getattr(source(bg.inputs[1]), 'name', '')}"
+        not bg.inputs[1].is_linked,
+        f"{bg.name}.Strength: linked {getattr(source(bg.inputs[1]), 'name', '')}",
     )
     gain = bg.inputs[1].default_value
     node = source(bg.inputs[0])

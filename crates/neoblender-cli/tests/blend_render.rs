@@ -33,6 +33,7 @@ fn blend_validation_does_not_parse_binary_as_json() {
         (vec!["--out", "p.png", "--frame", "3.2"], "--frame"),
         (vec!["--out", "p.png", "--cycles", "x.png"], "--cycles"),
         (vec!["--out", "p.png", "--out", "p.png"], "duplicate"),
+        (vec!["--strict", "--strict"], "duplicate"),
         (vec!["--no-denoise", "--no-denoise"], "duplicate"),
         (
             vec!["--out", "p.png", "--no-compositor", "--no-compositor"],
@@ -165,11 +166,36 @@ fn check_geometry(dir: &Path) {
         assert!(n > 350. && n < 650., "{n} pixels");
         assert!((x / n - 128. - sign * 41.57).abs() < 1. && (y / n - 96. - sign * 24.).abs() < 1.);
     }
-    let error = invoke(dir, &["unsupported.blend", "--out", "bad.png"], false);
-    for part in ["Green nodes", "Green nodes material", "Unsupported 4D", "TEX_NOISE"] {
+    let error = invoke(dir, &["unsupported.blend", "--strict", "--out", "bad.png"], false);
+    for part in ["Green nodes", "Green nodes material", "Hybrid field", "TEX_NOISE"] {
         assert!(error["error"]["message"].as_str().unwrap().contains(part), "{error}");
     }
     assert!(!dir.join("bad.png").exists());
+    let baked = invoke(
+        dir,
+        &["unsupported.blend", "--out", "baked.png", "--samples", "2"],
+        true,
+    );
+    assert!(
+        baked["warnings"].as_array().unwrap().iter().any(|v| {
+            let s = v.as_str().unwrap();
+            s.contains("Green nodes") && s.contains("Hybrid field") && s.contains("UV field baked")
+        }),
+        "{baked}"
+    );
+    let empty = invoke(
+        dir,
+        &["empty.blend", "--out", "sky.png", "--samples", "2", "--no-denoise"],
+        true,
+    );
+    assert_eq!(empty["artifacts"][0]["details"]["stats"]["placements"], 0);
+    assert!(empty["warnings"].to_string().contains("background only"));
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("sky.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut pixels).unwrap();
+    assert!(pixels.chunks_exact(4).all(|p| p[2] > 225 && p[0] < 5 && p[1] < 5));
     assert!(fs::read_dir(dir)
         .unwrap()
         .all(|p| !p.unwrap().file_name().to_string_lossy().starts_with(".neoblender-")));

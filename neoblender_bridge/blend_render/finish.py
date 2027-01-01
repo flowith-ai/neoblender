@@ -38,6 +38,11 @@ if bpy.ops.wm.open_mainfile(filepath=job["blend"], load_ui=False, use_scripts=Fa
 scene = bpy.context.scene
 if job["frame"] is not None:
     scene.frame_set(info["frame"])
+if not scene.camera and info["compositing"]:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from fallback_camera import ensure_camera
+
+    ensure_camera(scene, False, set())
 settings = scene.render.image_settings
 settings.media_type = "IMAGE"
 settings.file_format = "PNG"

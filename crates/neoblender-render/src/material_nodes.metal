@@ -331,6 +331,34 @@ inline float3 node_cell_jitter(float3 cell) {
     }
     return float3(v & 0x7fffffffu) / 2147483647.f;
 }
+#ifdef NB_PROJECT_CAPTURE
+inline float4 node_cell_jitter4(float4 cell) {
+    uint4 v = as_type<uint4>(int4(cell)) * 1664525u + 1013904223u;
+    for (int i=0; i<2; i++) {
+        v.x += v.y * v.w;
+        v.y += v.z * v.x;
+        v.z += v.x * v.y;
+        v.w += v.y * v.z;
+        if (!i) v ^= as_type<uint4>(as_type<int4>(v) >> 16);
+    }
+    return float4(v & 0x7fffffffu) / 2147483647.f;
+}
+__attribute__((noinline)) float3 node_cells4(float4 p, float scale, float jitter, uint mode) {
+    float4 origin=floor(p*scale), delta=p*scale-origin, site=0.f, color=0.f;
+    float best=INFINITY;
+    for (int i=0;i<81;i++){
+        float4 shift=float4(i%3-1,i/3%3-1,i/9%3-1,i/27-1);
+        float4 j=node_cell_jitter4(origin+shift);
+        float4 v=shift+saturate(jitter)*j;
+        float dist=dot(v-delta,v-delta);
+        if(dist<best){best=dist;site=origin+v;color=j;}
+    }
+    if(mode==1u)return color.xyz;
+    if(mode==2u)return site.xyz*node_div(1.f,scale);
+    if(mode==3u)return float3(site.w*node_div(1.f,scale));
+    return float3(sqrt(best));
+}
+#endif
 inline float3 node_cells(float3 p, float scale, float randomness, uint mode) {
     float3 origin = floor(p * scale), delta = p * scale - origin, first = 0.f, second = 0.f;
     float a = INFINITY, b = INFINITY;
@@ -1130,6 +1158,9 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             break;
         }
 #ifdef NB_PROJECT_CAPTURE
+        case 52:
+            val=node_cells4(float4(a,d.x),b.x,c.x,mode);
+            break;
         case 51: {
             uint4 key=as_type<uint4>(float4(a,b.x));
             val=float3(cell_hash4(key.xyz,key.w),cell_hash4(key.zxw,key.y),cell_hash4(key.wzy,key.x))
@@ -1145,16 +1176,20 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
                 for(int j=0;j<4;++j)warp[j]=node_noise4(p+node_offset4(float(j)));
                 p+=amount*warp;
             }
-            float sum=0.f,total=0.f,amp=1.f,detail=clamp(c.x,0.f,15.f);
-            for(int j=0;j<=int(detail);++j){
-                sum+=amp*node_noise4(p);
-                total+=amp;
-                p*=r[k.x].x;
-                amp*=max(d.x,0.f);
+            float4 base=p;
+            for(int channel=0;channel<((mode&2u)?3:1);++channel){
+                p=channel ? base+node_offset4(float(channel+3)) : base;
+                float sum=0.f,total=0.f,amp=1.f,detail=clamp(c.x,0.f,15.f);
+                for(int j=0;j<=int(detail);++j){
+                    sum+=amp*node_noise4(p);
+                    total+=amp;
+                    p*=r[k.x].x;
+                    amp*=max(d.x,0.f);
+                }
+                float next=fract(detail)>0.f?sum+amp*node_noise4(p):sum;
+                val[channel]=(mode&1u)?mix(sum,next,fract(detail)):.5f+.5f*mix(sum/total,next/(total+amp),fract(detail));
             }
-            float next=fract(detail)>0.f?sum+amp*node_noise4(p):sum;
-            float f=mode?mix(sum,next,fract(detail)):.5f+.5f*mix(sum/total,next/(total+amp),fract(detail));
-            val=float3(f);
+            if(!(mode&2u))val=val.xxx;
             break;
         }
 #endif

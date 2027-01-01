@@ -422,6 +422,7 @@ impl Program {
                 Some("to_hue") if instanced => (49, 1),
                 Some("from_hue") if instanced => (50, 3),
                 Some("white4") if instanced => (51, 2),
+                Some("voronoi4") if instanced => (52, 4),
                 _ => return Err("unknown node operation".into()),
             };
             let packed = op[0] == "image8";
@@ -455,7 +456,8 @@ impl Program {
                     .is_some_and(|width| width >= 0.0 && (width as f32).is_finite()),
                 24 | 31 | 39 => payload == 257,
                 43 => mode == 0 && payload == 11,
-                44 | 48..=51 => mode <= 1 && payload == 0,
+                44 | 49..=51 => mode <= 1 && payload == 0,
+                48 | 52 => mode <= 3 && payload == 0,
                 45 => matches!(mode, 0..=2 | 4..=6) && payload == 0,
                 46 => mode <= 3 && payload == 0,
                 47 => mode == 0 && payload == 0,

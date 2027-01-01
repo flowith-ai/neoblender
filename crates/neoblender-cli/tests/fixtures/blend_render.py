@@ -82,8 +82,15 @@ scene.render.use_compositing = False
 
 nodes = green.data.materials[0].node_tree
 noise = nodes.nodes.new("ShaderNodeTexNoise")
-noise.name = "Unsupported 4D"
+noise.name = "Hybrid field"
+noise.noise_type = "HYBRID_MULTIFRACTAL"
+nodes.links.new(nodes.nodes.new("ShaderNodeTexCoord").outputs["UV"], noise.inputs["Vector"])
 noise.noise_dimensions = "4D"
 emit = next(n for n in nodes.nodes if n.type == "EMISSION")
 nodes.links.new(noise.outputs["Color"], emit.inputs["Color"])
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "unsupported.blend"))
+red.hide_render = green.hide_render = True
+scene.world = bpy.data.worlds.new("Backdrop")
+scene.world.use_nodes = True
+scene.world.node_tree.nodes.get("Background").inputs["Color"].default_value = (0, 0, 1, 1)
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "empty.blend"))

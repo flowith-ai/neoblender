@@ -239,8 +239,8 @@ class Compiler:
     def channel(self, kind, name, mode):
         pair = (kind, name)
         if pair not in self.channels:
+            require(len(self.channels) < 8, "over eight vertex channels")
             self.channels.append(pair)
-        require(len(self.channels) <= 8, "over eight vertex channels")
         return self.emit("channel_data", mode=8 * self.channels.index(pair) + mode)
 
     def image_layout(self, im):
@@ -668,11 +668,11 @@ class Compiler:
                 if self.project and n.noise_dimensions == "3D" and n.noise_type == "RIDGED_MULTIFRACTAL":
                     return self.emit("ridged", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
                                                 get("Distortion"), get("Offset"), get("Gain")], color)
-                if self.project and not color and n.noise_dimensions == "4D" and n.noise_type == "FBM":
+                if self.project and n.noise_dimensions == "4D" and n.noise_type == "FBM":
                     return self.emit(
                         "noise4_factor",
                         [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion"), get("W")],
-                        int(not n.normalize),
+                        int(not n.normalize) + 2 * color,
                     )
                 two = self.project and n.noise_dimensions == "2D"
                 require((two or n.noise_dimensions == "3D") and n.noise_type == "FBM",
@@ -683,6 +683,12 @@ class Compiler:
                     color + 2 * int(not n.normalize) + 4 * int(two),
                 )
             if t == "TEX_VORONOI":
+                if (self.project and n.voronoi_dimensions == "4D" and n.feature == "F1"
+                        and n.distance == "EUCLIDEAN" and not n.normalize
+                        and not n.inputs["Detail"].is_linked and not n.inputs["Detail"].default_value):
+                    return self.emit(
+                        "voronoi4", [uv, scale, get("Randomness"), get("W")], enum(out.name, "Distance Color Position W")
+                    )
                 edge = self.project and n.feature == "DISTANCE_TO_EDGE" and out.name == "Distance"
                 smooth = self.project and n.feature == "SMOOTH_F1"
                 if self.project and n.voronoi_dimensions == "3D" and n.feature == "N_SPHERE_RADIUS":
