@@ -5941,13 +5941,16 @@ fn try_trace(
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut pre_denoised: Option<PreDenoised> = None;
     #[cfg(target_os = "macos")]
+    let quality_requested = neoblender_ir::envvar::var("METAL_QUALITY").as_deref() == Ok("1");
+    #[cfg(target_os = "macos")]
     let resident_still = device != RenderDevice::Cpu
-        && denoise
+        && (denoise || (quality_requested && denoise_frame))
         && resident_metal_still(
             pass.is_none(),
             scene.cycles.is_some() || source().is_some(),
             spp,
             win.film_npx(),
+            quality_requested,
             || {
                 !crate::renderer_core_enabled()
                     && !physics_reference()
@@ -5961,11 +5964,15 @@ fn try_trace(
                     ]
                     .iter()
                     .all(|key| neoblender_ir::envvar::var_os(key).is_none())
-                    && crate::oidn::resident_metal_available()
+                    && crate::oidn::resident_metal_available(quality_requested)
             },
         );
     #[cfg(not(target_os = "macos"))]
     let resident_still = false;
+    #[cfg(target_os = "macos")]
+    let quality_still = quality_requested && resident_still;
+    #[cfg(not(target_os = "macos"))]
+    let quality_still = false;
     #[cfg(target_os = "macos")]
     if device != RenderDevice::Cpu && !crate::metal_pt::disabled() {
         let cam = crate::metal_pt::Camera {
@@ -6000,8 +6007,26 @@ fn try_trace(
                 neoblender_ir::envvar::var("CORE_LOW_AUX").as_deref() == Ok("1"),
             ) == OidnDevice::PreferMetalBalancedGuides)
             .then(|| crate::oidn::prepare_glass_plan(w as usize, h as usize));
-        let outputs = crate::metal_pt::StillOutputs::new(denoise, nn);
-        match crate::metal_pt::render(
+        let outputs = if quality_still {
+            crate::metal_pt::StillOutputs::Quality
+        } else {
+            crate::metal_pt::StillOutputs::new(denoise, nn)
+        };
+        // Earlier checks pay off on opaque wavefronts. Keep the original
+        // budget for glass, authored thresholds and explicit minimums.
+        let metal_adaptive = if quality_still && !transmissive {
+            crate::metal_pt::quality_adaptive(spp, adaptive)
+        } else {
+            adaptive
+        };
+        // Unconfigured DSL scenes have the default Cycles limits, but
+        // native shading. Opt into the matching directional convention
+        // only for this Metal call. Preserve authored limits and fallback.
+        let original_directional = ctx.transport.directional;
+        if quality_still {
+            ctx.transport.directional = 1;
+        }
+        let traced = crate::metal_pt::render(
             ctx,
             &cam,
             win,
@@ -6009,10 +6034,12 @@ fn try_trace(
             seed,
             outputs,
             opts.denoise_scale,
-            adaptive,
+            metal_adaptive,
             None,
             None,
-        ) {
+        );
+        ctx.transport.directional = original_directional;
+        match traced {
             Ok(g) => {
                 pre_denoised = g.denoised.map(|v| PreDenoised {
                     hdr: v,
@@ -6207,6 +6234,8 @@ fn try_trace(
             shutter: Vec::new(),
             output: if single_frame && used_device == "cpu" {
                 Output::CpuStill
+            } else if quality_still && used_device == "metal" {
+                Output::MetalQualityStill
             } else if resident_still && used_device == "metal" {
                 Output::MetalCyclesStill
             } else {
@@ -7471,6 +7500,7 @@ enum Output {
     // movie can otherwise look exactly like a still to the output filter.
     CpuStill,
     MetalCyclesStill,
+    MetalQualityStill,
     PinholeMovie,
     // Sparse temporal observations share the still colour network.
     TemporalKey,
@@ -7482,7 +7512,10 @@ enum Output {
 
 impl Output {
     fn is_still(self) -> bool {
-        matches!(self, Self::Still | Self::CpuStill | Self::MetalCyclesStill)
+        matches!(
+            self,
+            Self::Still | Self::CpuStill | Self::MetalCyclesStill | Self::MetalQualityStill
+        )
     }
 
     // Prefiltering both guides protects thin reflections at modest sample
@@ -7527,7 +7560,7 @@ impl Output {
     }
 
     fn filter(self, metal: bool, spp: u32, pixels: usize, transmissive: bool) -> Denoiser {
-        if self == Self::MetalCyclesStill {
+        if matches!(self, Self::MetalCyclesStill | Self::MetalQualityStill) {
             return Denoiser::OidnQuality;
         }
         if matches!(self, Self::Interactive | Self::Quality)
@@ -7555,6 +7588,7 @@ pub(crate) enum OidnDevice {
     PreferMetalCleanGuides,
     PreferMetalPlane,
     PreferMetalBalancedGuides,
+    PreferMetalSymmetric,
     // Only compress quiet margins. Use the accurate network for both
     // auxiliary images on a packed frame and on a full-frame fallback.
     PreferMetalPacked,
@@ -7564,25 +7598,45 @@ pub(crate) enum OidnDevice {
     Edit,
 }
 
-// A persistent Metal session amortizes the cost of the OIDN plan. When
-// matching an explicit Cycles setup, prefilter both guides and use the high
-// colour network. Preserve previews, large films and all explicit controls.
-// Use film area here so a region and its parent choose the same network.
+// Keep the persistent Cycles policy as the default. The explicit quality
+// profile also pays the initial Metal plan cost on one-shot stills. Limit
+// its extra buffers to 4K and use film area even for cropped renders.
 #[cfg(any(target_os = "macos", test))]
-fn resident_metal_still(single: bool, cycles: bool, spp: u32, pixels: usize, automatic: impl FnOnce() -> bool) -> bool {
-    single && cycles && spp >= 64 && (1_048_576..=2_097_152).contains(&pixels) && automatic()
+fn resident_metal_still(
+    single: bool,
+    cycles: bool,
+    spp: u32,
+    pixels: usize,
+    quality: bool,
+    automatic: impl FnOnce() -> bool,
+) -> bool {
+    single
+        && if quality {
+            spp >= 12 && (262_144..=4096 * 2160).contains(&pixels)
+        } else {
+            cycles && spp >= 64 && (1_048_576..=2_097_152).contains(&pixels)
+        }
+        && automatic()
 }
 
 #[test]
-fn resident_oidn_is_limited_to_explicit_cycles_stills() {
+fn resident_oidn_keeps_preview_and_explicit_overrides() {
     let pixels = 1920 * 1080;
-    assert!(resident_metal_still(true, true, 64, pixels, || true));
-    assert!(!resident_metal_still(false, true, 128, pixels, || true));
-    assert!(!resident_metal_still(true, false, 128, pixels, || true));
-    assert!(!resident_metal_still(true, true, 128, pixels, || false));
-    assert!(!resident_metal_still(true, true, 32, pixels, || true));
-    assert!(!resident_metal_still(true, true, 128, 800 * 600, || true));
-    assert!(!resident_metal_still(true, true, 128, 3840 * 2160, || true));
+    assert!(resident_metal_still(true, true, 64, pixels, false, || true));
+    assert!(!resident_metal_still(false, true, 128, pixels, false, || true));
+    assert!(!resident_metal_still(true, false, 128, pixels, false, || true));
+    assert!(!resident_metal_still(true, true, 128, pixels, false, || false));
+    assert!(!resident_metal_still(true, true, 32, pixels, false, || true));
+    assert!(!resident_metal_still(true, true, 128, 800 * 600, false, || true));
+    assert!(!resident_metal_still(true, true, 128, 3840 * 2160, false, || true));
+    assert!(resident_metal_still(true, false, 32, 3840 * 2160, true, || true));
+    assert!(resident_metal_still(true, false, 12, 800 * 600, true, || true));
+    assert!(!resident_metal_still(true, false, 11, pixels, true, || true));
+    assert!(!resident_metal_still(true, false, 64, 4096 * 2160 + 1, true, || true));
+    assert!(Output::MetalQualityStill.is_still());
+    assert!(Output::MetalQualityStill.filter(true, 32, pixels, false) == Denoiser::OidnQuality);
+    assert!(!resident_metal_still(false, true, 32, pixels, true, || true));
+    assert!(!resident_metal_still(true, false, 32, pixels, true, || false));
     for glass in [false, true] {
         assert!(Output::MetalCyclesStill.is_still());
         assert_eq!(
@@ -8081,7 +8135,9 @@ fn finish_hdr<E>(
         if out.is_none() && !matches!(choice, Denoiser::Atrous | Denoiser::Guided) {
             // OIDN on Metal can slow the next trace on an M6. Use a fixed policy per
             // request and keep the existing preview threshold outside dedicated plans.
-            let policy = if output == Output::MetalCyclesStill {
+            let policy = if output == Output::MetalQualityStill {
+                OidnDevice::PreferMetalSymmetric
+            } else if output == Output::MetalCyclesStill {
                 OidnDevice::PreferMetalBalancedGuides
             } else if !matches!(output, Output::Still | Output::TemporalKey) && device == "metal" {
                 OidnDevice::Edit

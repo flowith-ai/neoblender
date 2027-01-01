@@ -357,8 +357,8 @@ pub fn disable_gpu_assist() {
 // Check both devices before bypassing the built-in Metal network. OIDN
 // needs a primary device even for a plan that prefers its Metal backend.
 #[cfg(target_os = "macos")]
-pub(crate) fn resident_metal_available() -> bool {
-    GPU_ASSIST.load(Ordering::Relaxed) && device().is_some() && gpu_device().is_some()
+pub(crate) fn resident_metal_available(explicit: bool) -> bool {
+    (explicit || GPU_ASSIST.load(Ordering::Relaxed)) && device().is_some() && gpu_device().is_some()
 }
 
 fn gpu_device() -> Option<&'static Mutex<Device>> {
@@ -1508,6 +1508,22 @@ fn warn_filter_error(error: String) -> Result<(), std::convert::Infallible> {
     Ok(())
 }
 
+fn average_rotated(pixels: &mut [[f32; 3]], rotated: &[[f32; 3]]) {
+    debug_assert_eq!(pixels.len(), rotated.len());
+    for (p, q) in pixels.iter_mut().zip(rotated.iter().rev()) {
+        for c in 0..3 {
+            p[c] = 0.5 * (p[c] + q[c]);
+        }
+    }
+}
+
+#[test]
+fn rotated_still_keeps_hdr_and_odd_center() {
+    let mut pixels = [[1., 0., 0.], [2., 4., 8.], [8., 3., 7.]];
+    average_rotated(&mut pixels, &[[4., 3., 1.], [2., 2., 4.], [0., 2., 0.]]);
+    assert_eq!(pixels, [[0.5, 1., 0.], [2., 3., 6.], [6., 3., 4.]]);
+}
+
 /// Select the high-quality clean-guide network for difficult specular stills, without changing process environment.
 #[allow(clippy::too_many_arguments)]
 pub fn denoise_on_profile(
@@ -1594,6 +1610,7 @@ pub(crate) fn denoise_scaled<E>(
             | OidnDevice::PreferMetalCleanGuides
             | OidnDevice::PreferMetalPlane
             | OidnDevice::PreferMetalBalancedGuides
+            | OidnDevice::PreferMetalSymmetric
             | OidnDevice::PreferMetalPacked
             | OidnDevice::PreferMetalAlbedo
     ) && neoblender_ir::envvar::var_os("OIDN_DEVICE").is_none()
@@ -1604,7 +1621,9 @@ pub(crate) fn denoise_scaled<E>(
                 if quality && albedo.is_some() && normal.is_some() {
                     gpu_key.3 = match policy {
                         OidnDevice::PreferMetalCleanGuides | OidnDevice::PreferMetalPlane => Guides::Clean,
-                        OidnDevice::PreferMetalBalancedGuides => Guides::BalancedPrefilter,
+                        OidnDevice::PreferMetalBalancedGuides | OidnDevice::PreferMetalSymmetric => {
+                            Guides::BalancedPrefilter
+                        }
                         _ => key.3,
                     };
                 }
@@ -1682,7 +1701,7 @@ pub(crate) fn denoise_scaled<E>(
                         }
                     }
                 }
-                if let Some(out) = unsafe {
+                if let Some(mut out) = unsafe {
                     run(
                         &mut g,
                         policy == OidnDevice::Edit,
@@ -1694,6 +1713,30 @@ pub(crate) fn denoise_scaled<E>(
                         &on_error,
                     )
                 }? {
+                    if policy == OidnDevice::PreferMetalSymmetric {
+                        // Average two orientations in linear HDR. The ordinary
+                        // still stores world-space normals, so rotate the grid
+                        // but leave each vector in its original basis.
+                        if let Some((a, n)) = albedo.zip(normal) {
+                            let flip = |v: &[[f32; 3]]| v.iter().copied().rev().collect::<Vec<_>>();
+                            let second = unsafe {
+                                run(
+                                    &mut g,
+                                    false,
+                                    gpu_key,
+                                    &flip(color),
+                                    Some(&flip(a)),
+                                    Some(&flip(n)),
+                                    None,
+                                    &on_error,
+                                )
+                            }?;
+                            let Some(second) = second else {
+                                return Ok(None);
+                            };
+                            average_rotated(&mut out, &second);
+                        }
+                    }
                     return Ok(Some((out, "metal")));
                 }
             }

@@ -34,6 +34,9 @@ use crate::sampler::SOBOL_BYTES;
 #[path = "metal_caustics.rs"]
 mod caustics;
 
+mod still_sampling;
+pub(crate) use still_sampling::quality_adaptive;
+
 const SRC: &str = include_str!("metal_pt.metal");
 const PRECOMPILED_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal_pt.metallib"));
 /// Paths per command buffer: big enough that path regeneration keeps SIMD lanes busy, small enough that a
@@ -1796,6 +1799,7 @@ struct WfSpecPsos {
 }
 
 struct EnvGpuCache {
+    ordered: bool,
     env: Arc<crate::envmap::EnvMap>,
     env_px: Buffer,
     env_alias: Buffer,
@@ -3158,8 +3162,12 @@ fn guide_pass(
             }
         }
     };
+    // The eight-sample glass walk can run its eight lanes together.
+    // The bounded pass still uses the same ray and command budgets.
+    let compact = neoblender_ir::envvar::var("GUIDE_COMPACT").ok();
+    let parallel = params.env_solid & still_sampling::QUALITY != 0 && has_transmission && !has_transparent && mode == 0;
     let lanes = compact_guide_lanes(
-        neoblender_ir::envvar::var("GUIDE_COMPACT").ok().as_deref(),
+        compact.as_deref().or(parallel.then_some("8")),
         params.width,
         params.height,
     );
@@ -5020,6 +5028,8 @@ pub(crate) enum StillOutputs {
     Color,
     Guides,
     MetalNn,
+    /// Native single-frame Metal with OIDN and the quality proposals.
+    Quality,
 }
 
 impl StillOutputs {
@@ -5123,6 +5133,13 @@ fn render_attempt(
     progress: &mut ReferenceProgress,
 ) -> Result<Option<GpuImage>, String> {
     let nn = outputs == StillOutputs::MetalNn;
+    let quality = outputs == StillOutputs::Quality && !attempt.core && plan.is_none();
+    let mut quality_flags = if quality { still_sampling::ALL } else { 0 };
+    // Eleven bits above the low 21 bits of the per-ray sample index
+    // carry the previous receiver in the ordinary wavefront.
+    if spp > (1 << 20) {
+        quality_flags &= !still_sampling::RECEIVER;
+    }
     let guides = outputs != StillOutputs::Color || plan.is_some();
     // Buffers, dispatches and the denoiser cover the window; batch sizes follow the whole frame, so every pixel
     // accumulates its samples in the same groups as in a full render.
@@ -5524,32 +5541,33 @@ fn render_attempt(
         .collect();
     let env = &ctx.env;
 
+    if env.solid.is_some() || env.alias.is_empty() {
+        quality_flags &= !still_sampling::ORDERED;
+    }
+    let ordered = quality_flags & still_sampling::ORDERED != 0;
+    let upload_env = || -> Result<_, String> {
+        let pixels = buf_with(dev, &environment_data(ctx)).ok_or("environment buffer")?;
+        let proposal = if ordered {
+            buf_with(dev, &still_sampling::distribution(env.width, &env.alias))
+        } else {
+            buf_with(dev, &env.alias)
+        }
+        .ok_or("environment sampling buffer")?;
+        Ok((pixels, proposal))
+    };
     let (b_env, b_env_alias) = if grid_data(ctx).is_some() || interfaces(ctx).is_some() {
-        (
-            buf_with(dev, &environment_data(ctx)).ok_or("density buffer")?,
-            buf_with(dev, &env.alias).ok_or("alias buffer")?,
-        )
+        upload_env()?
     } else {
         let mut cache = g.env_cache.lock().map_err(|_| "env cache lock")?;
-        if let Some(c) = cache.as_ref() {
-            if Arc::ptr_eq(&c.env, env) {
-                (c.env_px.clone(), c.env_alias.clone())
-            } else {
-                let env_px = environment_data(ctx);
-                let b_env = buf_with(dev, &env_px).ok_or("buffer")?;
-                let b_env_alias = buf_with(dev, &env.alias).ok_or("buffer")?;
-                *cache = Some(EnvGpuCache {
-                    env: Arc::clone(env),
-                    env_px: b_env.clone(),
-                    env_alias: b_env_alias.clone(),
-                });
-                (b_env, b_env_alias)
-            }
+        if let Some(c) = cache
+            .as_ref()
+            .filter(|c| c.ordered == ordered && Arc::ptr_eq(&c.env, env))
+        {
+            (c.env_px.clone(), c.env_alias.clone())
         } else {
-            let env_px = environment_data(ctx);
-            let b_env = buf_with(dev, &env_px).ok_or("buffer")?;
-            let b_env_alias = buf_with(dev, &env.alias).ok_or("buffer")?;
+            let (b_env, b_env_alias) = upload_env()?;
             *cache = Some(EnvGpuCache {
+                ordered,
                 env: Arc::clone(env),
                 env_px: b_env.clone(),
                 env_alias: b_env_alias.clone(),
@@ -5576,7 +5594,11 @@ fn render_attempt(
     // instead of building another spatial index and testing every face.
     // Cache the policy too: forced wavefront and prepared imports can
     // render the same geometry in the same process.
-    let wavefront = neoblender_ir::envvar::var("WAVEFRONT").ok();
+    // Use the same decision for the overlap scan and the ray dispatcher.
+    // Eligibility checks below still exclude nodes, textures and volumes.
+    let wavefront = neoblender_ir::envvar::var("WAVEFRONT")
+        .ok()
+        .or_else(|| (quality && !has_volume && !nodes && !textured).then(|| "1".to_owned()));
     let plain_fused = native_input
         && !core
         && !nodes
@@ -6226,6 +6248,7 @@ fn render_attempt(
     } else {
         None
     };
+    params.env_solid |= quality_flags;
     let reference = core && spp >= 1024 && adaptive.is_none() && plan.is_none();
     let preset = core && trace_preset();
     let use_wf = plan.is_none()
@@ -7183,14 +7206,18 @@ fn render_attempt(
             && !nodes
             && ordinary_lobes(&mats)
             && crate::pathtracer::reciprocal_bsdf();
-        let directional = can_specialize && neoblender_ir::envvar::var("STILL_SPECIALIZE").as_deref() == Ok("1");
+        // Prefer a proven upper bound on the closure size. Fall back to
+        // the general directional shader for mixtures and complex coatings.
+        let specialize = neoblender_ir::envvar::var("STILL_SPECIALIZE");
+        let automatic = quality && can_specialize && specialize.is_err();
+        let directional = can_specialize && specialize.as_deref() == Ok("1");
         let lobe_limit = if can_specialize
             && has_transmission
             && !directional
             && !walk
             && !crate::pathtracer::physics_reference()
             && progress.stride == 0
-            && neoblender_ir::envvar::var("STILL_LOBE_LIMIT").as_deref() == Ok("1")
+            && neoblender_ir::envvar::var("STILL_LOBE_LIMIT").map_or(automatic, |v| v == "1")
         {
             packed_lobe_limit(mats.iter().map(|m| (m.p1, m.flags, m.proc_)))
         } else if can_specialize
@@ -7204,13 +7231,14 @@ fn render_attempt(
             && !lean
             && !preset
             && flat_end == 0
-            && neoblender_ir::envvar::var("STILL_OPAQUE_LOBES").as_deref() == Ok("1")
+            && neoblender_ir::envvar::var("STILL_OPAQUE_LOBES").map_or(automatic, |v| v == "1")
             && !matches!(neoblender_ir::envvar::var("CORE_RECT").as_deref(), Ok("1" | "2"))
         {
             opaque_lobe_limit(mats.iter().map(|m| (m.p1, m.flags, m.proc_)))
         } else {
             0
         };
+        let directional = directional || (automatic && lobe_limit == 0);
         let mut shade = ShadeSpec::for_still(
             directional || (core && simple && fixed && ordinary_lobes(&mats)),
             match neoblender_ir::envvar::var("CORE_RECT").as_deref() {
