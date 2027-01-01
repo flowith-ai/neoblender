@@ -3541,20 +3541,53 @@ fn gpu() -> Result<&'static Gpu, String> {
     G.get_or_init(init).as_ref().map_err(|e| e.clone())
 }
 
+// Room for the first opaque wave or a transmission wave after it has
+// earned the same grant. Budget::wave and pressure still cap each strip.
+const QUALITY_QUEUE_PATHS: usize = 1 << 20;
+
+#[test]
+fn still_queue_allows_the_opaque_grant_without_bypassing_transmission_ramp() {
+    use crate::metal_budget::Budget;
+    use crate::metal_still::queue_capacity;
+    let pixels = 3840 * 2160;
+    let capacity = queue_capacity(3840, pixels, 8, QUALITY_QUEUE_PATHS);
+    assert_eq!(capacity, Budget::wave(false).paths(1));
+    assert!(Budget::wave(true).paths(3840 * 8) < capacity);
+    assert_eq!(queue_capacity(960, 960 * 540, 1, QUALITY_QUEUE_PATHS), 960 * 540);
+}
+
 // Leave space for the film, OIDN weights and work buffers, the scene
 // and the display. Metal's recommendation is for this device, not a
 // fixed assumption about how much unified memory the Mac has.
 fn still_fits(pixels: usize, allocated: u64, recommended: u64) -> bool {
+    // Keep 1.5 GiB outside the film budget for the resident denoiser,
+    // wavefront queues, acceleration structures and driver allocations.
     let reserve = (pixels as u64)
         .saturating_mul(512)
         .max(4 << 30)
-        .saturating_add(768 << 20);
+        .saturating_add(1536 << 20);
     recommended.saturating_sub(allocated) >= reserve
+}
+
+// A lower ceiling can reserve headroom for other applications. It can
+// never raise Metal's recommendation or bypass the system pressure check.
+fn still_budget(recommended: u64, limit_mib: Option<&str>) -> u64 {
+    limit_mib
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|n| n.checked_mul(1 << 20))
+        .map_or(recommended, |cap| recommended.min(cap))
 }
 
 #[test]
 fn still_budget_leaves_room_for_uhd_on_a_small_device() {
     let uhd = 3840 * 2160;
+    let device = 10 << 30;
+    for limit in [None, Some("foo"), Some("18446744073709551615"), Some("16384")] {
+        assert_eq!(still_budget(device, limit), device);
+    }
+    assert_eq!(still_budget(device, Some("4096")), 4 << 30);
+    assert!(!still_fits(uhd, 0, still_budget(device, Some("4096"))));
+    assert!(!still_fits(uhd, 0, 5 << 30));
     assert!(still_fits(uhd, 1 << 30, 10 << 30));
     assert!(!still_fits(uhd, 7 << 30, 10 << 30));
     assert!(!still_fits(uhd, 1, 0));
@@ -3566,11 +3599,9 @@ pub(crate) fn still_memory_available(pixels: usize) -> bool {
         return false;
     }
     let Ok(g) = gpu() else { return false };
-    if !still_fits(
-        pixels,
-        g.dev.currentAllocatedSize() as u64,
-        g.dev.recommendedMaxWorkingSetSize(),
-    ) {
+    let limit = neoblender_ir::envvar::var("METAL_STILL_BUDGET_MIB").ok();
+    let budget = still_budget(g.dev.recommendedMaxWorkingSetSize(), limit.as_deref());
+    if !still_fits(pixels, g.dev.currentAllocatedSize() as u64, budget) {
         return false;
     }
     // The recommended working set does not account for other apps.
@@ -3665,7 +3696,33 @@ pub(crate) fn smooth_plane(
     normal: &[[f32; 3]],
 ) -> Result<(), String> {
     let dark = neoblender_ir::envvar::var("CORE_DARK").as_deref() == Ok("1");
-    filter_plane(w, h, color, albedo, normal, dark)
+    filter_plane(w, h, color, albedo, normal, dark, Residual::Plane)
+}
+
+// Only the default symmetric OIDN path has the guide contract below.
+// Leave all legacy plane-only callers on the original shader path.
+#[repr(u32)]
+enum Residual {
+    Plane = 0,
+    Opaque = 1,
+    Transmission = 2,
+}
+
+pub(crate) fn smooth_still(
+    w: u32,
+    h: u32,
+    color: &mut [[f32; 3]],
+    albedo: &[[f32; 3]],
+    normal: &[[f32; 3]],
+    transmissive: bool,
+) -> Result<(), String> {
+    let model = if transmissive {
+        Residual::Transmission
+    } else {
+        Residual::Opaque
+    };
+    let dark = neoblender_ir::envvar::var("CORE_DARK").as_deref() == Ok("1");
+    filter_plane(w, h, color, albedo, normal, dark, model)
 }
 
 fn filter_plane(
@@ -3675,6 +3732,7 @@ fn filter_plane(
     albedo: &[[f32; 3]],
     normal: &[[f32; 3]],
     dark: bool,
+    model: Residual,
 ) -> Result<(), String> {
     let len = w.checked_mul(h).ok_or("invalid film size")? as usize;
     if len == 0 || len != color.len() || len != albedo.len() || len != normal.len() {
@@ -3693,7 +3751,7 @@ fn filter_plane(
         let src = buf_with(&g.dev, color).ok_or("residual input")?;
         let a = buf_with(&g.dev, albedo).ok_or("residual albedo")?;
         let n = buf_with(&g.dev, normal).ok_or("residual normals")?;
-        let dim = buf_with(&g.dev, &[w, h, u32::from(dark), 0]).ok_or("residual size")?;
+        let dim = buf_with(&g.dev, &[w, h, u32::from(dark), model as u32]).ok_or("residual size")?;
         let dst = g
             .dev
             .newBufferWithLength_options(std::mem::size_of_val(color), MTLResourceOptions::StorageModeShared)
@@ -3733,6 +3791,87 @@ fn filter_plane(
 }
 
 #[test]
+#[ignore = "requires a Metal ray-tracing GPU"]
+fn still_guided_filter_preserves_texture_and_removes_an_independent_residual() {
+    let w = 19usize;
+    let mid = 9 * w + 9;
+    let normals = vec![[0., 0., 1.]; w * w];
+    // This subtle step would be flattened by an unguided local mean.
+    let albedo: Vec<_> = (0..w * w).map(|i| [if i % w < 9 { 0.32 } else { 0.34 }; 3]).collect();
+    let lit: Vec<_> = albedo.iter().map(|a| [2. * a[0]; 3]).collect();
+    let run = |mut v: Vec<[f32; 3]>, trans| {
+        smooth_still(w as u32, w as u32, &mut v, &albedo, &normals, trans).unwrap();
+        v
+    };
+    for trans in [false, true] {
+        let out = run(lit.clone(), trans);
+        assert!((out[mid][0] - lit[mid][0]).abs() < 1e-6);
+        let mut flat = vec![[0.5; 3]; w * w];
+        flat[0] = [0.45; 3];
+        flat[mid] = [0.51; 3];
+        let out = run(flat, trans);
+        assert_eq!(out[0], [0.45; 3]);
+        assert!((0.5..0.506).contains(&out[mid][0]), "{:?}", out[mid]);
+        let mut edge = lit.clone();
+        edge[mid] = [5.; 3];
+        let out = run(edge, trans);
+        assert!(out[mid][0] > 4.99);
+        assert!(out.iter().flatten().all(|v| v.is_finite() && *v >= 0.));
+    }
+}
+
+#[test]
+fn still_guided_filter_preserves_relief_at_constant_albedo() {
+    if !system_default_device().is_some_and(|d| d.supportsRaytracing()) {
+        return;
+    }
+    // A shallow three-pixel ridge changes irradiance without changing
+    // albedo. Both still profiles must keep its lit and shaded facets.
+    let w = 19usize;
+    let albedo = vec![[0.32; 3]; w * w];
+    let normals: Vec<_> = (0..w * w)
+        .map(|i| {
+            let x = [0.016_f32, 0., -0.016][i % w % 3];
+            [x, 0., (1. - x * x).sqrt()]
+        })
+        .collect();
+    let lit: Vec<_> = normals.iter().map(|n| [0.5 + n[0] * 0.4; 3]).collect();
+    for trans in [false, true] {
+        let mut out = lit.clone();
+        smooth_still(w as u32, w as u32, &mut out, &albedo, &normals, trans).unwrap();
+        for x in 6..=11 {
+            let i = 9 * w + x;
+            assert!(
+                (out[i][0] - lit[i][0]).abs() < 1e-6,
+                "trans={trans} x={x}: {:?} vs {:?}",
+                out[i],
+                lit[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn still_guided_filter_preserves_coherent_bands_with_flat_guides() {
+    if !system_default_device().is_some_and(|d| d.supportsRaytracing()) {
+        return;
+    }
+    let w = 19usize;
+    let albedo = vec![[0.32; 3]; w * w];
+    let normals = vec![[0., 0., 1.]; w * w];
+    // A diagonal shadow has no albedo or normal boundary. Its coherent
+    // gradients must not be mistaken for isolated reconstruction error.
+    let lit: Vec<_> = (0..w * w)
+        .map(|i| [if (i % w + i / w) % 4 < 2 { 0.50 } else { 0.51 }; 3])
+        .collect();
+    for trans in [false, true] {
+        let mut out = lit.clone();
+        smooth_still(w as u32, w as u32, &mut out, &albedo, &normals, trans).unwrap();
+        assert_eq!(out, lit);
+    }
+}
+
+#[test]
 #[ignore = "requires an idle Metal ray-tracing GPU"]
 fn core_metal_plane_filter_gradients() {
     let (w, h) = (17usize, 49usize);
@@ -3742,7 +3881,7 @@ fn core_metal_plane_filter_gradients() {
     let a = ramp(0.001);
     let c = ramp(0.00005);
     let run = |mut v: Vec<[f32; 3]>, a: &[[f32; 3]], n: &[[f32; 3]]| {
-        filter_plane(w as u32, h as u32, &mut v, a, n, true).unwrap();
+        filter_plane(w as u32, h as u32, &mut v, a, n, true, Residual::Plane).unwrap();
         v
     };
     let clean = run(c.clone(), &a, &guides);
@@ -4350,6 +4489,10 @@ fn still_bound_rejects_layer_overflow_and_unknown_inputs() {
         ([0.1, f32::NAN, 0., 0.], 0, 0),
         ([0., 1.4, f32::NAN, 0.], 0, 0),
         (glass.0, 2, 0),
+        (glass.0, 32, 0),
+        (glass.0, 256, 0),
+        (glass.0, 512, 0),
+        (glass.0, 4096, 0),
         (glass.0, 0, 7),
     ] {
         assert_eq!(still_lobe_limit([glass, bad].into_iter()), 0);
@@ -7508,6 +7651,8 @@ fn render_attempt(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(if need_paths <= 393_216 {
                     0
+                } else if quality && !track_emitters && !has_transparent && !progress.backed_off {
+                    QUALITY_QUEUE_PATHS
                 } else {
                     crate::metal_still::TRACE_PATHS
                 })
@@ -9045,17 +9190,17 @@ fn render_attempt(
             }
         }
         // Keep the original film coordinates and sample sequence. Only skip
-        // empty margins of ordinary full-frame direct glass guide passes.
+        // empty full-frame margins. Both direct and compact passes test
+        // the pinhole center before any lens or filter displacement.
         let mut region = GuideTile { x: 0, y: 0, w, h };
         if native_input
-            && nn
+            && (quality || (nn && pass.lanes == 0))
             && plan.is_none()
             && has_transmission
             && !has_transparent
             && !has_volume
             && !raster
             && pass.mode == 0
-            && pass.lanes == 0
             && params.has_cam_motion == 0
             && win == crate::pathtracer::Window::full(w, h)
         {
