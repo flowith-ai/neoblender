@@ -85,7 +85,9 @@ includes text, JSON and the PNG inline. File paths are local to the server.
 
 Automatic tracking scores parts or their animated parents by camera aim,
 focus depth, screen position, size and motion. It prefers visible candidates
-at acquisition. When the target or relative focus shifts, another candidate
+at acquisition. With depth of field enabled, the tracker follows the center
+of the focus plane. This works even if the target only encodes a viewing
+direction. When the aim point shifts, another candidate
 must win for two frames to take over. A fixed aim and focus retain the
 subject even during an exit or occlusion. Use `--subject ID` to pin an object
 and its children, especially for an entrance or an ensemble shot.

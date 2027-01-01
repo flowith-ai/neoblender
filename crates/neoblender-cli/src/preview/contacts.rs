@@ -171,14 +171,19 @@ impl Group {
             } else {
                 String::new()
             };
-            let measure = if bound { "估算上限" } else { "约" };
+            let measure = match (bound, self.peak.depth_mm) {
+                (true, Some(_)) => "估算上限为 ",
+                (true, None) => "估算上限为",
+                (false, Some(_)) => "深度约为 ",
+                (false, None) => "深度约为",
+            };
             let tie = if ties > 1 {
                 format!("（{ties} 对并列）")
             } else {
                 String::new()
             };
             format!(
-                "{scope}{n} 对{supplement}，所列一对在 F{f} 最深{tie}，{measure} {distance}。建议 {id} 按世界轴移动 {movement}。"
+                "{scope}{n} 对{supplement}，所列一对在 F{f} 最深{tie}，{measure}{distance}。建议 {id} 按世界轴移动 {movement}。"
             )
         } else {
             let label = if self.staggered {

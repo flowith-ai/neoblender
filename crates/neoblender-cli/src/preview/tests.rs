@@ -480,3 +480,30 @@ fn localized_observations_retain_measurements_without_changing_json() {
         assert!(issue.get("observation").is_none());
     }
 }
+
+#[test]
+fn focus_pull_follows_a_dolly_with_a_camera_relative_direction_marker() {
+    let mut s = fixture();
+    s.objects.get_mut("hero").unwrap().transform.translation = [-0.6, 0., 0.];
+    s.objects.get_mut("tile").unwrap().transform.translation = [0.6, 3., 0.];
+    s.cameras[0].dof_fstop = Some(0.25);
+    // Imported cameras can encode rotation by placing the target just
+    // one unit ahead of the lens, well short of either subject.
+    for channel in [
+        AnimChannel::CameraPos,
+        AnimChannel::CameraTarget,
+        AnimChannel::CameraFocus,
+    ] {
+        animate(&mut s, "eye", channel, [0.; 3]);
+    }
+    for (i, y) in [-5., -4.75, -4.5, -4.25, -4.].into_iter().enumerate() {
+        s.animations[0].keyframes[i].value = [0., y, 0.];
+        s.animations[1].keyframes[i].value = [0., y + 1., 0.];
+        s.animations[2].keyframes[i].value = [(if i < 2 { -0.5 } else { 2.5 }) - y, 0., 0.];
+    }
+    let (subjects, f) = follow(&s, None);
+    assert_eq!(subjects.current(), Some("tile"));
+    assert_eq!(subjects.spans.len(), 2);
+    assert_eq!(subjects.spans[1].frame, 12);
+    assert!(f.list.is_empty(), "{}", json!(f.list));
+}
