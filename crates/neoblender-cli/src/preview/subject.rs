@@ -3,7 +3,7 @@
 //! including when it leaves the frame or disappears behind another object.
 use super::{
     checks::Findings,
-    geometry::{visibility, Body, Visibility},
+    geometry::{sensor_blur, visibility, Body, Visibility, BLUR_LIMIT, REFERENCE_ASPECT},
 };
 use neoblender_ir::{EvaluatedFrame, Vec3};
 use neoblender_render::pathtracer::playblast::Lens;
@@ -15,22 +15,38 @@ pub(super) struct Subject {
     pub object: String,
 }
 
-// A camera imported from a rotation can use a target just one unit
-// ahead to specify its direction. With depth of field enabled, measure
-// framing at the actual focus plane. This also keeps the same world
-// anchor when a dolly maintains focus on a stationary subject.
-fn aim_point(lens: Lens, pose: &EvaluatedFrame) -> Vec3 {
-    if lens.aperture > 0. && lens.focus > 0. {
-        lens.eye + lens.forward * lens.focus
-    } else {
-        Vec3::from_array(pose.camera_target)
+#[derive(Clone, Copy)]
+struct Aim {
+    target: Vec3,
+    rack: f64,
+}
+
+impl Aim {
+    fn at(lens: Lens, pose: &EvaluatedFrame) -> Self {
+        let target = Vec3::from_array(pose.camera_target);
+        // A dolly with the focus tracking the same target is not a rack.
+        let depth = (target - lens.eye).dot(lens.forward);
+        let rack = if lens.aperture > 0. && lens.focus > 0. {
+            lens.focus - depth
+        } else {
+            0.
+        };
+        // Honor a sharp aim point. A camera imported from a rotation can
+        // use a direction marker far outside the depth of field instead.
+        // In that case select around the center of the focus plane.
+        let target = if sensor_blur(lens, depth) > BLUR_LIMIT {
+            lens.eye + lens.forward * lens.focus
+        } else {
+            target
+        };
+        Self { target, rack }
     }
 }
 
 #[derive(Default)]
 pub(super) struct Subjects {
     fixed: Option<String>,
-    anchor: Option<Vec3>,
+    anchor: Option<Aim>,
     pub spans: Vec<Subject>,
     pending: Option<(String, Visibility, Visibility)>,
 }
@@ -47,9 +63,11 @@ impl Subjects {
         self.spans.last().map(|s| s.object.as_str())
     }
 
-    fn pick(&self, parts: &[Body], lens: Lens, aim: Vec3) -> Option<(String, Visibility)> {
-        let height = (2. * lens.half_height * (aim - lens.eye).length()).max(1e-8);
-        let changed = self.anchor.is_none_or(|a| (a - aim).length() > 0.02 * height);
+    fn pick(&self, parts: &[Body], lens: Lens, aim: Aim) -> Option<(String, Visibility)> {
+        let height = (2. * lens.half_width / REFERENCE_ASPECT * (aim.target - lens.eye).length()).max(1e-8);
+        let changed = self
+            .anchor
+            .is_none_or(|a| (a.target - aim.target).length().max((a.rack - aim.rack).abs()) > 0.02 * height);
         let check = |id: &str| (id.to_owned(), visibility(parts, lens, id));
         if let Some(id) = &self.fixed {
             return Some(check(id));
@@ -73,17 +91,12 @@ impl Subjects {
             // A large floor or a tiny trimmed edge near the optical
             // axis is a weaker candidate than a centered moving part.
             let size = radius / height;
-            let aim_distance = (b.min - aim).max(aim - b.max).max(Vec3::ZERO).length();
+            let aim_distance = (b.min - aim.target).max(aim.target - b.max).max(Vec3::ZERO).length();
             let offset = p.dot(lens.right).hypot(p.dot(lens.up));
             // Use the same optical blur scale as the focus test. With
             // shallow focus a sharp off-axis subject can carry the shot
             // even if the center of the image never moves.
-            let focus = if lens.aperture > 0. && lens.focus > 0. && z > 0. {
-                let blur = lens.aperture * (z.recip() - lens.focus.recip()).abs() / lens.half_height;
-                (blur / super::geometry::BLUR_LIMIT).min(1.)
-            } else {
-                0.
-            };
+            let focus = (sensor_blur(lens, z) / BLUR_LIMIT).min(1.);
             let mut score = (aim_distance + 0.5 * offset) / height + focus;
             score += 0.1 * size.min(10.) + (0.001 / size).min(1.);
             if part.object.moving {
@@ -115,7 +128,7 @@ impl Subjects {
 
     pub fn follow(&mut self, parts: &[Body], lens: Lens, pose: &EvaluatedFrame, end: u32, issues: &mut Findings) {
         let frame = pose.frame as u32;
-        let aim = aim_point(lens, pose);
+        let aim = Aim::at(lens, pose);
         let Some((id, view)) = self.pick(parts, lens, aim) else {
             return;
         };

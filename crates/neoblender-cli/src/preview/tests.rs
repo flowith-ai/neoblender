@@ -303,13 +303,17 @@ fn rotated_and_nested_boxes_use_exit_distance_and_correct_world_sign() {
 }
 
 fn follow(s: &Scene, fixed: Option<&str>) -> (subject::Subjects, Findings) {
+    follow_at(s, fixed, 1.)
+}
+
+fn follow_at(s: &Scene, fixed: Option<&str>, aspect: f64) -> (subject::Subjects, Findings) {
     let g = Geometry::new(s, 300);
     let mut people = subject::Subjects::new(fixed.map(str::to_owned));
     let mut f = Findings::default();
     let mut frames = neoblender_kernel::FrameSampler::new(s);
     for i in s.timeline.start_frame..=s.timeline.end_frame {
         let pose = frames.sample(i as f64);
-        g.inspect(s, pose, Lens::at(s, pose, 1.), &mut people, &[], &mut f)
+        g.inspect(s, pose, Lens::at(s, pose, aspect), &mut people, &[], &mut f)
             .unwrap();
     }
     f.finish(s.timeline.start_frame, Some(1000.));
@@ -506,4 +510,41 @@ fn focus_pull_follows_a_dolly_with_a_camera_relative_direction_marker() {
     assert_eq!(subjects.spans.len(), 2);
     assert_eq!(subjects.spans[1].frame, 12);
     assert!(f.list.is_empty(), "{}", json!(f.list));
+}
+
+#[test]
+fn reframing_keeps_the_authored_aim_when_both_parts_are_sharp() {
+    let mut s = fixture();
+    s.objects.get_mut("hero").unwrap().transform.translation = [-0.6, 0., 0.];
+    s.objects.get_mut("tile").unwrap().transform.translation = [0.6, 3., 0.];
+    s.cameras[0].dof_focus_dist = Some(7.5);
+    s.cameras[0].dof_fstop = Some(32.);
+    for aspect in [16. / 9., 4. / 5.] {
+        let (subjects, f) = follow_at(&s, None, aspect);
+        assert_eq!(subjects.current(), Some("hero"));
+        assert!(f.list.is_empty());
+    }
+}
+
+#[test]
+fn reframing_keeps_the_focus_check_at_the_same_sensor_blur() {
+    let mut s = fixture();
+    s.objects.get_mut("hero").unwrap().transform.translation = [-0.6, 0., 0.];
+    s.objects.get_mut("tile").unwrap().transform.translation = [0.6, 3., 0.];
+    s.cameras[0].target = [0., 1.5, 0.];
+    s.cameras[0].dof_fstop = Some(0.4);
+    s.cameras[0].dof_focus_dist = Some(4.5);
+    animate(&mut s, "eye", AnimChannel::CameraFocus, [0.; 3]);
+    for (key, z) in s.animations[0].keyframes.iter_mut().zip([4.5, 4.5, 7.5, 4.5, 4.5]) {
+        key.value = [z, 0., 0.];
+    }
+    for aspect in [16. / 9., 4. / 5.] {
+        let (subjects, f) = follow_at(&s, None, aspect);
+        assert_eq!(subjects.current(), Some("hero"));
+        assert!(
+            f.list.iter().any(|v| v.kind == "focus" && v.ranges == [[12, 12]]),
+            "{aspect}: {}",
+            json!(f.list)
+        );
+    }
 }

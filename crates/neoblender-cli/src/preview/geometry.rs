@@ -366,7 +366,19 @@ fn subpixel(bounds: Aabb, lens: Lens, height: u32) -> bool {
     l.is_finite() && (t - b).max((r - l) * lens.half_width / lens.half_height) * f64::from(height) < 2.
 }
 
-pub(super) const BLUR_LIMIT: f64 = 0.015;
+// The camera fixes sensor width. Opening or cropping the vertical gate
+// should not change the subject or suppress the same optical focus error.
+// Preserve 1.5% of the default 16:9 view height, expressed in sensor widths.
+pub(super) const REFERENCE_ASPECT: f64 = 16. / 9.;
+pub(super) const BLUR_LIMIT: f64 = 0.015 / REFERENCE_ASPECT;
+
+pub(super) fn sensor_blur(lens: Lens, depth: f64) -> f64 {
+    if lens.aperture > 0. && lens.focus > 0. && depth > 0. {
+        lens.aperture * (depth.recip() - lens.focus.recip()).abs() / lens.half_width
+    } else {
+        0.
+    }
+}
 
 pub(super) enum Visibility {
     Outside,
@@ -429,8 +441,7 @@ pub(super) fn visibility(parts: &[Body], lens: Lens, subject: &str) -> Visibilit
                 visible += 1;
                 let depth = d * lens.forward.dot(r.dir);
                 if lens.focus > 0. && depth > 0. {
-                    let coc = lens.aperture * (depth.recip() - lens.focus.recip()).abs() / lens.half_height;
-                    min_blur = min_blur.min(coc);
+                    min_blur = min_blur.min(sensor_blur(lens, depth));
                 }
             }
         }
@@ -439,7 +450,7 @@ pub(super) fn visibility(parts: &[Body], lens: Lens, subject: &str) -> Visibilit
         let (id, _) = blockers.into_iter().max_by_key(|&(id, n)| (n, id)).unwrap();
         Visibility::Blocked(id.to_owned(), (hits - visible) * 100 / hits)
     } else if min_blur.is_finite() && min_blur > BLUR_LIMIT {
-        Visibility::Blurred(min_blur * 100.)
+        Visibility::Blurred(min_blur * lens.half_width / lens.half_height * 100.)
     } else {
         Visibility::Clear
     }

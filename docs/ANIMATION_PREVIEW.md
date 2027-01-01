@@ -85,9 +85,10 @@ includes text, JSON and the PNG inline. File paths are local to the server.
 
 Automatic tracking scores parts or their animated parents by camera aim,
 focus depth, screen position, size and motion. It prefers visible candidates
-at acquisition. With depth of field enabled, the tracker follows the center
-of the focus plane. This works even if the target only encodes a viewing
-direction. When the aim point shifts, another candidate
+at acquisition. A sharp camera target is preferred. When the target falls
+outside the depth of field, the tracker uses the center of the focus plane.
+This also handles imported cameras with a direction marker close to the lens.
+When the aim or relative focus shifts, another candidate
 must win for two frames to take over. A fixed aim and focus retain the
 subject even during an exit or occlusion. Use `--subject ID` to pin an object
 and its children, especially for an entrance or an ensemble shot.
@@ -124,7 +125,9 @@ and its children, especially for an entrance or an ensemble shot.
   encounter an opaque object first. The report names the most common blocker.
   This uses a 9 by 9 grid over the projected subject. Glass transmits these rays.
 - **focus** means even the sharpest visible sample has a predicted circle of
-  confusion larger than 1.5% of the frame height.
+  confusion larger than 1.5% of the default 16:9 view height. The equivalent
+  limit in sensor widths is fixed across aspect ratios. The message reports
+  the blur as a percentage of the actual output height.
 - **camera_jump** checks for a large one-frame shift, turn or zoom.
   **camera_flip** detects a forward or up axis turning more than 100 degrees.
   **speed_change** looks for a greater than sixfold change in substantial
