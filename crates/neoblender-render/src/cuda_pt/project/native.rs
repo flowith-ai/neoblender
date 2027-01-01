@@ -161,13 +161,16 @@ fn material(
     for op in ops {
         let name = op[0].as_str().ok_or("unlabelled node")?;
         match name {
+            "scatter" => {
+                approximations.insert("subsurface (isotropic legacy Random Walk only, other profiles use diffuse)");
+            }
             "constant" | "scalar" | "weight" | "combine" | "channel" | "attribute" | "fresnel" | "channel_data"
             | "gamma" | "brightness" | "ramp" | "window" => (),
             "image" | "image8" if op[1].as_u64().unwrap_or_default() & (256 | 64 | 32) == 0 => (),
             "bump" | "normal" | "noise" | "voronoi" | "wave" | "gradient" | "path" | "curves" | "coord" | "hue_sat"
-            | "scatter" | "strand" | "mapping" | "image" | "image8" | "mix" | "math" | "vector" | "hosek_sky"
-            | "ridged" | "sphere_uv" | "falloff" | "brick" | "checker" | "clamp" | "range" | "rotate" | "white"
-            | "white4" | "noise4_factor" | "smooth_voronoi" | "camera" => {
+            | "strand" | "mapping" | "image" | "image8" | "mix" | "math" | "vector" | "hosek_sky" | "ridged"
+            | "sphere_uv" | "falloff" | "brick" | "checker" | "clamp" | "range" | "rotate" | "white" | "white4"
+            | "noise4_factor" | "smooth_voronoi" | "camera" => {
                 approximations.insert(name);
             }
             other => return Err(format!("unsupported OptiX node {other}")),
@@ -177,7 +180,7 @@ fn material(
     for leaf in graph["leaves"].as_array().ok_or("missing surface closures")? {
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;
         let limit = match kind {
-            0 => "Principled (no anisotropy, subsurface, sheen or thin film)",
+            0 => "Principled (no anisotropy, sheen or thin film)",
             1 => "Diffuse (Lambert)",
             2 => "Glossy (isotropic GGX or Beckmann)",
             3 => "Glass (GGX)",

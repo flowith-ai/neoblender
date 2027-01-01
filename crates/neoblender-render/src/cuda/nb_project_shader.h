@@ -309,6 +309,7 @@ struct Surface {
     float3 base, n, emission, pass;
     float rough, metal, eta, trans, coat, coat_rough, weight;
     bool translucent, glossy, beckmann, multi;
+    float4 scatter;
 };
 
 // The checked graph is topologically sorted. Evaluate once per hit and
@@ -537,8 +538,8 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
             v = project_hsv(a.x, b.x, c.x, d.x, xyz(ARG(4)));
             break;
         case 26:
-            v = max3(f3(0.f), a * b.x);
-            break;
+            regs[i] = f4(max3(f3(0.f), a * b.x), sat(c.x));
+            continue;
         case 27:
             v = max3(f3(0.f), a * (1.f + c.x) + f3(b.x - .5f * c.x));
             break;
@@ -640,6 +641,10 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         float3 n = xyz(SOCKET(2));
         if (!is_zero(n) && dot(n, q.wi) > 0.f && dot(n, q.ng) > 0.f) s.n = safe_normalize(n);
         s.translucent = kind == 5;
+        float4 scatter = SOCKET(26), profile = SOCKET(27);
+        if (kind <= 1 && !m.stride && profile.x == 1.f && profile.y == 0.f &&
+            fminf(scatter.x, fminf(scatter.y, scatter.z)) >= 1.e-8f)
+            s.scatter = scatter;
 #undef SOCKET
     }
     return s;

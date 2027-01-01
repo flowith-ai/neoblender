@@ -321,6 +321,119 @@ NB_INLINE bool project_sample(const Closure &cl, const Surface &s, float3 wi, fl
     return pdf > 0.f && !is_zero(f);
 }
 
+// Isotropic Random Walk. Match the evaluated legacy profile in
+// huge/instanced.metal. Sample RGB extinction as a mixture, accounting for
+// the discrete probability of reaching the exit before another collision.
+NB_INLINE float project_albedo(float c) {
+    float a = 1.8260524f * powf(atanf(5.112468f * c), 1.096861f);
+    float b = .4963102f * powf(atanf(4.235009f * c), 2.40603f);
+    return clampf(mixf(a, b, sqrtf(sqrtf(c))), 0.f, .999999f);
+}
+NB_INLINE ProjectHit same_object(ProjectHit entry, float3 start, float3 dir, float end, bool first) {
+    float key = project.buf.instance[entry.inst].a[15];
+    float t = 0.f;
+    for (unsigned i = 0; i < 64 && t < end; ++i) {
+        ProjectHit h = nearest(start, dir, t, end, 63);
+        if (h.inst == ~0u) return h;
+        if (!(first && h.inst == entry.inst && h.prim == entry.prim) &&
+            (h.inst == entry.inst || (key != 0.f && project.buf.instance[h.inst].a[15] == key)) &&
+            !project_mesh(h.inst).stride)
+            return h;
+        t = nextafterf(h.t, NB_INF);
+    }
+    return {~0u, 0, 0, 0, 0};
+}
+NB_COLD bool project_walk(ProjectHit entry, const Surface &s, SurfacePoint &q, float3 &tp, Sampler stream) {
+    float3 n = ensure_valid_specular_reflection(q.ng, q.wi, s.n);
+    float3 x, y;
+    make_frame(n, x, y);
+    float3 eye = to_local(q.wi, x, y, n);
+    if (!(eye.z > 0.f)) return false;
+    float4 u = next4(stream);
+    float3 h = to_world(sample_vndf(eye, ggx_alpha(s.rough * s.rough), u.x, u.y), x, y, n);
+    float eta = 1.f / clampf(s.eta, 1.01f, 3.8f), c = dot(q.wi, h);
+    float3 dir = h * (c * eta - sqrtf(fmaxf(0.f, 1.f - eta * eta * (1.f - c * c)))) - q.wi * eta;
+    if (dot(dir, q.ng) >= 0.f) return false;
+    float3 color = clamp3(s.base, 0, 1);
+    float3 alpha = f3(project_albedo(color.x), project_albedo(color.y), project_albedo(color.z));
+    float3 extinction = f3(4.f * PI_F) / xyz(s.scatter);
+    float3 weight = min3(f3(1.f), alpha * 5.f) / max3(color, f3(1.e-10f));
+    alpha = max3(alpha, f3(.2f));
+    // Mix an isotropic free flight with a Dwivedi proposal toward the
+    // entry surface. The density includes both the direction and distance.
+    float a = maxc(alpha);
+    float L = fmaxf(1.00001f, rsqrtf(1.f - powf(a, 2.44294f - .0215813f * a + .578637f / a)));
+    float ratio = logf((L + 1.f) / (L - 1.f));
+    float3 origin = q.p;
+    make_frame(q.ng, x, y);
+    for (unsigned step = 0; step < 256; ++step) {
+        float stretch = 1.f, relative = 1.f;
+        bool guide = false;
+        if (step) {
+            u = next4(stream);
+            guide = next1(stream) < .5f;
+            float z = guide ? clampf(L - (L + 1.f) * expf(-u.x * ratio), -1.f, 1.f) : 2.f * u.x - 1.f;
+            float ring = sqrtf(fmaxf(0.f, 1.f - z * z));
+            dir = to_world(f3(ring * cosf(TAU_F * u.y), ring * sinf(TAU_F * u.y), z), x, y, q.ng);
+            relative = 2.f / ((L - z) * ratio);
+            stretch = 1.f - z / L;
+        }
+        float3 p = tp * weight * alpha;
+        float sum = p.x + p.y + p.z;
+        if (!(sum > 0.f)) return false;
+        p = p / sum;
+        float rate = u.z < p.x ? extinction.x : u.z < p.x + p.y ? extinction.y : extinction.z;
+        float flight = -log1pf(-u.w) / (rate * (guide ? stretch : 1.f));
+        ProjectHit hit = same_object(entry, origin, dir, flight, step == 0);
+        bool escaped = hit.inst != ~0u;
+        float distance = escaped ? hit.t : flight;
+        float3 tr = exp3(extinction * -distance);
+        if (!escaped) tr *= extinction;
+        float pdf = dot(p, tr);
+        if (step) {
+            float3 guided = exp3(extinction * (-distance * stretch));
+            if (!escaped) guided *= extinction * stretch;
+            pdf = .5f * (pdf + relative * dot(p, guided));
+        }
+        if (!(pdf > 0.f)) return false;
+        weight *= tr / pdf;
+        if (escaped) {
+            q = project_point(hit, origin + dir * distance, dir, project_mesh(hit.inst));
+            tp *= weight;
+            return finite3(tp);
+        }
+        weight *= alpha;
+        if (maxc(weight) < 1.e-6f) return false;
+        origin += dir * distance;
+    }
+    return false;
+}
+
+NB_INLINE bool scatter_surface(ProjectHit hit, const Surface &s, SurfacePoint &q, Closure &cl, float3 &tp,
+                               Sampler &rng) {
+    float portion = cl.sw[S_DIFF] * s.scatter.w;
+    if (portion <= 0.f) return true;
+    float prob = 3.f * portion / (cl.sw_sum + 2.f * portion);
+    if (next1(rng) >= prob) {
+        cl.sw_sum -= portion;
+        cl.sw[S_DIFF] -= portion;
+        cl.wt[S_DIFF] *= 1.f - s.scatter.w;
+        tp *= 1.f / (1.f - prob);
+        return true;
+    }
+    tp *= cl.wt[S_DIFF] * (s.scatter.w / prob);
+    Sampler stream = rng;
+    stream.pixel_seed = hash_combine(stream.pixel_seed, 0x6d3bd43u);
+    if (!project_walk(hit, s, q, tp, stream)) return false;
+    cl = {};
+    cl.n = 1;
+    cl.sw_sum = cl.sw[S_DIFF] = 1.f;
+    cl.wt[S_DIFF] = f3(1.f);
+    cl.n_diff = q.n;
+    cl.ng = q.ng;
+    return true;
+}
+
 NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
     const auto &info = project.info;
     const auto &cam = info.camera;
@@ -389,6 +502,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
             cl.wt[S_METAL] =
                 s.base * (s.multi ? energy_multiplier(s.rough * s.rough, sat(dot(q.wi, cl.n_spec)), s.base) : f3(1.f));
         }
+        if (s.scatter.w > 0.f && !scatter_surface(hit, s, q, cl, tp, rng)) break;
         for (unsigned light = 0; light < 2; light++) {
             if (!(light ? info.emitters : info.lamps)) continue;
             float4 u = next4(rng);
