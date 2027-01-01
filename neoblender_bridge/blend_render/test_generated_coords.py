@@ -7,6 +7,7 @@ from generated_coords import (
     from_rest,
     request_rest_positions,
     texture_bounds,
+    volume_coordinates,
 )
 
 
@@ -23,6 +24,17 @@ class GeneratedCoords(unittest.TestCase):
             lo, hi = texture_bounds(source, *bounds)
             self.assertIs(lo, bounds[0])
             self.assertIs(hi, bounds[1])
+
+    def test_volume_generated_does_not_bind_triangle_attributes(self):
+        mesh = Stub(use_auto_texspace=True, texspace_location=(3, -1, 4), texspace_size=(2, 4, 0))
+        for kind in (11, 12, 13):
+            graph = {"needs": ["Generated"], "leaves": [[kind, 0, []]]}
+            m = {"node_graph": graph, "node_instance": [None] * 5}
+            self.assertTrue(volume_coordinates(mesh, m))
+            self.assertEqual(m["node_instance"][3], [1, -5, 4, 0])
+            self.assertEqual(m["node_instance"][4], [0.25, 0.125, 0, 0])
+        surface = {"node_graph": {"leaves": [[0, 0, []]], "needs": ["Generated"]}}
+        self.assertFalse(volume_coordinates(mesh, surface))
 
     def test_normalize_rest_with_original_texture_space(self):
         source = Stub(texspace_location=(3, 6, 9), texspace_size=(2, 0, 3))

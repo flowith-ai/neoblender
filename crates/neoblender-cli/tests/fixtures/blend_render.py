@@ -51,6 +51,12 @@ move.inputs["Translation"].default_value = (-1.5, 0, 0)
 tree.links.new(tree.nodes.new("NodeGroupInput").outputs[0], move.inputs["Geometry"])
 tree.links.new(move.outputs["Geometry"], tree.nodes.new("NodeGroupOutput").inputs[0])
 green.modifiers.new("Translate", "NODES").node_group = tree
+# This sampling guide should contribute no visible emission.
+bpy.ops.object.light_add(type="AREA", location=(0, 0, 4))
+portal = bpy.context.object
+portal.name = "Window guide"
+portal.data.cycles.is_portal = True
+portal.data.energy = 100000
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "rolled camera.blend"))
 
 nodes = green.data.materials[0].node_tree

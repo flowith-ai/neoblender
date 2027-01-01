@@ -709,6 +709,8 @@ def flush():
 
 def lamp(o, m):
     light = o.data
+    if project and project.portal(o):
+        return
     em = active(light.node_tree, "OUTPUT_LIGHT")
     rgb = np.array(light.color) * light.energy * 2**light.exposure
     if project:

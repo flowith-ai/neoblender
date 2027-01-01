@@ -22,10 +22,7 @@ def output_view(mat, output, part):
         node_tree = SimpleNamespace(
             nodes=[
                 SimpleNamespace(
-                    type=output.type,
-                    target=output.target,
-                    is_active_output=True,
-                    inputs=Inputs(),
+                    type=output.type, target=output.target, is_active_output=True, inputs=Inputs()
                 )
             ]
         )
@@ -45,6 +42,9 @@ class ProjectSurface(Surface):
         self.sources = {}
         result = self._material(mat)
         result["input_nodes"] = self.sources
+        output = mat.node_tree.get_output_node("CYCLES")
+        surface = output.inputs[0]
+        result["surface_node"] = surface.links[0].from_node.name if surface.is_linked else output.name
         return result
 
     def _material(self, mat):
@@ -56,18 +56,25 @@ class ProjectSurface(Surface):
         # would change intersections on thin, nested or open surfaces.
         if not surface.is_linked or not volume.is_linked:
             source = surface if surface.is_linked else volume
-            return self.compile(source.links[0].from_node, mat)
+            result = self.compile(source.links[0].from_node, mat)
+            if volume.is_linked:
+                self._check_medium(output)
+            return result
         result = self.compile(surface.links[0].from_node, output_view(mat, output, 0))
         inside = ProjectSurface(self.out, self.images, self.atlas, self.bindings)
         inside.sources = {}
         medium = inside.compile(volume.links[0].from_node, output_view(mat, output, 1))
-        require(
-            not inside.channels and not inside.attribute,
-            f"{output.name}.Volume cannot interpolate surface attributes",
-        )
+        inside._check_medium(output)
         medium.update(channels=[], name=mat.name_full + " (volume)")
         result["boundary"] = medium
         return result
+
+    def _check_medium(self, output):
+        if self.channels or self.attribute:
+            sources = ", ".join(sorted(set(self.sources.values())))
+            raise Unsupported(
+                f"{output.name}.Volume / {sources or 'Attribute'}: cannot interpolate surface attributes"
+            )
 
     def _visit(self, node, fn, *args):
         label = f"{node.name} ({node.type})"
@@ -116,6 +123,10 @@ class ProjectSurface(Surface):
                 parts = {s.links[0].from_node.type: s.links[0].from_node for s in sockets}
                 if set(parts) == {"VOLUME_SCATTER", "VOLUME_ABSORPTION"}:
                     return self._medium(parts["VOLUME_SCATTER"], parts["VOLUME_ABSORPTION"], weight)
+        if n.type == "BSDF_HAIR" and not n.mute:
+            self.issues.append(
+                "legacy Hair BSDF on curves: reflection/transmission can leave backlit strands too dark"
+            )
         if n.type in ("BSDF_GLASS", "BSDF_REFRACTION") and n.distribution == "BECKMANN":
             roughness = n.inputs["Roughness"]
             if roughness.is_linked or roughness.default_value:

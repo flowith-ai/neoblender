@@ -44,6 +44,21 @@ def texture_bounds(mesh, lo, hi):
     return center - radius, center + radius
 
 
+def volume_coordinates(mesh, program):
+    """A point in a medium has no surface triangle to interpolate rest_position on."""
+    graph = program["node_graph"]
+    if not any(kind in (11, 12, 13) for kind, *_ in graph["leaves"]):
+        return False
+    if "Generated" in graph["needs"] and hasattr(mesh, "texspace_size"):
+        # Even automatic texture space can differ from the bounds of the
+        # evaluated mesh after e.g. a Displace modifier.
+        size = np.asarray(mesh.texspace_size, np.float32)
+        center = np.asarray(mesh.texspace_location, np.float32)
+        scale = np.divide(0.5, size, out=np.zeros_like(size), where=size != 0)
+        program["node_instance"][3:5] = [[*(center - size).tolist(), 0], [*scale.tolist(), 0]]
+    return True
+
+
 def from_rest(original, mesh, graph):
     if (
         not original

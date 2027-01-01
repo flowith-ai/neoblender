@@ -414,12 +414,25 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
         auto leaf=medium_eval(g,q,regs);
         float3 loss=extinction(leaf,regs);
         float sigma=maxc(loss);
+        float eventMass=1.f;
+#ifdef NB_PROJECT_CAPTURE
+        // The beam is integrated separately. For a single homogeneous
+        // interval, always sample inside it and compensate the conditional
+        // exponential proposal. Infinite targets are transmittance queries.
+        if(n==1u && isfinite(target) && sigma>0.f){
+            float tau=sigma*step;
+            eventMass=tau<.001f ? tau*(1.f-.5f*tau) : 1.f-exp(-tau);
+            float cdf=eventMass*(1.f-exp(-target));
+            target=cdf<.001f ? cdf*(1.f+.5f*cdf) : -log(max(1.e-8f,1.f-cdf));
+        }
+#endif
         if(target<proposal+sigma*step && target>=proposal && sigma>0.f){
             float local=(target-proposal)/sigma;
             result.t=float(i)*step+local;
             float3 color=max(0.f,regs[uint(leaf[1].y)].xyz);
             float3 scatter=uint(leaf[0].x)==11u?float3(0):color*max(0.f,regs[uint(leaf[1].w)].x);
             result.weight=scatter*exp(target-depth-loss*local)/sigma;
+            result.weight*=eventMass;
             result.g=clamp(regs[uint(leaf[2].x)].x,-.999f,.999f);
         }
         depth+=loss*step;
@@ -1685,7 +1698,7 @@ kernel void order_paths(constant Batch &batch [[buffer(1)]],device const uint *a
     order[slot]=tid;
 }
 #endif
-#if NB_NODE_QUERIES || defined(NB_LEGACY_WALK)
+#if NB_NODE_QUERIES || defined(NB_LEGACY_WALK) || defined(NB_PROJECT_CAPTURE)
 // Partitions from the same evaluated placement have different BLAS ids.
 // Preserve that identity across material boundaries and reject sibling copies.
 inline bool same_placement(thread const SceneBuffers &b,uint id,uint candidate){
@@ -1693,28 +1706,127 @@ inline bool same_placement(thread const SceneBuffers &b,uint id,uint candidate){
     return candidate==id || (key!=0.f && key==b.places[candidate].objectID);
 }
 #endif
+#ifdef NB_PROJECT_CAPTURE
+// An opaque face can be flush against a second object's opposing face.
+// The usual offset for outgoing rays jumps through that opaque blocker.
+// Probe just the omitted segment, allowing for reconstruction roundoff at
+// the receiver. Shared edges and the receiver's own triangles don't count.
+__attribute__((noinline)) bool contact_shadow(SceneAS as,thread const SceneBuffers &b,
+        ProjectHit source, float3 p, float3 ng, bool back){
+    float3 start=surface_offset(p,ng,ng);
+    float error=4.f*FLT_EPSILON*dot(abs(ng),abs(p));
+    ray segment(start,-ng,0.f,dot(start-p,ng)+error);
+    intersection_params flags;
+    flags.force_opacity(forced_opacity::non_opaque);
+    intersection_query<triangle_data,instancing,curve_data> query;
+    query.reset(segment,as,16u,flags);
+    for(uint i=0;query.next();++i){
+        if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);return false;}
+        if(query.get_candidate_intersection_type()!=intersection_type::triangle)continue;
+        uint2 key=source_ids(b,query.get_candidate_instance_id(),query.get_candidate_primitive_id());
+        if(same_placement(b,source.instance_id,key.x))continue;
+        ProjectPlacement object=b.places[key.x];
+        ProjectMesh mesh=b.mesh[uint(object.mesh)];
+        if(!(mesh.flags&4u))continue;
+        uint k=mesh.base+3u*key.y;
+        float3 origin=b.corners[k].p;
+        float3 normal=cross(float3(b.corners[k+1].p)-origin,float3(b.corners[k+2].p)-origin);
+        float3x3 model=float3x3(float3(object.x),float3(object.y),float3(object.z));
+        if(dot(back?ng:-ng,safe_normalize(covectors(model)*normal))<.999999f)continue;
+        // A zero-separation interface has no unambiguous hit order. Keep
+        // a representative partner per source mesh for the CLI diagnostic.
+        uint owner=uint(b.places[source.instance_id].mesh);
+        atomic_fetch_max_explicit(b.fault+NB_CONTACT_BASE+owner,uint(object.mesh)+1u,memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+#endif
 #ifdef NB_LEGACY_WALK
-// Wrenninge et al., legacy zero-anisotropy fit as in base.metal.
+#ifdef NB_PROJECT_CAPTURE
+// Single-scatter albedo fit from Wrenninge, Villemin & Hery,
+// https://graphics.pixar.com/library/PathTracedSubsurface/.
+// Evaluate the two atan lobes together in Horner form. The width
+// polynomials are in log space. This fit is only defined for g in [0,.9].
+inline float3 walk_albedo(float3 tint,float g){
+    float2 scale=float2(7.21067003f,15.8478295f);
+    scale=scale*g+float2(-23.6264803f,-58.5106009f);
+    scale=scale*g+float2(32.0234874f,82.0659822f);
+    scale=scale*g+float2(-22.8215586f,-55.298401f);
+    scale=scale*g+float2(9.19393289f,17.8896899f);
+    scale=scale*g+float2(-1.79904629f,-2.1513931f);
+    scale=scale*g+float2(-1.28451056f,.360146582f);
+    scale=scale*g+float2(1.82605238f,.49631021f);
+    float2 logWidth=float2(559.009054f,1303.53181f);
+    logWidth=logWidth*g+float2(-1935.41424f,-4763.54468f);
+    logWidth=logWidth*g+float2(2731.71560f,7116.60172f);
+    logWidth=logWidth*g+float2(-2018.09289f,-5576.68529f);
+    logWidth=logWidth*g+float2(841.576017f,2448.88342f);
+    logWidth=logWidth*g+float2(-201.847018f,-594.356773f);
+    logWidth=logWidth*g+float2(31.1491581f,76.7316254f);
+    float2 width=float2(4.98511194f,4.231903f)+float2(.127355959f,.00310603949f)*exp(g*logWidth);
+    float2 power=float2(-12.7181043f,-87.4370474f);
+    power=power*g+float2(38.5402838f,302.857124f);
+    power=power*g+float2(-46.8802914f,-403.613805f);
+    power=power*g+float2(28.8643231f,259.082868f);
+    power=power*g+float2(-8.83963713f,-79.2191709f);
+    power=power*g+float2(1.05258116f,9.18494908f);
+    power=power*g+float2(-.394704063f,-2.51814845f);
+    power=power*g+float2(1.09686102f,2.40602999f);
+    float3 a=scale.x*pow(atan(tint*width.x),float3(power.x));
+    float3 b=scale.y*pow(atan(tint*width.y),float3(power.y));
+    return clamp(mix(a,b,sqrt(sqrt(tint))),0.f,.999999f);
+}
+#endif
+// The direct-project path uses the material's walk profile. Older captures
+// only advertise the legacy, zero-anisotropy variant.
 // Sample free flights from all three channels. A hit contributes escape
 // mass, a volume event contributes scattering density instead.
 __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers &b,ProjectHit source,
         thread float3 &p,thread float3 &ng,thread float3 &normal,thread float3 &tp,
-        float3 wi,float rough,float ior,float3 tint,float3 radius,float3 u,thread uint &seed){
-    float3 x,y;make_frame(normal,x,y);
-    float3 eye=to_local(wi,x,y,normal);
-    if(!(eye.z>0.f))return false;
-    float3 h=to_world(sample_vndf(eye,ggx_alpha(rough*rough),u.x,u.y),x,y,normal);
-    float3 dir=refract(-wi,h,1.f/clamp(ior,1.01f,3.8f));
-    if(dot(dir,ng)>=0.f)return false;
+        float3 wi,float rough,float ior,float3 tint,float3 radius,float3 profile,float3 u,thread uint &seed,
+        thread float4 &exitFrame,thread float3 &exitWi){
+    float3 x,y,dir;
+#ifdef NB_PROJECT_CAPTURE
+    // The skin profile mixes cosine and rough refracted entries equally.
+    normal=ensure_valid_specular_reflection(ng,wi,normal);
+    bool bend=profile.x!=3.f;
+    if(profile.x==3.f){
+        bend=u.x>=.5f;
+        u.x=fract(2.f*u.x);
+        ior=profile.z;
+        rough=1.f;
+    }
+    if(!bend){
+        make_frame(-normal,x,y);
+        dir=to_world(sample_cos_hemisphere(u.x,u.y),x,y,-normal);
+        if(dot(dir,ng)>=0.f)return false;
+    }else
+#endif
+    {
+        make_frame(normal,x,y);
+        float3 eye=to_local(wi,x,y,normal);
+        if(!(eye.z>0.f))return false;
+        float3 h=to_world(sample_vndf(eye,ggx_alpha(rough*rough),u.x,u.y),x,y,normal);
+        dir=refract(-wi,h,1.f/clamp(ior,1.01f,3.8f));
+        if(dot(dir,ng)>=0.f)return false;
+    }
     float3 color=saturate(tint);
     float3 alpha=clamp(mix(1.8260524f*pow(atan(5.112468f*color),float3(1.096861f)),
                             .4963102f*pow(atan(4.235009f*color),float3(2.40603f)),
                             sqrt(sqrt(color))),0.f,.999999f);
+    float3 extinction=(4.f*PI_F)/radius;
+#ifdef NB_PROJECT_CAPTURE
+    float g=node_walk_coefficients(profile,color,radius,alpha,extinction);
+    if(g>0.f && profile.x!=2.f)alpha=walk_albedo(color,g);
+    float guideMix=1.f-max(.5f,pow(abs(g),.125f));
+#else
+    constexpr float guideMix=.5f;
+#endif
     // The entry's closure weight includes color already.
     float3 weight=min(1.f,alpha/.2f)/max(color,1.e-10f);
     alpha=max(.2f,alpha);
-    float3 extinction=(4.f*PI_F)/radius;
-    // Half the steps use a Dwivedi direction and conditional distance.
+    // Mix a Dwivedi direction and conditional distance with the phase draw.
     // Evaluate the joint mixture even if we drew the isotropic component.
     float a=maxc(alpha);
     float L=max(1.00001f,rsqrt(1.f-pow(a,2.44294f-.0215813f*a+.578637f/a)));
@@ -1724,14 +1836,29 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
         bool guide=false;
         float stretch=1.f,relative=1.f;
         if(step){
-            guide=random_f(seed)<.5f;
+            guide=random_f(seed)<guideMix;
             float q=random_f(seed),phi=TAU_F*random_f(seed);
             float z=guide?clamp(L-(L+1.f)*exp(-q*logRatio),-1.f,1.f):2.f*q-1.f;
+            float3 axis=ng;
+#ifdef NB_PROJECT_CAPTURE
+            float3 incoming=dir;
+            if(!guide && abs(g)>.0001f){
+                float h=(1.f-g*g)/(1.f+g*z);
+                z=clamp((1.f+g*g-h*h)/(2.f*g),-1.f,1.f);
+                axis=incoming;
+            }
+#endif
             float ring=sqrt(max(0.f,1.f-z*z));
-            make_frame(ng,x,y);
-            dir=to_world(float3(ring*cos(phi),ring*sin(phi),z),x,y,ng);
-            stretch=1.f-z/L;
+            make_frame(axis,x,y);
+            dir=to_world(float3(ring*cos(phi),ring*sin(phi),z),x,y,axis);
+#ifdef NB_PROJECT_CAPTURE
+            if(!guide && abs(g)>.0001f)z=dot(dir,ng);
+            float h=max(1.e-8f,1.f+g*g-2.f*g*dot(incoming,dir));
+            relative=(2.f*h*sqrt(h))/((1.f-g*g)*(L-z)*logRatio);
+#else
             relative=2.f/((L-z)*logRatio);
+#endif
+            stretch=1.f-z/L;
         }
         float3 mixture=abs(tp*weight)*alpha;
         float total=mixture.x+mixture.y+mixture.z;
@@ -1760,7 +1887,11 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
         if(step){
             float3 guided=exp((-t*stretch)*extinction);
             if(!exit)guided*=stretch*extinction;
+#ifdef NB_PROJECT_CAPTURE
+            pdf=mix(pdf,relative*dot(mixture,guided),guideMix);
+#else
             pdf=.5f*(pdf+relative*dot(mixture,guided));
+#endif
         }
         if(!(pdf>0.f))return false;
         weight*=tr/pdf;
@@ -1776,6 +1907,10 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
             ray outgoing(origin+(2.f*t)*dir,-dir,0.f,2.f*t);
             NodePoint point=project_point(b,hit,outgoing,NodeRay{},float2(0));
             p=point.p;ng=point.ng;normal=point.n;
+#ifdef NB_PROJECT_CAPTURE
+            exitWi=dir;
+            exitFrame=float4(point.n,b.programs[shape(b,hit).program+9u].w<0.f?-1.f:1.f);
+#endif
 #if NB_BUMP_FOOTPRINT
             device const float4 *program=b.programs+shape(b,hit).program;
             float4 regs[NB_PROJECT_REGS];
@@ -1784,6 +1919,9 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
                 if(uint(leaf[0].x)!=0u || leaf[7].z==0.f)continue;
                 float3 bump=regs[uint(leaf[1].z)].xyz;
                 if(!is_zero(bump))normal=safe_normalize(bump);
+#ifdef NB_PROJECT_CAPTURE
+                normal=ensure_valid_specular_reflection(ng,dir,normal);
+#endif
             }
 #endif
             tp*=weight;
@@ -2330,7 +2468,16 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             // As for surfaces, the limit counts indirect bounces. The last
             // allowed segment can still receive directly sampled lighting.
             uint volume_limit=uint(cam[7].y);
+#ifdef NB_PROJECT_CAPTURE
+            // A separate dimension keeps the free flight independent of
+            // the lamp draw and of any intervening transparent boundaries.
+            Sampler flight=stream;
+            flight.pixel_seed^=0x46b1ea35u;
+            flight.group=step;
+            float target=!terminal&&scatters<=volume_limit?-log(max(1.e-8f,1.f-next1(flight))):INFINITY;
+#else
             float target=!terminal&&scatters<=volume_limit?-log(max(1.e-8f,1.f-random_f(seed))):INFINITY;
+#endif
             auto span=medium_span(b,medium,r.origin,r.direction,h.distance,target);
             if(maxc(span.weight)>0.f){
                 float3 p=r.origin+span.t*r.direction;
@@ -2497,6 +2644,10 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         else
 #endif
         L+=clipped(tp*cl.emission,hitLimit);
+#ifdef NB_PROJECT_CAPTURE
+        float nullProbability=0.f;
+        bool passThrough=false;
+#endif
         if(mesh.flags&1u){
             // Compete with the BSDFs actually built at this hit. Graph
             // mix factors overcount dark lobes and include discarded ones.
@@ -2504,7 +2655,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             // Advance the regular stream even when replacing the camera
             // draw. Each null layer gets its own progressive dimension.
             float decision=random_f(seed);
-#if NB_ADAPTIVE
+#if NB_ADAPTIVE || defined(NB_PROJECT_CAPTURE)
             // Camera transparency is independent of volume scattering.
             if(camera){
                 Sampler pass=stream;
@@ -2512,6 +2663,15 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 pass.group=info.transparent;
                 decision=next1(pass);
             }
+#endif
+#ifdef NB_PROJECT_CAPTURE
+            // A dim, low-alpha surface is almost never selected. Evaluate
+            // its direct light on every camera sample, before choosing a
+            // continuation. Keep the branch probability in both MIS PDFs.
+            if(camera && !terminal && cl.sw_sum>0.f && scatter.w==0.f && prob>0.f && prob<1.f){
+                nullProbability=prob;
+                passThrough=decision<prob;
+            }else
 #endif
             if(decision<prob){
                 if(++info.transparent>uint(cam[7].x))break;
@@ -2523,10 +2683,18 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 medium=across;glow=acrossGlow;
                 r=ray(surface_offset(p,ng,r.direction),r.direction,0.f,INFINITY);
                 continue;
-            }
-            tp/=max(1.e-8f,1.f-prob);
+            }else tp/=max(1.e-8f,1.f-prob);
         }
         if(terminal||cl.sw_sum<=0.f)break;
+#ifdef NB_PROJECT_CAPTURE
+        // Only a purely reflective receiver has its entire hemisphere
+        // on the side tested by contact_shadow. Keep glass and SSS paths.
+        if(camera && h.type==intersection_type::triangle && (mesh.flags&4u) && scatter.w==0.f){
+            bool reflective=true;
+            for(uint j=0;j<cl.n;j++)reflective&=cl.lobes[j].kind<K_GLASS;
+            if(reflective && contact_shadow(as,b,h,p,ng,q.back))break;
+        }
+#endif
         // A BSDF hit on an emitter precedes termination. For a continuation
         // through another surface, the first roulette check is at bounce two.
         // Compensate the surviving path before next-event estimation, so its
@@ -2564,6 +2732,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         // sample. CDF strata assume a common receiver across the pixel.
         if(NB_SURFACE_PROPOSAL && camera && !mesh.stride && (cl.n>1u || scatter.w>0.f))layered=true;
         float surface_prob=1.f;
+#ifdef NB_PROJECT_CAPTURE
+        surface_prob-=nullProbability;
+#endif
         SampledLamp lamp={};
         bool receiverHit=true;
         bool lit_entry=false;
@@ -2571,7 +2742,12 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #ifdef NB_LEGACY_WALK
         // One Principled surface supplies all walk parameters. An unrelated
         // final closure in a mixed graph must never supply the IOR.
-        bool walk=profile.x==1.f && profile.y==0.f && all(scatter.xyz>=1.e-8f) &&
+#ifdef NB_PROJECT_CAPTURE
+        bool useWalk=profile.x>=1.f && profile.x<=3.f;
+#else
+        bool useWalk=profile.x==1.f && profile.y==0.f;
+#endif
+        bool walk=useWalk && all(scatter.xyz>=1.e-8f) &&
                   !mesh.stride && g[11].y==1.f && leaf[0].x==0.f;
 #else
         constexpr bool walk=false;
@@ -2606,9 +2782,11 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             float4 sample_disk=next4(stream,net);
             if(sample_disk.w<prob){
 #ifdef NB_LEGACY_WALK
+                float4 exitFrame=0.f;
+                float3 exitWi=0.f;
                 if(walk){
                     tp*=l.weight*(amount/max(1.e-7f,prob));
-                    if(!walk_legacy(as,b,h,p,ng,n,tp,wi,rough,ior,l.tint,scatter.xyz,sample_disk.xyz,seed)){tp=0.f;break;}
+                    if(!walk_legacy(as,b,h,p,ng,n,tp,wi,rough,ior,l.tint,scatter.xyz,profile,sample_disk.xyz,seed,exitFrame,exitWi)){tp=0.f;break;}
                 }else
 #endif
                 {
@@ -2622,7 +2800,12 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 }
                 receiverHit=false;
                 cl.n=1;cl.sw_sum=1.f;cl.ng=ng;wi=ng;
-                cl.smooth_ref=float4(0); // New normal after a subsurface exit.
+                cl.smooth_ref=float4(0);
+#if defined(NB_LEGACY_WALK) && defined(NB_PROJECT_CAPTURE)
+                // Bump visibility is relative to the smooth normal at the
+                // exit. The reversed last segment supplies its incident ray.
+                if(walk){cl.smooth_ref=exitFrame;wi=exitWi;}
+#endif
                 cl.lobes[0]=Lobe{K_DIFFUSE,1.f,0.f,1.f,n,float3(1),float3(1)};
             }else{
                 surface_prob=1.f-prob;lit_entry=true;
@@ -2701,7 +2884,11 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         if(maxc(lamp.le)>0.f){
             float4 eval=visible_bsdf(cl,wi,lamp.dir,lamp.mask);
             float3 bsdf=eval.xyz;
+#ifdef NB_PROJECT_CAPTURE
+            float w=direct_weight(lamp,eval.w*surface_prob);
+#else
             float w=direct_weight(lamp,eval.w);
+#endif
 #if NB_DEFER
             float2 weights=float2(1.f,0.f);
 #if NB_PAIR_VISIBILITY
@@ -2738,6 +2925,21 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #endif
             }
         }
+#ifdef NB_PROJECT_CAPTURE
+        if(nullProbability>0.f){
+            if(passThrough){
+                if(++info.transparent>uint(cam[7].x))break;
+#ifdef NB_CAMERA_DEPTH
+                if(provisionalDepth)sum.emit.w=1.e10f;
+#endif
+                tp*=tr.xyz/nullProbability;
+                medium=across;glow=acrossGlow;
+                r=ray(surface_offset(p,ng,r.direction),r.direction,0.f,INFINITY);
+                continue;
+            }
+            tp/=surface_prob;
+        }
+#endif
 #if NB_SURFACE_PROPOSAL
         // On a smooth mirror/refraction mixture, looking up unoccluded
         // radiance in the deterministic mirror direction is cheap. Use
@@ -2800,7 +3002,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             tp/=chance;
             rouletteScale/=chance;
         }
-#elif NB_WAVE && NB_SCATTERING
+#elif NB_WAVE && NB_SCATTERING && !defined(NB_PROJECT_CAPTURE)
         // A direct-only medium has no indirect scattering continuation
         // to compete with this surface branch. Preserve the project clamps
         // on surviving paths, including after a change of medium.

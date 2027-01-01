@@ -1476,4 +1476,21 @@ inline float3 node_skin_radius(float3 color, float eta) {
     return sqrt(3.f * (1.f - a));
 }
 
+// Convert the authored scattering radius and profile to the coefficients
+// used by both the instanced and the flat random walks.
+inline float node_walk_coefficients(float3 profile, float3 color, float3 radius,
+                                    thread float3 &alpha, thread float3 &sigma) {
+    float g=clamp(profile.y,-.99f,profile.x==2.f?.99f:.9f);
+    if(profile.x==2.f || g<0.f){
+        float3 root=4.20863f*color-sqrt(9.59217f+41.6808f*color+17.7126f*color*color)+4.09712f;
+        float3 q=root*root;
+        alpha=clamp((1.f-q)/(1.f-g*q),0.f,.999999f);
+        sigma=(profile.x==2.f?1.f:4.f*PI_F)/max(radius,float3(1.e-6f));
+    }else if(profile.x==3.f){
+        sigma=1.f/max(radius*node_skin_radius(color,clamp(profile.z,1.01f,3.8f)),float3(1.e-6f));
+    }
+    // Legacy and skin coefficients are parameterized by a reduced mean free path.
+    if(profile.x!=2.f && g>=0.f)sigma/=1.f-g;
+    return g;
+}
 #endif // NB_PLAIN_GRAPH

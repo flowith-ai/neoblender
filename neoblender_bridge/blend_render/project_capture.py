@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 import bpy
 import numpy as np
-from generated_coords import bind_generated, from_rest, request_rest_positions
+from generated_coords import bind_generated, from_rest, request_rest_positions, volume_coordinates
 from light_range import emission_profile, lamp_flags, light_strength
 from node_graph import require
 from world import constant, radiance
@@ -117,6 +117,8 @@ def missing_channel(material, kind, name, layer):
 
 def generated(o, mesh, program, points, lo, hi):
     graph = program["node_graph"]
+    if volume_coordinates(mesh, program):
+        return None
     rest = from_rest(o.original, mesh, graph)
     if graph["original_coordinates"] and rest is None:
         rest = np.divide(points - lo, hi - lo, out=np.full_like(points, 0.5), where=hi != lo)
@@ -140,6 +142,16 @@ def displace(o, mat, points, loops, corners, normals, vertices, mesh, data, stat
     with context(mat.name_full, node.name):
         moved = apply(mat, points, loops, corners, normals, np.eye(4), vertices.reshape(-1, 3, 8), mesh, data)
     stats["displaced_vertices"] = stats.get("displaced_vertices", 0) + moved["vertices"]
+
+
+def portal(o):
+    # Portals only steer world sampling. In particular, a portal must not
+    # contribute radiance when seen through a refracting surface.
+    light = o.data
+    if light.type != "AREA" or not getattr(light.cycles, "is_portal", False):
+        return False
+    notes.add(f"{o.name_full} / {light.name_full}: Area portal, sampling the world without portal guidance")
+    return True
 
 
 def lamp_power(o, em, rgb):
@@ -171,6 +183,7 @@ def background(world, out):
 def finish(scene, dg, out):
     cy = dg.scene_eval.cycles
     scene.update(
+        project=True,
         pixel_filter=cy.pixel_filter_type,
         environment=environment,
         view_layer=layer.name,
@@ -181,6 +194,12 @@ def finish(scene, dg, out):
     scene["notes"].extend(sorted(notes))
     summary = {k: scene[k] for k in ("frame", "width", "height", "stats", "view_layer", "notes")}
     summary["camera"] = dg.scene_eval.camera.name_full
+    labels = []
+    for asset in scene["assets"]:
+        material = scene["materials"][asset["mat"]]
+        node = material.get("surface_node", "Material Output")
+        labels.append(f"{asset['name']} / {material['name']} / {node}")
+    summary["surface_labels"] = labels
     (out / "summary.json").write_text(json.dumps(summary, allow_nan=False))
 
 

@@ -108,6 +108,10 @@ fn evaluated_geometry_and_camera_roll() {
     assert_eq!(details["engine"], "neoblender-metal");
     assert_eq!(details["frame"], 7);
     assert_eq!(details["view_layer"], "Markers");
+    assert!(out["warnings"].as_array().unwrap().iter().any(|note| {
+        let s = note.as_str().unwrap();
+        s.contains("Window guide") && s.contains("portal")
+    }));
     let mut reader = png::Decoder::new(fs::File::open(dir.join("rolled.png")).unwrap())
         .read_info()
         .unwrap();

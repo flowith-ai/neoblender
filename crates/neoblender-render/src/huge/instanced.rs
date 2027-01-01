@@ -145,6 +145,9 @@ fn depth_pass(has_passes: bool, threshold: Option<f32>) -> Result<Option<f32>> {
 
 #[derive(Deserialize)]
 struct Spec {
+    /// Direct .blend captures opt into project transport separately from saved benchmark scenes.
+    #[serde(default)]
+    project: bool,
     basis: String,
     width: u32,
     height: u32,
@@ -885,6 +888,11 @@ fn render_inner<'scope>(
     }
     let debug_interval = std::env::var("NB_DEBUG_INTERVAL").as_deref() == Ok("1");
     let mut debug = format!("{debug}#define NB_BORDER {}\n", u8::from(spec.border.is_some()));
+    if spec.project {
+        debug.push_str(&format!(
+            "#define NB_PROJECT_CAPTURE 1\n#define NB_CONTACT_BASE {WALK_WORDS}u\n"
+        ));
+    }
     if debug_interval {
         debug.push_str("#define NB_DEBUG_INTERVAL 1\n");
     }
@@ -986,7 +994,10 @@ fn render_inner<'scope>(
     let mut max_regs = 0;
     let mut layouts = Layouts::default();
     let mut shadows = Shadows::default();
-    let mut features = features::Features::default();
+    let mut features = features::Features {
+        project: spec.project,
+        ..Default::default()
+    };
     // A fresh exporter may still be computing MikkTSpace and decoding
     // image data. Only the immutable graph and indexed mesh counts are needed
     // to specialize the pipeline. Never submit a ray before the final fence.
@@ -1207,7 +1218,15 @@ fn render_inner<'scope>(
         build_budget::check_serial(w, if profile { h } else { 1 }, dispatch_lanes, dense_scene)?;
     }
     let row_limit = if dense_scene {
-        build_budget::trace_rows(w, dispatch_lanes)?
+        let limit = build_budget::trace_rows(w, dispatch_lanes)?;
+        // Imported scenes keep visibility, contact queries and continuation
+        // in the same dispatch. Leave headroom on the shared desktop GPU,
+        // preserving absolute sample and pixel indices even at one row.
+        if spec.project {
+            (limit / 2).max(1)
+        } else {
+            limit
+        }
     } else {
         u32::MAX
     };
@@ -1904,10 +1923,16 @@ fn render_inner<'scope>(
     let mut stream_counts = vec![];
     // A shader guard trips only on an invalid or exhausted walk.
     // The frame must fail closed rather than publish incomplete lighting.
-    let words = if debug_interval { WALK_WORDS } else { 1 };
+    let words = if spec.project {
+        WALK_WORDS + spec.assets.len()
+    } else if debug_interval {
+        WALK_WORDS
+    } else {
+        1
+    };
     // The host may retire a band while the next one writes its guard.
     // Match the two counter slots. Interval diagnostics stay serial.
-    let status = || buf_with(d, &[0u32; WALK_WORDS][..words]).ok_or("walk status");
+    let status = || buf_with(d, &vec![0u32; words]).ok_or("walk status");
     let faults = [status()?, status()?];
     let diagnostics = || {
         if debug_interval {
@@ -2848,6 +2873,21 @@ fn render_inner<'scope>(
         Value::Null
     };
     let mut report = json!({"geometry_wait_ms":geometry_wait_ms,"bootstrap_ms":bootstrap_ms,"setup_ms":setup_ms,"timestamps":timestamps,"archive":cache,"staged":staged,"attribute_wait_ms":wait_ms,"texture_ms":texture_ms,"shared_filter":reconstruct && estimate.is_none(),"effective_controls":effective,"specialized_layouts":if specialize {layouts.bodies.len()} else {0},"sample_group":group,"compact":!features.extended,"lobe_slots":features.slots(),"border":spec.border,"continuations":stream_counts,"stages":stages,"ribbon":round,"query":query,"resolve_ms":shadows_ms,"shadow_variants":shadows.bodies.len(),"shadow_vm":shadows.fallback,"scattering":shadows.scattering,"device":d.name().to_string(),"metal_rt":d.supportsRaytracing(),"apple9":d.supportsFamily(MTLGPUFamily::Apple9),"replay":diagnostic,"handoff_ms":handoff,"spp":spp,"seed":seed,"width":w,"height":h,"prep_ms":prep,"load_ms":ready,"pipeline_ready_ms":pipeline_ms,"bvh_ready_ms":bvh_done,"intervals":intervals,"ms":times,"trace_ms":gpu,"metal":peak,"max_registers":max_regs});
+    if spec.project {
+        let mut contacts = std::collections::BTreeSet::new();
+        for slot in &faults {
+            // SAFETY: all command buffers are fenced. Each project status
+            // buffer has one additional word per validated source mesh.
+            let status = unsafe { std::slice::from_raw_parts(slot.contents().as_ptr().cast::<u32>(), words) };
+            for (id, &partner) in status[WALK_WORDS..].iter().enumerate() {
+                if let Some(other) = partner.checked_sub(1) {
+                    let other = other as usize;
+                    contacts.insert([id.min(other), id.max(other)]);
+                }
+            }
+        }
+        report["surface_contacts"] = json!(contacts);
+    }
     report["texture_upload_ms"] = json!(texture_upload_ms);
     report["node_textures"] = json!(node_textures.len());
     diagnostics();
@@ -3416,6 +3456,7 @@ mod tests {
     fn delta_must_preserve_bindings_and_indices() {
         let m = material(0);
         let mut spec = Spec {
+            project: false,
             environment: None,
             environment_bsdf_only: false,
             camera_passes: None,

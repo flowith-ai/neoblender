@@ -195,24 +195,42 @@ mod metal {
         scratch.blender("instanced.py", &job)?;
         let bytes = fs::read(scratch.0.join("summary.json")).map_err(|e| format!("missing project summary: {e}"))?;
         let mut details: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let warnings = details
+        let mut warnings = details
             .as_object_mut()
             .and_then(|d| d.remove("notes"))
-            .unwrap_or(json!([]));
-        if crate::json_mode() {
-            crate::report_field("warnings", warnings);
-        } else if let Some(notes) = warnings.as_array() {
-            for note in notes {
-                eprintln!(
-                    "render: {}",
-                    note.as_str().map(str::to_owned).unwrap_or_else(|| note.to_string())
-                );
-            }
-        }
+            .and_then(|notes| serde_json::from_value::<Vec<String>>(notes).ok())
+            .ok_or("invalid project diagnostics")?;
+        let labels = details
+            .as_object_mut()
+            .unwrap()
+            .remove("surface_labels")
+            .unwrap_or(Value::Null);
         let samples = job["samples"].as_u64().unwrap() as u32;
         let seed = job["seed"].as_u64().unwrap() as u32;
-        neoblender_render::huge::instanced::render(&scratch.0, samples, seed, 1, "combined")
+        let report = neoblender_render::huge::instanced::render(&scratch.0, samples, seed, 1, "combined")
             .map_err(|e| format!("NeoBlender Metal render failed: {e}"))?;
+        if let Some(contacts) = report["surface_contacts"].as_array() {
+            for pair in contacts {
+                let label = |i: usize| {
+                    pair[i]
+                        .as_u64()
+                        .and_then(|k| labels[k as usize].as_str())
+                        .ok_or("invalid contact diagnostic")
+                };
+                warnings.push(format!(
+                    "{} and {}: overlapping faces within ray precision, contact shadows may differ",
+                    label(0)?,
+                    label(1)?
+                ));
+            }
+        }
+        if crate::json_mode() {
+            crate::report_field("warnings", json!(warnings));
+        } else {
+            for note in warnings {
+                eprintln!("render: {note}");
+            }
+        }
         scratch.blender("finish.py", &job)?;
         // Publish atomically on the same filesystem without overwriting a
         // concurrent writer, an existing symlink, or the input via an alias.

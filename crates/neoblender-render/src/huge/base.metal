@@ -3872,17 +3872,7 @@ inline bool random_walk(thread const Accels &a, thread const Ctx &c, uint materi
                               .4963102f * pow(atan(4.235009f * color), float3(2.40603f)),
                               sqrt(sqrt(color))), 0.f, .999999f);
 #ifdef NB_NODES
-    float g=clamp(profile.y,-.99f,profile.x==2.f?.99f:.9f);
-    if(profile.x==2.f || g<0.f){
-        float3 root=4.20863f*color-sqrt(9.59217f+41.6808f*color+17.7126f*color*color)+4.09712f;
-        float3 q=root*root;
-        alpha=clamp((1.f-q)/(1.f-g*q),0.f,.999999f);
-        sigma=(profile.x==2.f?1.f:4.f*PI_F)/max(radius,float3(1.e-6f));
-    }else if(profile.x==3.f){
-        sigma=1.f/max(radius*node_skin_radius(color,clamp(profile.z,1.01f,3.8f)),float3(1.e-6f));
-    }
-    // Legacy and skin coefficients are parameterized by a reduced mean free path.
-    if(profile.x!=2.f && g>=0.f)sigma/=1.f-g;
+    float g=node_walk_coefficients(profile,color,radius,alpha,sigma);
 #endif
     float3 origin = offset_ray(p,-n);
     uint entry = hit.tri;

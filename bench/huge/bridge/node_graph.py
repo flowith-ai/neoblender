@@ -834,7 +834,7 @@ class Compiler:
                         ],
                         refract_entry=True,
                     )
-                    if used("Subsurface Anisotropy") and mode != 2:
+                    if used("Subsurface Anisotropy") and mode != 2 and not getattr(self, "project", False):
                         self.issues.append("legacy coefficient fit uses isotropic albedo")
             self.lobes += 2 + sum(
                 bool(used(k)) for k in ("Coat Weight", "Sheen Weight", "Metallic", "Transmission Weight")
