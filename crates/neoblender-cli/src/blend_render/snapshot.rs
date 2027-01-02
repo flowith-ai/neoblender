@@ -2,6 +2,11 @@
 //! restored into a new private scratch directory and traced normally.
 //! Never execute code, read arbitrary file names or restore renderer state
 //! from an entry. Failure to verify an input always falls back to Blender.
+#[path = "snapshot_blocks.rs"]
+mod blocks;
+#[path = "snapshot_space.rs"]
+mod space;
+
 use crate::fetch::sha256::{hex, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -113,11 +118,14 @@ fn stamp(path: &Path, buf: &mut [u8]) -> io::Result<Stamp> {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     key: String,
+    // None only when Blender did not consult the sample count at export.
+    shutter_samples: Option<u64>,
     version: Vec<u32>,
     build: String,
     sources: BTreeMap<PathBuf, Stamp>,
     missing: Vec<PathBuf>,
     streams: BTreeMap<String, String>,
+    packed: BTreeMap<String, u64>,
     post: Option<(String, String)>,
 }
 
@@ -262,6 +270,10 @@ impl Store {
     // The write lock covers restore, eviction and the atomic rename, never
     // mesh evaluation or tracing. A contended cache can simply be bypassed.
     fn trim(&self, incoming: u64) -> io::Result<()> {
+        self.trim_for(incoming, space::available(&self.root)?)
+    }
+
+    fn trim_for(&self, incoming: u64, available: u64) -> io::Result<()> {
         ensure(incoming <= self.limit)?;
         let mut entries = Vec::new();
         let mut used = incoming;
@@ -282,20 +294,25 @@ impl Store {
             used = used.checked_add(size).ok_or(io::ErrorKind::InvalidData)?;
             entries.push((path.join("format").metadata()?.modified()?, size, path));
         }
+        // Incoming data has already been staged on this filesystem.
+        let limit = space::ceiling(available, used, self.limit);
+        // A single oversized export must not evict every smaller project.
+        ensure(incoming <= limit)?;
         entries.sort_unstable();
         for (_, size, path) in entries {
-            if used <= self.limit {
+            if used <= limit {
                 break;
             }
             fs::remove_dir_all(path)?;
             used -= size;
         }
-        Ok(())
+        ensure(available > space::RESERVE && used <= limit)
     }
 }
 
 #[derive(Deserialize)]
 struct Inputs {
+    sample_dependent: bool,
     missing: Vec<PathBuf>,
     files: BTreeMap<PathBuf, (PathBuf, u64, u64, i64)>,
     binary: PathBuf,
@@ -308,7 +325,9 @@ fn key_for(job: &Value, exe: &Path, app: &Path) -> io::Result<String> {
     // Blender executable is also content-checked as a source on each hit.
     let mut args = job.clone();
     let options = args.as_object_mut().ok_or(io::ErrorKind::InvalidInput)?;
-    for key in ["out", "layer_paths", "track_inputs"] {
+    // Seeds select tracing streams only. A sample-dependent shutter
+    // is validated against the manifest before restoring any data.
+    for key in ["out", "layer_paths", "track_inputs", "seed", "samples"] {
         options.remove(key);
     }
     let environment = env::vars_os()
@@ -334,6 +353,7 @@ pub(super) struct Ticket {
     store: Store,
     key: String,
     input: PathBuf,
+    samples: u64,
     blender: PathBuf,
     start: SystemTime,
     pub(super) hit: bool,
@@ -368,6 +388,7 @@ impl Ticket {
             store,
             key,
             input,
+            samples: job["samples"].as_u64()?,
             blender: exe.to_owned(),
             start: SystemTime::now(),
             hit: false,
@@ -386,7 +407,13 @@ impl Ticket {
     // the whole scratch directory before asking Blender for a new export.
     pub(super) fn restore(&mut self, scratch: &Path) -> io::Result<()> {
         let _lock = self.store.lock()?;
-        self.store.trim(0)?;
+        let available = space::available(&self.store.root)?;
+        if available <= space::RESERVE {
+            self.status = "low disk space".into();
+            let _ = self.store.trim_for(0, available);
+            return Ok(());
+        }
+        self.store.trim_for(0, available)?;
         let entry = self.entry();
         if !owned(&entry) {
             return Ok(());
@@ -398,6 +425,10 @@ impl Ticket {
                 && manifest.sources.contains_key(&self.blender)
                 && manifest.sources.contains_key(&self.input),
         )?;
+        if manifest.shutter_samples.is_some_and(|n| n != self.samples) {
+            self.status = "shutter sample count changed".into();
+            return Ok(());
+        }
         let mut buf = vec![0; CHUNK];
         for (p, expected) in &manifest.sources {
             ensure(identity(p)? == expected.id && stamp(p, &mut buf)? == *expected)?;
@@ -405,12 +436,21 @@ impl Ticket {
         for name in ["summary.json", "native.json", "corners.bin", "instances.bin"] {
             ensure(manifest.streams.contains_key(name))?;
         }
+        let mut remaining = self.store.limit;
         for (name, hash) in &manifest.streams {
             ensure(stream(name))?;
             let src = entry.join(name);
             let dst = scratch.join(name);
-            ensure(!dst.try_exists()? && plain(&src)? <= self.store.limit)?;
-            fs::copy(src, &dst)?;
+            let size = plain(&src)?;
+            let decoded = manifest.packed.get(name).copied().unwrap_or(size);
+            ensure(!dst.try_exists()? && size <= self.store.limit && decoded <= remaining)?;
+            remaining -= decoded;
+            if manifest.packed.contains_key(name) {
+                ensure(space::can_stage(space::available(scratch)?, decoded))?;
+                blocks::unpack(&src, &dst, decoded, &mut buf)?;
+            } else {
+                fs::copy(src, &dst)?;
+            }
             ensure(content(&dst, &mut buf)? == *hash)?;
         }
         if let Some((_, hash)) = &manifest.post {
@@ -441,15 +481,16 @@ impl Ticket {
     /// Only sealed, read-only export streams are consumed during tracing.
     /// The worker never publishes. Drop fences it on all failure paths.
     pub(super) fn begin(&mut self, scratch: &Path) {
-        if self.hit || self.worker.is_some() {
+        if self.hit || self.worker.is_some() || self.status == "low disk space" {
             return;
         }
         let scratch = scratch.to_owned();
         let (key, input, blender) = (self.key.clone(), self.input.clone(), self.blender.clone());
-        let (start, limit) = (self.start, self.store.limit);
+        let (start, limit, samples) = (self.start, self.store.limit, self.samples);
+        let root = self.store.root.clone();
         self.worker = std::thread::Builder::new()
             .name("export-check".into())
-            .spawn(move || Self::stage(&scratch, key, &input, &blender, start, limit))
+            .spawn(move || Self::stage(&scratch, key, &input, &blender, start, limit, &root, samples))
             .ok();
     }
 
@@ -460,8 +501,13 @@ impl Ticket {
         executable: &Path,
         started: SystemTime,
         limit: u64,
+        root: &Path,
+        samples: u64,
     ) -> io::Result<Staged> {
         let inputs: Value = serde_json::from_slice(&fs::read(scratch.join("inputs.json"))?)?;
+        if !space::can_stage(space::available(root)?, MAX_MANIFEST) {
+            return Ok(Staged::Skipped("low disk space".into()));
+        }
         if let Some(reason) = inputs["reason"].as_str() {
             return Ok(Staged::Skipped(reason.to_owned()));
         }
@@ -504,6 +550,8 @@ impl Ticket {
         }
         builder.create(&pending)?;
         let mut streams = BTreeMap::new();
+        let mut plan = Vec::new();
+        let mut packed = BTreeMap::new();
         let mut size = 0u64;
         for item in fs::read_dir(scratch)? {
             let item = item?;
@@ -517,17 +565,39 @@ impl Ticket {
             if size > limit {
                 return Ok(Staged::Skipped("over limit".into()));
             }
+            plan.push((name, item.path()));
+        }
+        for (name, path) in plan {
+            // Scratch can be on a different volume. Check again between
+            // copies because a renderer or another app may still be writing.
+            if !space::can_stage(space::available(scratch)?, size.saturating_add(MAX_MANIFEST)) {
+                return Ok(Staged::Skipped("low disk space".into()));
+            }
             let dst = pending.join(&name);
-            fs::copy(item.path(), &dst)?;
-            streams.insert(name, content(&dst, &mut buf)?);
+            // Multi-layer scenes often share huge interpolated attribute
+            // arrays. Bound each decoder allocation and leave small streams
+            // on the fast filesystem copy path.
+            let bytes = plain(&path)?;
+            let hash = if name == "channels.bin" && bytes >= 256 << 20 {
+                blocks::pack(&path, &dst, &mut buf)?;
+                packed.insert(name.clone(), bytes);
+                content(&path, &mut buf)?
+            } else {
+                ensure(fs::copy(path, &dst)? == bytes)?;
+                content(&dst, &mut buf)?
+            };
+            size = size.saturating_sub(bytes);
+            streams.insert(name, hash);
         }
         Ok(Staged::Ready(Manifest {
             key,
+            shutter_samples: inputs.sample_dependent.then_some(samples),
             version: inputs.version,
             build: inputs.build,
             sources,
             missing: inputs.missing,
             streams,
+            packed,
             post: None,
         }))
     }
@@ -547,6 +617,15 @@ impl Ticket {
             Staged::Ready(m) => m,
         };
         let pending = scratch.join(".snapshot");
+        let output = if film.is_some() {
+            plain(&scratch.join("result.png"))?
+        } else {
+            0
+        };
+        if !space::can_stage(space::available(scratch)?, output.saturating_add(MAX_MANIFEST)) {
+            self.status = "low disk space".into();
+            return Ok(());
+        }
         m.post = if let Some(film) = film {
             let target = pending.join("post.png");
             fs::copy(scratch.join("result.png"), &target)?;
@@ -572,10 +651,18 @@ impl Ticket {
         }
         let _lock = self.store.lock()?;
         let target = self.entry();
+        let free = space::available(&self.store.root)?;
+        if free <= space::RESERVE {
+            self.status = "low disk space".into();
+            return Ok(());
+        }
         if owned(&target) {
             fs::remove_dir_all(&target)?;
         }
-        self.store.trim(size)?;
+        if self.store.trim_for(size, free).is_err() {
+            self.status = "cache budget unavailable".into();
+            return Ok(());
+        }
         fs::rename(pending, target)?;
         self.bytes = size;
         self.status = "stored".into();
@@ -583,11 +670,16 @@ impl Ticket {
     }
 
     pub(super) fn finish(&mut self, scratch: &Path, complete: bool, film: Option<&str>) -> Value {
-        if !self.hit {
+        if !self.hit && self.status != "low disk space" {
             if !complete {
                 self.status = "incomplete evaluation".into();
             } else if self.publish(scratch, film).is_err() {
                 self.status = "unverified or unavailable".into();
+            }
+        }
+        if self.status == "low disk space" {
+            if let Ok(_lock) = self.store.lock() {
+                let _ = self.store.trim(0);
             }
         }
         json!({"status":self.status,"hit":self.hit,"bytes":self.bytes,"limit_bytes":self.store.limit})
@@ -606,6 +698,8 @@ pub(super) fn film_key<'a>(layers: impl Iterator<Item = (&'a Ticket, &'a Path)>)
     let mut hasher = Sha256::new();
     for (ticket, folder) in layers {
         hasher.update(ticket.key.as_bytes());
+        // finish.py divides accumulated radiance by the current sample count.
+        hasher.update(&ticket.samples.to_le_bytes());
         for f in [
             "summary.json",
             "combined-0.film",
@@ -652,6 +746,7 @@ mod tests {
                     limit: 1 << 20,
                 },
                 input: self.0.join("scene.blend"),
+                samples: 8,
                 blender: exe,
                 key: "a".repeat(64),
                 start: SystemTime::now() + std::time::Duration::from_secs(1),
@@ -663,6 +758,9 @@ mod tests {
             }
         }
         fn save(&self) -> String {
+            self.save_with_shutter(false)
+        }
+        fn save_with_shutter(&self, motion: bool) -> String {
             let src = self.0.join("scratch");
             fs::create_dir(&src).unwrap();
             let files = ["scene.blend", "lib.blend", "tex.png"]
@@ -678,7 +776,7 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>();
             let mut t = self.ticket();
-            let info = json!({"files":files,"missing":[self.0.join("missing.png")],"version":[5,3,0],"build":"fixture","binary":t.blender});
+            let info = json!({"sample_dependent":motion,"files":files,"missing":[self.0.join("missing.png")],"version":[5,3,0],"build":"fixture","binary":t.blender});
             fs::write(src.join("inputs.json"), info.to_string()).unwrap();
             for name in [
                 "summary.json",
@@ -693,6 +791,7 @@ mod tests {
             ] {
                 fs::write(src.join(name), name).unwrap();
             }
+            t.restore(&src).unwrap();
             t.begin(&src);
             let film = film_key([(&t, src.as_path())].into_iter()).unwrap();
             assert_eq!(t.finish(&src, true, Some(&film))["status"], "stored");
@@ -787,16 +886,81 @@ mod tests {
         let key = |args: Value| key_for(&args, &exe, &exe).unwrap();
         let base = key(json!({"height":20}));
         assert_eq!(base, key(json!({"height":20,"out":"elsewhere"})));
+        assert_eq!(base, key(json!({"height":20,"seed":3,"samples":256})));
         for changed in [
             json!({"height":21}),
             json!({"height":20,"frame":1}),
             json!({"height":20,"strict":true}),
             json!({"height":20,"layer":"foreground"}),
-            json!({"height":20,"seed":3}),
         ] {
             assert_ne!(base, key(changed));
         }
     }
+    #[test]
+    fn changing_samples_reuses_static_exports_but_never_shutter_plans_or_post() {
+        for motion in [false, true] {
+            let fx = Fixture::new();
+            let previous = fx.save_with_shutter(motion);
+            let mut t = fx.ticket();
+            t.samples = 64;
+            let dst = fx.0.join("new");
+            fs::create_dir(&dst).unwrap();
+            t.restore(&dst).unwrap();
+            assert_eq!(t.hit, !motion);
+            assert_eq!(dst.join("native.json").exists(), !motion);
+            let film = film_key([(&t, fx.0.join("scratch").as_path())].into_iter()).unwrap();
+            assert_ne!(film, previous);
+            assert!(!t.post_matches(&film));
+        }
+    }
+
+    #[test]
+    fn packed_streams_preserve_partial_blocks_and_reject_invalid_lengths() {
+        let fx = Fixture::new();
+        let mut buf = vec![0; CHUNK];
+        let source = fx.0.join("channels.bin");
+        let packed = fx.0.join("blocks");
+        let output = fx.0.join("restored");
+        let data = vec![43; CHUNK + 3];
+        fs::write(&source, &data).unwrap();
+        blocks::pack(&source, &packed, &mut buf).unwrap();
+        assert!(plain(&packed).unwrap() < CHUNK as u64);
+        blocks::unpack(&packed, &output, data.len() as u64, &mut buf).unwrap();
+        assert_eq!(fs::read(output).unwrap(), data);
+        fs::write(&packed, u32::MAX.to_le_bytes()).unwrap();
+        assert!(blocks::unpack(&packed, &fx.0.join("bad"), CHUNK as u64, &mut buf).is_err());
+    }
+
+    #[test]
+    fn low_space_declines_staging_and_reclaims_only_old_owned_data() {
+        let fx = Fixture::new();
+        let ticket = fx.ticket();
+        let store = &ticket.store;
+        let _lock = store.lock().unwrap();
+        let old = store.root.join("a".repeat(64));
+        let new = store.root.join("b".repeat(64));
+        let other = store.root.join("c".repeat(64));
+        for path in [&old, &new, &other] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("format"), OWNER).unwrap();
+        }
+        fs::write(other.join("keep"), b"unrelated").unwrap();
+        File::options()
+            .write(true)
+            .open(old.join("format"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        assert!(!space::can_stage(space::RESERVE + 1023, 1024));
+        assert!(space::can_stage(space::RESERVE + 1024, 1024));
+        assert!(store.trim_for(store.limit, space::RESERVE + 100).is_err());
+        assert!(old.exists() && new.exists());
+        assert!(store.trim_for(0, space::RESERVE).is_err());
+        assert!(!old.exists() && new.exists() && other.join("keep").exists());
+        assert!(store.trim_for(0, 1).is_err());
+        assert!(!new.exists() && other.join("keep").exists());
+    }
+
     #[test]
     fn least_recently_used_entries_alone_are_evicted() {
         let fx = Fixture::new();

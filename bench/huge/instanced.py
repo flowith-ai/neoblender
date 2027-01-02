@@ -1406,7 +1406,7 @@ print(
 
 
 if project and req.get("track_inputs"):
-    export_dependencies.finish(bpy, initial_inputs, out)
+    export_dependencies.finish(bpy, initial_inputs, out, req.get("_sample_dependent", False))
 
 # The CLI can keep this Blender process as its color-managed film writer.
 # Only signal after closing the entire snapshot. No GPU work or project
