@@ -726,6 +726,50 @@ mod tests {
         }
     }
 
+    // Pinning the two existing defaults used to change the transport
+    // convention on raw Metal stills, even with an identical camera,
+    // mesh and sampling sequence. A coat makes this easy to detect.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_raw_still_matches_explicit_coating_defaults() {
+        if !crate::metal_pt::still_memory_available(512 * 512)
+            || neoblender_ir::envvar::var("METAL_QUALITY").as_deref() == Ok("0")
+        {
+            return;
+        }
+        let mut scene = build_rich_test_scene();
+        for mat in scene.materials.values_mut() {
+            *mat = Material::preset("car_paint");
+            mat.clearcoat = 1.;
+            mat.metallic = 0.;
+            mat.roughness = 0.38;
+        }
+        let opts = PathTraceOptions {
+            width: 512,
+            height: 512,
+            samples: 16,
+            seed: 9,
+            device: crate::RenderDevice::Gpu,
+            denoise: false,
+            ..Default::default()
+        };
+        let draw = |s: &Scene| {
+            let frame = evaluate_static(s, 0., &BTreeMap::new());
+            let (img, stats) = crate::render_pathtrace_gpu_only(s, &frame, &opts).unwrap();
+            assert_eq!(stats.device, "metal");
+            img.rgba
+        };
+        let raw = draw(&scene);
+        scene.render_settings.clamp_indirect = Some(10.);
+        scene.render_settings.filter_glossy = Some(1.);
+        let pinned = draw(&scene);
+        let error: u64 = raw.iter().zip(&pinned).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        assert!(
+            error * 100 < raw.len() as u64,
+            "coating changed by {error} levels in total"
+        );
+    }
+
     /// The part of `img` at `r` (region renders compare windows with crops of the full frame).
     fn crop_of(img: &ImageBuffer, r: PixelRect) -> Vec<u8> {
         region::crop(img, r).rgba
