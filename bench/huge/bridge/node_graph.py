@@ -239,8 +239,8 @@ class Compiler:
     def channel(self, kind, name, mode):
         pair = (kind, name)
         if pair not in self.channels:
+            require(len(self.channels) < 8, "over eight vertex channels")
             self.channels.append(pair)
-        require(len(self.channels) <= 8, "over eight vertex channels")
         return self.emit("channel_data", mode=8 * self.channels.index(pair) + mode)
 
     def image_layout(self, im):
@@ -401,6 +401,12 @@ class Compiler:
             return self.emit("tangent", mode=1 + enum(n.axis, "X Y Z"))
         if t == "WIREFRAME":
             return self.emit("wire", [get(0)], int(n.use_pixel_size))
+        if self.project and t == "MATERIAL_RAYCAST":
+            output = enum(out.name.replace(" ", ""), "IsHit HitDistance HitNormal HitPosition SelfHit")
+            position = get("Position") if n.inputs["Position"].is_linked else self.coord("Position", shift)
+            direction = get("Direction") if n.inputs["Direction"].is_linked else self.coord("Normal", shift)
+            mode = (16 if output == 4 else output) | (4 if n.only_local else 0) | (8 if n.inputs["Position"].is_linked else 0)
+            return self.emit("raycast", [position, direction, get("Length")], mode)
         if t in ("AMBIENT_OCCLUSION", "BEVEL"):
             require(self.project or not any(op[0] == "occlusion" for op in self.ops), "multiple geometric queries")
             bevel = t == "BEVEL"
@@ -563,7 +569,7 @@ class Compiler:
         if t == "VECT_MATH":
             mode = enum(
                 n.operation,
-                "ADD SUBTRACT MULTIPLY DIVIDE MULTIPLY_ADD CROSS_PRODUCT PROJECT REFLECT DOT_PRODUCT DISTANCE LENGTH SCALE NORMALIZE ABSOLUTE MINIMUM MAXIMUM FLOOR CEIL FRACTION MODULO SNAP SINE COSINE TANGENT WRAP FACEFORWARD REFRACT",
+                "ADD SUBTRACT MULTIPLY DIVIDE MULTIPLY_ADD CROSS_PRODUCT PROJECT REFLECT DOT_PRODUCT DISTANCE LENGTH SCALE NORMALIZE ABSOLUTE MINIMUM MAXIMUM FLOOR CEIL FRACTION MODULO SNAP SINE COSINE TANGENT WRAP FACEFORWARD REFRACT POWER",
             )
             return self.emit("vector", [get(i) for i in range(4)], mode)
         if t in ("MIX_RGB", "MIX"):
@@ -668,11 +674,11 @@ class Compiler:
                 if self.project and n.noise_dimensions == "3D" and n.noise_type == "RIDGED_MULTIFRACTAL":
                     return self.emit("ridged", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
                                                 get("Distortion"), get("Offset"), get("Gain")], color)
-                if self.project and not color and n.noise_dimensions == "4D" and n.noise_type == "FBM":
+                if self.project and n.noise_dimensions == "4D" and n.noise_type == "FBM":
                     return self.emit(
                         "noise4_factor",
                         [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion"), get("W")],
-                        int(not n.normalize),
+                        int(not n.normalize) + 2 * color,
                     )
                 two = self.project and n.noise_dimensions == "2D"
                 require((two or n.noise_dimensions == "3D") and n.noise_type == "FBM",
@@ -683,6 +689,12 @@ class Compiler:
                     color + 2 * int(not n.normalize) + 4 * int(two),
                 )
             if t == "TEX_VORONOI":
+                if (self.project and n.voronoi_dimensions == "4D" and n.feature == "F1"
+                        and n.distance == "EUCLIDEAN" and not n.normalize
+                        and not n.inputs["Detail"].is_linked and not n.inputs["Detail"].default_value):
+                    return self.emit(
+                        "voronoi4", [uv, scale, get("Randomness"), get("W")], enum(out.name, "Distance Color Position W")
+                    )
                 edge = self.project and n.feature == "DISTANCE_TO_EDGE" and out.name == "Distance"
                 smooth = self.project and n.feature == "SMOOTH_F1"
                 if self.project and n.voronoi_dimensions == "3D" and n.feature == "N_SPHERE_RADIUS":
@@ -1053,6 +1065,12 @@ class Compiler:
             ),
             None,
         )
+        if self.project:
+            seen = set()
+            while disp and disp.type == "REROUTE" and disp.inputs[0].is_linked:
+                require(disp not in seen, f"{disp.name}: cyclic displacement")
+                seen.add(disp)
+                disp = disp.inputs[0].links[0].from_node
         if not disp and not self.instanced:
             fixed = self.lower_fixed()
             if fixed is not None:
@@ -1073,7 +1091,7 @@ class Compiler:
                 disp.type == "DISPLACEMENT"
                 and not disp.inputs["Normal"].is_linked
                 and not disp.inputs["Midlevel"].is_linked
-                and not disp.inputs["Scale"].is_linked
+                and (self.project or not disp.inputs["Scale"].is_linked)
                 and mat.displacement_method in ("BUMP", "BOTH")
                 and (self.project or len(self.leaves) == 1),
                 f"{disp.name}: unsupported material displacement",
