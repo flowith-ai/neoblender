@@ -516,6 +516,7 @@ mod project {
         submit: f64,
         setups: f64,
         archives: Vec<String>,
+        max_command_ms: Option<f64>,
     }
 
     impl Times {
@@ -525,6 +526,9 @@ mod project {
             self.setups += report["load_ms"].as_f64().unwrap_or_default();
             self.trace += report["trace_ms"][0].as_f64().unwrap_or_default();
             self.submit += report["ms"][0].as_f64().unwrap_or_default();
+            if let Some(ms) = report["metal_commands"]["max_ms"].as_f64() {
+                self.max_command_ms = Some(ms.max(self.max_command_ms.unwrap_or_default()));
+            }
             if let Some(status) = report["archive"]["status"].as_str() {
                 self.archives.push(status.to_owned());
             }
@@ -540,6 +544,7 @@ mod project {
                 "trace_wall_ms": self.submit,
                 "layer_ms": wall.as_secs_f64() * 1000.0,
                 "pipeline_archives": self.archives,
+                "max_command_ms": self.max_command_ms,
             })
         }
     }
@@ -699,9 +704,44 @@ mod project {
         Ok((scratch, details, warnings))
     }
 
+    fn private_layer(
+        output: &Path,
+        job: &mut Value,
+        motion: &mut Option<String>,
+    ) -> Result<(Scratch, Value, Vec<String>), String> {
+        #[cfg(not(target_os = "macos"))]
+        return trace(output, job, motion);
+        #[cfg(target_os = "macos")]
+        {
+            // A reset invalidates all GPU state, even for a late guide or
+            // matte write. Retry before considering the still-image fallback.
+            let original = job.clone();
+            let start = std::time::Instant::now();
+            let mut reset = false;
+            let result = neoblender_render::metal_work::project_layer(|retry| {
+                if retry {
+                    reset = true;
+                    *job = original.clone();
+                    *motion = None;
+                }
+                trace(output, job, motion)
+            });
+            if reset {
+                *motion = None;
+                let (scratch, mut details, mut warnings) = result?;
+                details["timings"]["gpu_reset_retries"] = json!(1);
+                details["timings"]["layer_ms"] = json!(start.elapsed().as_secs_f64() * 1000.);
+                let name = details["view_layer"].as_str().unwrap_or("View Layer");
+                warnings.push(format!("{name}: GPU reset, rendered the complete layer again"));
+                return Ok((scratch, details, warnings));
+            }
+            result
+        }
+    }
+
     fn trace_layer(output: &Path, job: &mut Value) -> Result<(Scratch, Value, Vec<String>), String> {
         let mut motion = None;
-        Ok(match trace(output, job, &mut motion) {
+        Ok(match private_layer(output, job, &mut motion) {
             Ok(result) => result,
             Err(error) => {
                 #[cfg(windows)]
@@ -714,7 +754,7 @@ mod project {
                 // unsupported animated node may still have a valid still.
                 job["still"] = json!(true);
                 job["shutter_index"] = json!(0);
-                let (scratch, details, mut warnings) = trace(output, job, &mut None)?;
+                let (scratch, details, mut warnings) = private_layer(output, job, &mut None)?;
                 warnings.push(format!("{camera} / Motion Blur: {error}, rendered without motion blur"));
                 (scratch, details, warnings)
             }

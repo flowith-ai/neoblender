@@ -1576,6 +1576,14 @@ fn render_inner<'scope>(
     // per-stage accounting and retry limits can further reduce the band.
     let row_limit = if spec.project {
         let paths = bands::project_paths(wave, shadows.fallback, dense_scene);
+        // Serial traversal has no stage fence. A strip crossing a dense
+        // groom can take several times as long as nearby background rows.
+        // Cap expanded paths before committing the full bounce loop.
+        let paths = if !wave && c.strands >= 1 << 16 {
+            paths.min(4096)
+        } else {
+            paths
+        };
         row_limit.min((paths / w / dispatch_lanes).max(1))
     } else {
         row_limit
@@ -1793,6 +1801,9 @@ fn render_inner<'scope>(
             .borrow_mut()
             .observe(times, crate::metal_budget::LIMIT_MS)
             .map_err(|e| format!("instanced Metal command #{}{}: {e}", count + 1, location()))?;
+        if slow && spec.project {
+            eprintln!("nb: slow project command #{}{}", count + 1, location());
+        }
         next.retire(ms, slow, queued);
         throttle.set(next);
         metal_commands.set((
@@ -2375,7 +2386,11 @@ fn render_inner<'scope>(
     // fresh weight, film and guide slot. Only reconstruction updates the
     // accumulated frame. As in adaptive mode we can discard an interrupted
     // group up to that boundary, even after earlier groups have completed.
-    let private_project_film = spec.project && mapped.is_none() && !extended_film;
+    // Extra planes are private too. With NB_FOOTPRINT stage zero
+    // initializes Frame{} (including skyMist, depth and all pass lanes).
+    // Only reconstruction publishes them. Device resets, unlike typed
+    // desktop interruptions, must still discard the entire layer.
+    let private_project_film = spec.project && mapped.is_none();
     let replayable = reconstruction.is_some()
         && (estimate.is_some() || private_project_film)
         && !profile
@@ -3089,9 +3104,12 @@ fn render_inner<'scope>(
                     let flags = guard(slot);
                     if flags != 0 {
                         diagnostics();
-                        return Err(abort(format!(
-                            "instance walk guard {flags:#x} frame {i} group {pass} phase {phase} rows {first_row}+{height} segment 0"
-                        ), &mut inflight));
+                        return Err(abort(
+                            format!(
+                                "instance walk guard {flags:#x} frame {i} group {pass} phase {phase} rows {first_row}+{height} segment 0"
+                            ),
+                            &mut inflight,
+                        ));
                     }
                     submissions.push((i, pass, phase, first_row, height, 0, ms));
                     submission_ms.push(ms);
@@ -3963,6 +3981,42 @@ mod tests {
             assert_eq!(shaders.add(&m, &mut p), if i == 0 { 8 } else { 0 });
             assert_eq!(shaders.scattering, i != 0);
         }
+    }
+
+    /// Use a disposable capture from the project reader with at least one
+    /// compositor pass. Exercise actual Metal work, but inject only the host
+    /// reset notification, never a driver fault.
+    #[test]
+    #[ignore = "requires Metal and NB_TEST_EXTENDED_PROJECT pointing to an extended project capture"]
+    fn reset_rebuilds_the_compound_film_bit_for_bit() {
+        use crate::metal_work::{project_layer, RESET_ON_SUBMIT};
+        let source = std::path::PathBuf::from(std::env::var_os("NB_TEST_EXTENDED_PROJECT").unwrap());
+        let root = std::env::temp_dir().join(format!("nb-reset-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let draw = |index: usize| -> Result<Vec<u8>> {
+            let dir = root.join(index.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            for entry in std::fs::read_dir(&source).unwrap().flatten() {
+                if entry.file_type().unwrap().is_file() {
+                    std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+                }
+            }
+            let report = render(&dir, 8, 17431, 1, "test")?;
+            assert!(report["camera_passes"].is_array());
+            std::fs::read(dir.join("test-0.film")).map_err(|e| e.to_string())
+        };
+        let expected = draw(0).unwrap();
+        let mut calls = 0;
+        let actual = project_layer(|retry| {
+            calls += 1;
+            assert_eq!(retry, calls == 2);
+            RESET_ON_SUBMIT.set(!retry);
+            draw(calls)
+        })
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(calls, 2);
+        assert!(!expected.is_empty() && actual == expected);
     }
 
     #[test]
