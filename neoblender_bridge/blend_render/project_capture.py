@@ -394,6 +394,19 @@ def object_values(o, name, material, n):
     return np.broadcast_to(a, (n, len(a)))
 
 
+def usable_uv(layer, corners, material):
+    # Evaluated geometry may advertise UVMap but have no corner storage.
+    # Treat that like a missing channel, including for implicit UV inputs.
+    if len(layer.data) == corners:
+        return True
+    node = material.get("input_nodes", {}).get(layer.name, "UV Map")
+    label = f"{current_object} / {material['name']} / {node} / {layer.name}"
+    reason = f"{label}: {len(layer.data)} UV values for {corners} corners"
+    require(not strict, reason)
+    notes.add(f"{reason}, using default coordinates")
+    return False
+
+
 def missing_channel(material, kind, name, layer):
     node = material["input_nodes"].get(name, kind)
     label = f"{current_object} / {material['name']} / {node} / {name}"

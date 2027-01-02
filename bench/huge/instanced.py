@@ -354,6 +354,8 @@ def channel(mesh, kind, name, corners, ix, material):
     if kind == "uv":
         layer = mesh.uv_layers.get(name)
         if layer:
+            if project and not project.usable_uv(layer, len(corners), material):
+                return np.zeros((len(ix), 2), np.float32)
             return data(layer.data, "uv", 2)[ix]
     # Cycles looks up the named geometry attribute even for UV Map. A
     # same-name corner color takes priority over an unrelated active UV.
@@ -511,7 +513,9 @@ def mesh_object(o, mesh):
                 (l for l in mesh.uv_layers if l.active_render), mesh.uv_layers.active
             )
         )
-        if project and graph["uv_name"] and not uv:
+        if project and uv and not project.usable_uv(uv, len(cn), m):
+            uv = None
+        elif project and graph["uv_name"] and not uv:
             project.missing_channel(m, "uv", graph["uv_name"], None)
         if batch:
             tex = active_uv

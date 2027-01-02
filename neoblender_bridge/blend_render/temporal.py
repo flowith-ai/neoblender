@@ -216,7 +216,12 @@ def deformed(obj, capture, ids, slots, data):
                     mesh.uv_layers.active,
                 )
             )
-            maps[name] = data(uv.data, "uv", 2) if uv else None
+            values = data(uv.data, "uv", 2) if uv else None
+            check(
+                values is None or len(values) == len(cn),
+                f"{obj.name}: incomplete UV layer",
+            )
+            maps[name] = values
         tex = (
             maps[name][idx]
             if maps[name] is not None

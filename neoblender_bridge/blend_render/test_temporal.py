@@ -84,6 +84,11 @@ class TemporalTests(unittest.TestCase):
             np.testing.assert_array_equal(result[slot][:, 0], order)
             np.testing.assert_array_equal(result[slot][:, 6], order)
 
+    def test_short_uv_layer_requires_fresh_capture(self):
+        self.obj.data.uv_layers = Stub(get=lambda _: Stub(data={"uv": []}))
+        with self.assertRaisesRegex(Recapture, "incomplete UV layer"):
+            self.sample()
+
     def test_reject_slot_change_even_with_constant_total(self):
         for indices in ([5, 0, 5], [1, 1, 5]):
             self.obj.data.loop_triangles["material_index"] = indices
