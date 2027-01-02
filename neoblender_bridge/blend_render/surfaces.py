@@ -279,7 +279,16 @@ class ProjectSurface(Surface):
                 self.sources[name] = f"{node.name} ({node.type})"
         if not node.mute and node.type == "UVMAP" and node.uv_map and shift:
             require(not node.from_instancer, "instancer UV")
-            return self._shifted_uv(node.uv_map, shift)
+            return self._shifted_channel("uv", node.uv_map, shift)
+        if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "GEOMETRY" and shift:
+            # A named attribute may carry procedural coordinates. Offset
+            # the interpolation weights before evaluating the height graph.
+            if out.name in {"Color", "Vector", "Fac", "Factor"}:
+                value = self._shifted_channel("attr", node.attribute_name, shift)
+                if out.name in {"Fac", "Factor"}:
+                    third = self.literal(1.0 / 3)
+                    return self.emit("vector", [value, third, self.zero, self.zero], 8)
+                return value
         if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "INSTANCER":
             require(bool(node.attribute_name), "empty instancer attribute")
             if not hasattr(self, "instance_sources"):
@@ -329,11 +338,10 @@ class ProjectSurface(Surface):
                     self.issues.append(warning)
         return result
 
-    def _shifted_uv(self, name, shift):
-        # A named UV layer lives in a separate corner channel. Differentiate
-        # its barycentric interpolation, not the active UV map. Nested bumps
+    def _shifted_channel(self, kind, name, shift):
+        # Use the named channel's barycentric interpolation. Nested bumps
         # translate in both directions before evaluating the texture.
-        center = self.channel("uv", name, 1)
+        center = self.channel(kind, name, 1)
         base = self.ops[center][1] - 1
         if isinstance(shift, tuple):
             dx, dy = shift
