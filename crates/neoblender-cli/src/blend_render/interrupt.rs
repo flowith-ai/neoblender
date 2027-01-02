@@ -58,12 +58,14 @@ impl Active {
     }
 }
 
-pub(super) fn remove(dir: &Path) -> io::Result<()> {
-    let mut active = ACTIVE.lock().unwrap();
-    let Some(entry) = active.get(dir) else { return Ok(()) };
-    entry.remove(dir)?;
-    active.remove(dir);
-    Ok(())
+// Keep the child and directory registered through the normal Drop
+// implementation. In particular, waiting for Blender must be interruptible.
+pub(super) struct Retire<'a>(pub(super) &'a Path);
+
+impl Drop for Retire<'_> {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(self.0);
+    }
 }
 
 fn cancel(signal: i32) -> ! {

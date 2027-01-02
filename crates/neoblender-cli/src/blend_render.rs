@@ -14,6 +14,9 @@ fn extension(path: &Path, expected: &str) -> bool {
     path.extension().is_some_and(|v| v.eq_ignore_ascii_case(expected))
 }
 
+#[cfg(target_os = "macos")]
+mod interrupt;
+
 fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
     let mut output = None;
     let mut job = json!({
@@ -89,9 +92,6 @@ fn render(_: &Path, _: Value) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-mod interrupt;
-
-#[cfg(target_os = "macos")]
 use metal::render;
 
 #[cfg(target_os = "macos")]
@@ -156,6 +156,7 @@ mod metal {
                 let dir = parent.join(format!(".neoblender-{}-{n}", std::process::id()));
                 match fs::DirBuilder::new().mode(0o700).create(&dir) {
                     Ok(()) => {
+                        #[cfg(target_os = "macos")]
                         interrupt::created(&dir)?;
                         let scratch = Self(dir, None);
                         for (file, source) in MODULES {
@@ -168,6 +169,13 @@ mod metal {
                 }
             }
             Err(std::io::ErrorKind::AlreadyExists.into())
+        }
+
+        fn spawn(&self, command: &mut Command) -> std::io::Result<std::process::Child> {
+            #[cfg(target_os = "macos")]
+            return interrupt::spawn(&self.0, command);
+            #[cfg(not(target_os = "macos"))]
+            command.spawn()
         }
 
         fn command(&self, script: &str, job: &Value) -> Command {
@@ -204,7 +212,8 @@ mod metal {
             let mut cmd = self.command(script, job);
             use std::process::Stdio;
             cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let result = interrupt::spawn(&self.0, &mut cmd)
+            let result = self
+                .spawn(&mut cmd)
                 .and_then(std::process::Child::wait_with_output)
                 .map_err(|e| {
                     format!(
@@ -242,7 +251,8 @@ mod metal {
             cmd.stdin(Stdio::piped())
                 .stdout(log.try_clone().map_err(|e| e.to_string())?)
                 .stderr(log);
-            let child = interrupt::spawn(&self.0, &mut cmd)
+            let child = self
+                .spawn(&mut cmd)
                 .map_err(|e| format!("could not start Blender: {e}. Set NEOBLENDER_BLENDER to Blender 5.3"))?;
             self.1 = Some(child);
             Ok(())
@@ -305,7 +315,7 @@ mod metal {
             preload["wait_for_film"] = json!(true);
             let mut cmd = self.command("finish.py", &preload);
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            self.1 = interrupt::spawn(&self.0, &mut cmd).ok();
+            self.1 = self.spawn(&mut cmd).ok();
         }
 
         fn finish(&mut self, job: &Value) -> Result<(), String> {
@@ -344,12 +354,14 @@ mod metal {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
+            #[cfg(target_os = "macos")]
+            let _registration = interrupt::Retire(&self.0);
             if let Some(child) = self.1.take() {
                 // wait_with_output closes stdin, cancelling a pending finish
                 // and draining both logs before removing the scratch folder.
                 let _ = child.wait_with_output();
             }
-            if let Err(e) = interrupt::remove(&self.0) {
+            if let Err(e) = fs::remove_dir_all(&self.0) {
                 eprintln!("could not remove scratch directory {}: {e}", self.0.display());
             }
         }
@@ -581,6 +593,7 @@ mod metal {
     }
 
     pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
         let _interrupt = interrupt::watch().map_err(|e| e.to_string())?;
         let original = job.clone();
         let (mut scratch, mut details, mut warnings) = trace_layer(output, &mut job)?;
