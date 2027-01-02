@@ -11518,14 +11518,37 @@ impl GpuAnimSession {
             // Never allocate extra space or expose stale lanes from a different image.
             let available = need_paths.max(wf.cap_paths.min(npx));
             let compact_limit = if paced { batch } else { u32::MAX };
+            // The recoverable fixed-rate movie pass owns an unshared film
+            // and visits every pixel once per sample. No temporal history,
+            // shutter packets, adaptive sampling or sparse repair here.
+            let strip_batch = if recover
+                && self.quality_flags != 0
+                && separate_filter
+                && !paced
+                && !has_volume
+                && cam1.is_none()
+                && sample_start == 0
+                && sample_count == total_spp
+                && batch == 1
+            {
+                movie::strip_batch(w as usize, h as usize, pass1_spp)
+            } else {
+                batch
+            };
             let mut batches =
-                temporal::batches(plan, npx, pass1_spp, batch, full_batch, available, compact_limit).peekable();
+                temporal::batches(plan, npx, pass1_spp, strip_batch, full_batch, available, compact_limit).peekable();
             while let Some(step) = batches.peek() {
                 params.sample_start = sample_start + step.start;
                 params.sample_count = step.samples;
                 let rows = if recover {
                     let (row, rows) = self.movie_film.band(&params, true);
                     params.replay_offset = row as u32;
+                    if strip_batch > batch {
+                        let stride = rows * w as usize;
+                        debug_assert!(stride * params.sample_count as usize <= need_paths);
+                        params.pad_g[0] = stride as u32;
+                        params.sample_group = batch;
+                    }
                     rows
                 } else if step.live == 0 {
                     h as usize
@@ -11757,6 +11780,10 @@ impl GpuAnimSession {
                     cbs.push(cb);
                 }
                 batches.next();
+            }
+            if strip_batch > batch {
+                params.pad_g[0] = 0;
+                params.sample_group = 0;
             }
             params.replay_offset = 0;
             _wf_guard_hold = Some(wf_guard);
