@@ -1612,6 +1612,18 @@ fn render_inner<'scope>(
     // Amortize project stage fences over a full initial camera band.
     // Dense builds retain their independent grid bound. Feedback,
     // per-stage accounting and retry limits can further reduce the band.
+    // Long serial walks and interpreted cutouts can keep one lane
+    // active well after its neighbours finish. Avoid repeatedly shrinking
+    // small surface grids down to the cost of that single path.
+    let long_serial = spec.project
+        && !wave
+        && !dense_scene
+        && !profile
+        && !shadows.scattering
+        && !features.portals
+        && !features.queries
+        && c.strands < 1 << 16
+        && (shadows.fallback || features.legacy_walk);
     let row_limit = if spec.project {
         let paths = bands::project_paths(wave, shadows.fallback, dense_scene);
         // Serial traversal has no stage fence. A strip crossing a dense
@@ -1621,6 +1633,8 @@ fn render_inner<'scope>(
             paths.min(2048)
         } else if !wave && c.strands >= 1 << 16 {
             paths.min(4096)
+        } else if long_serial {
+            crate::metal_budget::SERIAL_PATHS as u32
         } else {
             paths
         };
@@ -2522,6 +2536,9 @@ fn render_inner<'scope>(
             )
         };
         let mut visibility = crate::metal_budget::Bands::new(h, w * group, false, false, true);
+        if long_serial {
+            camera.allow_serial_tail();
+        }
         camera.check_row()?;
         if deferred {
             visibility.check_row()?;

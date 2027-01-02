@@ -266,6 +266,14 @@ impl Bands {
         }
     }
 
+    /// Serial paths with a long tail can cost nearly as much at half
+    /// occupancy. Leave room for a full trial before reducing the band.
+    /// The initial grid, hard path limit and reset backoff stay unchanged.
+    #[cfg(any(feature = "huge-scenes", test))]
+    pub(crate) fn allow_serial_tail(&mut self) {
+        self.rate.goal = 32.;
+    }
+
     pub(crate) fn camera(height: u32, stride: u32, wave: bool, costly: bool, scattering: bool) -> Self {
         let mut bands = Self::new(height, stride, wave, costly, false);
         if wave && !costly && scattering {
@@ -398,6 +406,17 @@ impl Bands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_tail_keeps_the_launch_limits_and_still_backs_off() {
+        let mut b = Bands::camera(1024, 512, false, false, false);
+        let launch = (b.rate.next, b.rate.cap);
+        b.allow_serial_tail();
+        assert_eq!(launch, (b.rate.next, b.rate.cap));
+        assert!(b.rate.cap <= SERIAL_PATHS && b.target() < LIMIT_MS);
+        b.record(0, (launch.0 / 512) as u32, 90.);
+        assert!(b.rate.next < launch.0);
+    }
 
     #[test]
     fn queued_completion_cannot_consume_the_next_probe() {
