@@ -17,6 +17,7 @@ extern "C" {
 #define NB_ORDERED_ENV 2u
 #define NB_DUAL_FILTER 4u
 #define NB_BUDGET_FILTER 8u
+#define NB_TAIL_CHECK 16u
 
 // What the local light-selection weights read of an analytic light (round 14), in the launch parameters so every
 // lane of a warp reads the same light through the constant cache. a = (centre / position xyz, luminance of Le);

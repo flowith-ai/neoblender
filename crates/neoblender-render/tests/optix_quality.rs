@@ -14,9 +14,39 @@ fn optix_still_defaults_opt_out_and_region_filter() {
     switch_quality_and_restore_the_alias_table();
     check_uniform_filter();
     check_transmitted_light();
+    check_mapped_world_budget();
     std::env::set_var("NB_OPTIX_QUALITY", "0");
     check_spot_scattering();
     check_smooth_terminator();
+}
+
+fn check_mapped_world_budget() {
+    let mut session = neoblender_dsl::SceneSession::new();
+    session
+        .eval_script(include_str!("../../../examples/03_robot_arm_ik.nb"), true)
+        .unwrap();
+    let frame = neoblender_kernel::evaluate_frame(&session.scene, 0.0);
+    let opts = PathTraceOptions {
+        width: 384,
+        height: 216,
+        samples: 64,
+        denoise: true,
+        device: RenderDevice::Gpu,
+        ..Default::default()
+    };
+    let render = || render_pathtrace_gpu_only(&session.scene, &frame, &opts).unwrap();
+    std::env::remove_var("NB_OPTIX_QUALITY");
+    std::env::remove_var("NB_ADAPTIVE");
+    let (budget, stats) = render();
+    assert_eq!(stats.optix_passes, 2);
+    std::env::set_var("NB_ADAPTIVE_MIN", "64");
+    let full = render().0;
+    assert!(budget.rgba != full.rgba);
+    std::env::set_var("NB_ADAPTIVE_MIN", "0");
+    std::env::set_var("NB_ADAPTIVE", "off");
+    assert!(render().0.rgba == full.rgba);
+    std::env::set_var("NB_ADAPTIVE", "0.01");
+    assert!(render().0.rgba == full.rgba);
 }
 
 fn check_smooth_terminator() {
