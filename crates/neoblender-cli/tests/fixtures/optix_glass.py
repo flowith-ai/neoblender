@@ -73,3 +73,23 @@ for (tree, output), colors in zip(panes, ((0.1, 0.7), (0.7, 0.1))):
     tree.links.new(mix.outputs[0], output)
 
 bpy.ops.wm.save_as_mainfile(filepath=str(Path(sys.argv[-1]) / "mirrors.blend"))
+
+# Both branches contribute one unit before clamping. If the perfect
+# reflection is thinned by tint again, its few hits exceed the clamp.
+scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 8
+scene.cycles.sample_clamp_direct = scene.cycles.sample_clamp_indirect = 0.5
+for index, (tree, output) in enumerate(panes):
+    refract = tree.nodes.new("ShaderNodeBsdfRefraction")
+    refract.inputs["Color"].default_value = (1, 1, 1, 1)
+    refract.inputs["IOR"].default_value = 1.0
+    refract.inputs["Roughness"].default_value = 0
+    gloss = tree.nodes.new("ShaderNodeBsdfAnisotropic")
+    gloss.inputs["Color"].default_value = (0.125, 0.125, 0.125, 1)
+    gloss.inputs["Roughness"].default_value = 0
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    mix.inputs[0].default_value = 0.5
+    tree.links.new(refract.outputs[0], mix.inputs[1 + index])
+    tree.links.new(gloss.outputs[0], mix.inputs[2 - index])
+    tree.links.new(mix.outputs[0], output)
+
+bpy.ops.wm.save_as_mainfile(filepath=str(Path(sys.argv[-1]) / "interface.blend"))
