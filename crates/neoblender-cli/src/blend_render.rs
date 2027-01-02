@@ -254,7 +254,10 @@ mod metal {
         // Limit this to small, single-layer projects to bound peak memory.
         fn preload(&mut self, job: &Value, details: &Value) {
             use std::process::Stdio;
-            if details["pass_plan"].as_object().is_some_and(|p| p.len() > 1)
+            // A backend can also request a preload for a still. Never
+            // replace a live reader: Scratch must finish or reap it.
+            if self.1.is_some()
+                || details["pass_plan"].as_object().is_some_and(|p| p.len() > 1)
                 || !job["blend"]
                     .as_str()
                     .and_then(|p| fs::metadata(p).ok())
