@@ -449,7 +449,7 @@ def missing_channel(material, kind, name, layer):
         require(not strict, f"{label}: unsupported {layer.domain} {layer.data_type}")
         notes.add(f"{label}: unsupported {layer.domain} {layer.data_type}, using default values")
         return
-    notes.add(f"{label}: missing {kind} channel, using default values")
+    notes.add(f"{label}: missing {kind} channel, using default values, linked masks and highlights may differ")
 
 
 def generated(o, mesh, program, points, lo, hi):

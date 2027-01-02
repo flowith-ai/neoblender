@@ -593,13 +593,25 @@ class ProjectSurface(Surface):
                 )
             transmission = n.inputs["Transmission Weight"]
             normal = n.inputs["Normal"]
-            if normal.is_linked and (transmission.is_linked or transmission.default_value > 0):
+            if normal.is_linked:
                 source = normal.links[0].from_node
                 if source.type == "BUMP" and not source.mute:
-                    self.issues.append(
-                        f"{source.name} (BUMP) on transmissive surface: projected pixel footprint, "
-                        "reflected highlights and refracted detail can differ"
-                    )
+                    metallic = n.inputs["Metallic"]
+                    if transmission.is_linked or transmission.default_value > 0:
+                        self.issues.append(
+                            f"{source.name} (BUMP) on transmissive surface: projected pixel footprint, "
+                            "reflected highlights and refracted detail can differ"
+                        )
+                    elif metallic.is_linked or metallic.default_value > 0:
+                        self.issues.append(
+                            f"{source.name} (BUMP) on reflective surface: projected pixel footprint, "
+                            "fine ripples may produce sharper reflections"
+                        )
+                    if sss.is_linked or sss.default_value > 0:
+                        self.issues.append(
+                            f"{source.name} (BUMP) with subsurface scattering: the native walk "
+                            "can change the tint and contrast of fine surface detail"
+                        )
         if n.type in ("BSDF_GLASS", "BSDF_REFRACTION") and n.distribution == "BECKMANN":
             roughness = n.inputs["Roughness"]
             if roughness.is_linked or roughness.default_value:

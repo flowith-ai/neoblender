@@ -1117,6 +1117,9 @@ class Compiler:
             # onto the shading normal. Automatic bump runs before a
             # surface Bump node consumes the new default normal.
             socket = output.inputs["Displacement"]
+            self.issues.append(
+                f"{disp.name} / Displacement: projected automatic bump, fine pattern contrast may differ"
+            )
             base = self.coord("Normal")
             previous = self.bump_width
             self.bump_width = 1.0
