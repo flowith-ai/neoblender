@@ -414,6 +414,10 @@ impl Program {
                 Some("window") if instanced => (41, 0),
                 Some("channel_data") if instanced => (42, 0),
                 Some("hosek_sky") if instanced => (43, 1),
+                Some("ridged") if instanced => (44, 8),
+                Some("smooth_voronoi") if instanced => (45, 4),
+                Some("rotate") if instanced => (46, 4),
+                Some("sphere_uv") if instanced => (47, 1),
                 _ => return Err("unknown node operation".into()),
             };
             let packed = op[0] == "image8";
@@ -447,6 +451,10 @@ impl Program {
                     .is_some_and(|width| width >= 0.0 && (width as f32).is_finite()),
                 24 | 31 | 39 => payload == 257,
                 43 => mode == 0 && payload == 11,
+                44 => mode <= 1 && payload == 0,
+                45 => mode <= 2 && payload == 0,
+                46 => mode <= 3 && payload == 0,
+                47 => mode == 0 && payload == 0,
                 10 => (2..=64).contains(&payload) && payload % 2 == 0,
                 _ => payload == 0,
             };
@@ -493,7 +501,9 @@ impl Program {
         }
         let bump_reference = match graph.get("bump_reference") {
             None => 0,
-            Some(id) if instanced && graph["version"] == 2 && leaves.len() == 1 => {
+            // Displacement supplies a common reference normal before the
+            // surface is split into closures. Every leaf header stores it.
+            Some(id) if instanced && graph["version"] == 2 => {
                 let slot = index(id, ops.len())?;
                 if ops[slot][0] != "bump" {
                     return Err("invalid displacement normal".into());

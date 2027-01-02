@@ -39,6 +39,10 @@ bytemuck = "1"
 foldhash = "0.2"
 memchr = "2"
 
+# The evaluated .blend backend uses Metal acceleration structures.
+[target.'cfg(target_os = "macos")'.dependencies]
+neoblender-render = { path = "../neoblender-render", features = ["huge-scenes"] }
+
 [target.'cfg(unix)'.dependencies]
 # `neoblender daemon`: descriptor passing (SCM_RIGHTS), peer credentials, flock, setsid.
 libc = "0.2"

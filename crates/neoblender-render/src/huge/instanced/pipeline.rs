@@ -99,7 +99,9 @@ impl Generator<'_> {
         let pending_size = (w * h) as usize * 64 * (depth.clamp(0., 8.) as usize + 1);
         // Scattering needs depth-ordered segments. Surface-only paths can move
         // direct visibility to a separate shader, including through null fog.
+        // Project reads keep continuation and visibility evaluation together.
         let deferred = !profile
+            && !features.project
             && !shadows.scattering
             && (0.0..=8.).contains(&depth)
             && depth.fract() == 0.

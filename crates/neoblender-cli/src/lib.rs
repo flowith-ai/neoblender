@@ -14,6 +14,7 @@
 //! - `neoblender daemon <start|stop|status>`: keep a warm render process that `eval` / `render` reuse.
 
 mod agx;
+mod blend_render;
 mod bpy;
 mod check;
 mod compare;
@@ -149,7 +150,12 @@ fn startup_crash_details(e: &str) -> Option<serde_json::Value> {
     }))
 }
 fn error_info(e: &str) -> (&'static str, &'static str) {
-    if e.starts_with("EXPECT:") || e.starts_with("EXPECT FAIL[") {
+    if e.starts_with(".blend render:") {
+        (
+            "BLEND_RENDER",
+            "Use a new PNG path and an enabled view layer. Check the named object or node in Blender 5.3 and review docs/blend-render.md.",
+        )
+    } else if e.starts_with("EXPECT:") || e.starts_with("EXPECT FAIL[") {
         (
             "EXPECT",
             "Declare expect(...) checks and fix failing measurements before exporting. No outputs were written.",
@@ -350,7 +356,10 @@ fn run(args: &[String]) -> Result<(), String> {
         "render" => {
             let path = args
                 .get(2)
-                .ok_or("usage: neoblender render scene.json [eval options]")?;
+                .ok_or("usage: neoblender render scene.json [eval options] or render file.blend --out image.png")?;
+            if blend_render::is_blend(path) {
+                return blend_render::run(Path::new(path), &args[3..]).map_err(|e| format!(".blend render: {e}"));
+            }
             let input = std::fs::read(path).map_err(|e| e.to_string())?;
             three::render(input, path, &args[3..])
         }
@@ -2221,6 +2230,11 @@ USAGE:
   neoblender bpy <script.py> [--native-only|--blender-only] [--ir scene.json] [eval options]
   neoblender bpy --batch <new-directory> <script.py>... [--json]   Native GLBs, one per script
   neoblender render <scene.json|capture.json> [eval options]
+  neoblender render <file.blend> --out <new.png> [--height H] [--samples N] [--seed S]
+                    [--frame F] [--layer NAME] [--no-denoise] [--no-compositor] [--json]
+    Native Metal Combined with project denoising and compatible image-only compositing.
+    Requires Blender 5.3 and ray tracing on macOS.
+    Defaults to the saved camera, frame and size, 96 samples, seed 17431. Embedded scripts stay off.
   neoblender three import <url|directory|index.html> --out capture.json [--fps 60 --frames N]
   neoblender three export <scene.json|capture.json|file.blend> --out viewer/
   neoblender inspect <file.blend> [--export-glb proxy.glb]

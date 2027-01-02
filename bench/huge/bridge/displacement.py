@@ -78,7 +78,7 @@ def image(n, uv, normals):
     return rgb, v[:, 3:4]
 
 
-def offsets(node, positions, normals, uv, matrix, lo, hi, attribute=None):
+def offsets(node, positions, normals, uv, matrix, lo, hi, attribute=None, texture=None):
     from mathutils import Euler
 
     npoints = len(positions)
@@ -198,6 +198,8 @@ def offsets(node, positions, normals, uv, matrix, lo, hi, attribute=None):
         if n.type == "SEPXYZ":
             i = list(n.outputs).index(out)
             return get(0)[:, i : i + 1]
+        if texture is not None:
+            return texture(n, out, get, generated)
         raise Unsupported("displacement source " + n.type)
 
     require(node.type == "DISPLACEMENT" and not node.inputs["Normal"].is_linked, "displacement normal")
@@ -246,7 +248,7 @@ def move(tris, indices, delta, keep_smooth=False):
     )
 
 
-def apply(mat, local, selected, corners, normals, matrix, tris, mesh, data):
+def apply(mat, local, selected, corners, normals, matrix, tris, mesh, data, texture=None):
     if not mat or getattr(mat, "displacement_method", "BUMP") == "BUMP" or not mat.node_tree:
         return
     socket = next(
@@ -287,5 +289,6 @@ def apply(mat, local, selected, corners, normals, matrix, tris, mesh, data):
         local.min(axis=0),
         local.max(axis=0),
         attribute,
+        texture,
     )
     return move(tris, indices, delta, mat.displacement_method == "BOTH")

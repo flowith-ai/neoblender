@@ -10,8 +10,9 @@ from pathlib import Path
 import bpy
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "bridge"))
 req = json.loads(sys.argv[-1])
+if not req.get("project"):
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "bridge"))
 workers = req.get("workers", 0)
 if workers:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -31,9 +32,23 @@ if workers or req.get("staged"):
 if (
     bpy.ops.wm.open_mainfile(filepath=req["blend"], load_ui=False, use_scripts=False)
     != {"FINISHED"}
-    or bpy.app.autoexec_fail
+    or (bpy.app.autoexec_fail and not req.get("project"))
 ):
-    raise RuntimeError("project load failed")
+    reason = bpy.app.autoexec_fail_message if bpy.app.autoexec_fail else req["blend"]
+    raise RuntimeError(f"project load failed (embedded scripts are disabled): {reason}")
+project = None
+if req.get("project"):
+    # The CLI supplies these modules in its private, embedded bridge.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import project_capture as project
+    from surfaces import ProjectSurface
+    from generated_coords import texture_bounds
+
+    try:
+        project.configure(req)
+    except Exception as error:
+        project.failure(Path(req["out"]), error)
+        raise
 opened = time.perf_counter()
 alpha = bpy.context.scene.render.film_transparent
 # The export-only configuration sets its own view. Preserve the actual
@@ -42,7 +57,7 @@ view = bpy.context.scene.view_settings
 project_view = (view.view_transform, view.look, view.gamma, view.use_curve_mapping)
 project_post = bpy.context.scene.render.use_compositing
 from config import out, sc
-from materials import active, color, source
+from material_inputs import active, color, source
 from node_graph import Compiler, pointiness
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -57,8 +72,9 @@ from export_cache import (
     vector_block,
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "first_frame"))
-from bulk_mesh import Batch
+if req.get("bulk_mesh"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "first_frame"))
+    from bulk_mesh import Batch
 from render_tangent import mikk_on_render_triangles, submit
 from strand_cache import StrandWriter, checked_paths, checked_roots, copy_paths
 
@@ -246,14 +262,15 @@ def shadow_terminator_geometry_offset(o):
 def program(mat):
     key = mat.name_full
     if key not in programs:
-        c = Surface(
+        compiler = ProjectSurface if project else Surface
+        c = compiler(
             out,
             images,
             atlas,
             controls["images"],
             previous["images"] if incremental else None,
         )
-        s = c.compile(target(mat), mat)
+        s = c.material(mat) if project else c.compile(target(mat), mat)
         controls["materials"][key] = [
             [n.name, j, v.name, v.default_value]
             for n in mat.node_tree.nodes
@@ -277,7 +294,15 @@ def program(mat):
 
 
 def bind(mat, lo, hi, o):
-    m = program(mat).copy()
+    if project:
+        mat = project.material_slot(mat)
+        with project.context(o.name_full, mat.name_full):
+            m = program(mat).copy()
+            project.diagnostics(m)
+        m["project_object"] = o.name_full
+        m["emission_sampling"] = getattr(mat.cycles, "emission_sampling", "AUTO")
+    else:
+        m = program(mat).copy()
     scale = np.divide(1.0, hi - lo, out=np.zeros(3), where=hi != lo)
     axes = np.eye(4)[:3].tolist()
     m["node_instance"] = [
@@ -289,18 +314,28 @@ def bind(mat, lo, hi, o):
         [mat.pass_index, 0.0, 0.0, 0.0],
         *axes,
     ]
+    if "boundary" in m:
+        volume = m.pop("boundary")
+        m["medium_index"] = len(materials)
+        interior = dict(volume, node_instance=m["node_instance"])
+        if project:
+            interior.update(project_object=o.name_full, surface_node=volume.get("surface_node", "Volume"))
+        materials.append(interior)
     materials.append(m)
     return m
 
 
-def channel(mesh, kind, name, corners, ix):
+def channel(mesh, kind, name, corners, ix, material):
     if kind == "uv":
         layer = mesh.uv_layers.get(name)
         if layer:
             return data(layer.data, "uv", 2)[ix]
     # Cycles looks up the named geometry attribute even for UV Map. A
     # same-name corner color takes priority over an unrelated active UV.
-    layer = mesh.attributes.get(name)
+    if project and name == "__ACTIVE_COLOR__":
+        layer = mesh.color_attributes.active_color
+    else:
+        layer = mesh.attributes.get(name)
     formats = {
         "FLOAT": ("value", 1),
         "FLOAT2": ("vector", 2),
@@ -316,7 +351,9 @@ def channel(mesh, kind, name, corners, ix):
                 [mesh.name, kind, name, layer.domain, layer.data_type]
             )
         return np.repeat(a, 3, axis=1) if n == 1 else a
-    if layer is not None:
+    if project:
+        project.missing_channel(material, kind, name, layer)
+    elif layer is not None:
         warnings.append(
             [mesh.name, "unsupported " + kind, name, layer.domain, layer.data_type]
         )
@@ -390,11 +427,17 @@ def mesh_object(o, mesh):
     hi = np.array([row.max() for row in p.T])
     terminator = shadow_terminator_geometry_offset(o)
     ids = []
-    for slot, loops in slots:
-        mat = o.material_slots[slot].material
+    if project:
+        lo, hi = texture_bounds(mesh, lo, hi)
+    sphere_tangents = None
+    for group_index, (slot, loops) in enumerate(slots):
+        mat = o.material_slots[slot].material if slot < len(o.material_slots) else None
         m = bind(mat, lo, hi, o)
         graph = m["node_graph"]
-        if (
+        rest = None
+        if project:
+            rest = project.generated(o, mesh, m, p, lo, hi)
+        elif (
             graph.get("original_coordinates")
             or mat.displacement_method != "BUMP"
             and any(
@@ -412,6 +455,8 @@ def mesh_object(o, mesh):
                 (l for l in mesh.uv_layers if l.active_render), mesh.uv_layers.active
             )
         )
+        if project and graph["uv_name"] and not uv:
+            project.missing_channel(m, "uv", graph["uv_name"], None)
         if batch:
             tex = active_uv
             if graph["uv_name"]:
@@ -428,7 +473,13 @@ def mesh_object(o, mesh):
             values = np.ones((n, 4), np.float32)
             values[:, :3] = v[cn[idx], None]
         elif attr:
-            values = channel(mesh, "attr", attr, cn, idx)
+            values = channel(mesh, "attr", attr, cn, idx, m)
+        elif project and "MikkTSpace" in graph["needs"] and not graph["uv_name"] and not uv:
+            from render_tangent import spherical_tangents
+            if sphere_tangents is None:
+                sphere_tangents = spherical_tangents(p, cn, normals, slots)
+            values = sphere_tangents[group_index]
+            m["node_instance"][10][3] = 1.0
         elif "MikkTSpace" in graph["needs"] and uv:
             index = len(materials) - 1
             m["node_attr"] = index
@@ -449,7 +500,7 @@ def mesh_object(o, mesh):
                 out / f"attr{len(materials) - 1}.rgba"
             )
         for kind, name in m["channels"]:
-            v = channel(mesh, kind, name, cn, idx)
+            v = rest[cn[idx]] if kind == "generated" else channel(mesh, kind, name, cn, idx, m)
             rgba = np.zeros((n, 4), np.float32)
             rgba[:, 3] = 1
             rgba[:, : v.shape[1]] = v
@@ -457,9 +508,11 @@ def mesh_object(o, mesh):
         if batch:
             batch.submit(record, loops, None, None, False, tex, local=True)
         else:
-            np.column_stack([p[cn[idx]], normals[idx], tex]).astype(
-                "<f4", copy=False
-            ).tofile(geom)
+            vertices = np.column_stack([p[cn[idx]], normals[idx], tex]).astype("<f4", copy=False)
+            if project:
+                with project.context(o.name_full, m["name"]):
+                    project.displace(o, mat, p, loops, cn, normals, vertices, mesh, data, stats)
+            vertices.tofile(geom)
         ids.append(len(assets))
         assets.append(
             {
@@ -496,7 +549,8 @@ def path_source(o, ps):
     n = n or parents
     if not n:
         return
-    return md, parents, first, n, o.material_slots[s.material - 1].material
+    material = o.material_slots[s.material - 1].material if 0 < s.material <= len(o.material_slots) else None
+    return md, parents, first, n, material
 
 
 @timed
@@ -507,6 +561,8 @@ def paths(o, ps, emitter_start):
     md, parents, first, n, mat = source
     s = ps.settings
     m = bind(mat, np.zeros(3), np.ones(3), o)
+    if project:
+        project.strand_diagnostics(m, s.name)
     step = (1 << s.render_step) + 1
     stride = step + 2  # Endpoint padding for cubic Catmull-Rom segments.
     if n * stride + stats["points"] > 44000000:
@@ -516,6 +572,11 @@ def paths(o, ps, emitter_start):
     mesh = o.data
     uv = next((j for j, l in enumerate(mesh.uv_layers) if l.active_render), 0)
     mode = m["channels"]
+    # A single attribute fits in the legacy root. For several, keep the
+    # active UV intact and interleave all named values in strand order.
+    packed = project and len(mode) > 1
+    if packed:
+        m["strand_channels"] = [stats["extra"], stats["strands"]]
     parent = ps.particles[0]
     # The render depsgraph provides child paths in world coordinates. Keep
     # original endpoints, taper and source emitter coordinates for each strand.
@@ -578,17 +639,25 @@ def paths(o, ps, emitter_start):
         if cached is None and mesh.uv_layers:
             root[:, :2] = emitter_uv(ids, uv)
             loaded_uv = uv
+        if packed:
+            layers = np.zeros((ni, len(mode), 4), np.float32)
         if cached is None and mode:
-            for kind, name in mode:
+            for slot, (kind, name) in enumerate(mode):
                 if kind == "uv":
                     layer = mesh.uv_layers.find(name)
-                    if layer >= 0 and layer != loaded_uv:
+                    if project and layer < 0 and begin == first:
+                        project.missing_channel(m, kind, name, None)
+                    if packed and layer >= 0:
+                        layers[:, slot, :2] = emitter_uv(ids, layer)
+                        layers[:, slot, 3] = 1
+                    elif layer >= 0 and layer != loaded_uv:
                         root[:, :2] = emitter_uv(ids, layer)
                         loaded_uv = layer
                 else:
                     layer = mesh.vertex_colors.find(name)
                     if layer >= 0:
-                        root[:, 4:7] = vector_block(
+                        target = layers[:, slot] if packed else root[:, 4:8]
+                        target[:, :3] = vector_block(
                             (
                                 ps.mcol_on_emitter(
                                     md, particle=parent, particle_no=i, vcol_no=layer
@@ -598,10 +667,19 @@ def paths(o, ps, emitter_start):
                             ni,
                             3,
                         )
-                        root[:, 7] = 1
+                        target[:, 3] = 1
+                    elif project and begin == first:
+                        project.missing_channel(m, kind, name, None)
                     elif begin == first:
                         warnings.append([o.name, "missing strand color", name])
-        if root[0, 7]:
+        if packed:
+            for slot, (kind, _) in enumerate(mode):
+                if kind != "uv":
+                    rgb = layers[:, slot, :3]
+                    rgb[:] = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+            layers.tofile(extra)
+            stats["extra"] += ni * len(mode)
+        elif root[0, 7]:
             rgb = root[:, 4:7]
             rgb[:] = np.where(
                 rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4
@@ -633,8 +711,9 @@ def place(ids, matrix, o, rnd):
     # block of transforms in column-major order in flush().
     cols = np.array(matrix, dtype=np.float32, copy=True)[:3]
     mask = visibility(o)
+    placement = stats["placements"] + len(records) + 1 if project else 0
     for i in ids:
-        records.append((cols, (i, mask, rnd, 0)))
+        records.append((cols, (i, mask, rnd, placement)))
         if not assets[i]["stride"]:
             stats["expanded"] += assets[i]["count"]
     if len(records) > 16384:
@@ -654,9 +733,13 @@ def flush():
 
 def lamp(o, m):
     light = o.data
+    if project and project.portal(o):
+        return
     em = active(light.node_tree, "OUTPUT_LIGHT")
     rgb = np.array(light.color) * light.energy * 2**light.exposure
-    if em:
+    if project:
+        rgb, profile = project.lamp_power(o, em, rgb)
+    elif em:
         if em.type != "EMISSION" or em.inputs[1].is_linked:
             raise ValueError("linked light " + o.name)
         rgb *= np.array(color(em.inputs[0])) * em.inputs[1].default_value
@@ -672,15 +755,22 @@ def lamp(o, m):
     )
     if k == 0 and light.shape in ("DISK", "ELLIPSE"):
         k = 4
+    direction = axis.normalized()
+    mask = visibility(o)
     if max(rgb) > 0:
+        if project:
+            mask = project.record_light(o, mask, profile)
+            if light.type == "SPOT":
+                k = 5  # point source with explicit cone in x.xy
+                direction = project.spot_cone(light)
         controls["lights"].append([light.name_full, light.energy])
         lamps.append(
             [
                 [*m.translation, k],
-                [*axis.normalized(), x],
+                [*direction, x],
                 [*other.normalized(), y],
                 [*-m.col[2].xyz.normalized(), float(light.use_shadow)],
-                [*rgb.tolist(), visibility(o)],
+                [*rgb.tolist(), mask],
                 [
                     light.diffuse_factor,
                     light.specular_factor,
@@ -707,10 +797,14 @@ def camera(o):
     aperture = (
         0.0005 * c.lens / max(0.00001, dof.aperture_fstop) if dof.use_dof else 0.0
     )
-    bg = active(sc.world.node_tree, "OUTPUT_WORLD")
-    if bg.type != "BACKGROUND" or bg.inputs[1].is_linked:
-        raise ValueError("linked environment")
-    sky = np.asarray(color(bg.inputs[0])) * bg.inputs[1].default_value
+    if project:
+        bounds = np.array([min(x), min(y), max(x), max(y)], np.float32)
+        sky = project.background(sc.world, out, (np.array(m.to_3x3(), np.float32), bounds))
+    else:
+        bg = active(sc.world.node_tree, "OUTPUT_WORLD")
+        if bg.type != "BACKGROUND" or bg.inputs[1].is_linked:
+            raise ValueError("linked environment")
+        sky = np.asarray(color(bg.inputs[0])) * bg.inputs[1].default_value
     cy = sc.cycles
     return [
         [*m.translation, c.clip_start],
@@ -798,6 +892,8 @@ class Export(bpy.types.RenderEngine):
         try:
             assert dg.mode == "RENDER"
             parts["depsgraph"] = time.perf_counter() - opened
+            if project:
+                project.check_view(dg)
             cam = camera(dg.scene_eval.camera)
             if incremental:
                 update_snapshot(dg, cam)
@@ -820,6 +916,8 @@ class Export(bpy.types.RenderEngine):
             with packer as batch:
                 for i in dg.object_instances:
                     o = i.object
+                    if project:
+                        project.current_object = o.name_full
                     if i.show_particles:
                         emitter_start = stats["strands"]
                         for ps in o.particle_systems:
@@ -849,7 +947,9 @@ class Export(bpy.types.RenderEngine):
                             (i.random_id & 0xFFFFFFFF) / 4294967296.0,
                         )
                     elif o.type in ("VOLUME", "POINTCLOUD", "CURVES", "META"):
-                        raise ValueError(o.type)
+                        raise ValueError(f"{o.name_full}: unsupported {o.type} geometry")
+                    elif project:
+                        project.check_object(o)
                 flush()
                 strands.finish()
                 scene = {
@@ -867,6 +967,8 @@ class Export(bpy.types.RenderEngine):
                     "height": sc.render.resolution_y,
                     "atlas_bytes": sum(size * 16 for _, size in images.values()),
                 }
+                if project:
+                    project.finish(scene, dg, out)
                 (out / "controls.json").write_text(
                     json.dumps(controls, allow_nan=False)
                 )
@@ -899,6 +1001,8 @@ class Export(bpy.types.RenderEngine):
             self.end_result(self.begin_result(0, 0, 1, 1))
             complete = True
         except Exception:  # noqa: BLE001 - bpy swallows callback errors. Check completion below.
+            if project:
+                project.failure(out, sys.exc_info()[1])
             traceback.print_exc()
             print("failed", stats, flush=True)
 
@@ -966,7 +1070,10 @@ elif not restored:
         (out / "instances.bin").open("xb") as transforms,
         StrandWriter(roots, points, intercept, stats) as strands,
     ):
-        bpy.ops.render.render()
+        if project:
+            bpy.ops.render.render(layer=project.layer.name)
+        else:
+            bpy.ops.render.render()
 if (
     not complete
     or not (out / ("delta.json" if incremental else "native.json")).is_file()

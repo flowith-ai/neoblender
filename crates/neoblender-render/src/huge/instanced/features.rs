@@ -5,6 +5,7 @@ use serde_json::Value;
 
 #[derive(Default, Debug)]
 pub(super) struct Features {
+    pub(super) project: bool,
     pub(super) extended: bool,
     pub(super) emitter: bool,
     pub(super) queries: bool,
@@ -63,7 +64,8 @@ impl Features {
                     } else {
                         literal(&sockets[27])
                     };
-                    self.legacy_walk |= kind == 0 && mode.is_none_or(|x| x == 1.);
+                    self.legacy_walk |=
+                        kind == 0 && mode.is_none_or(|x| x == 1. || (self.project && (x == 2. || x == 3.)));
                     // Thin wall, sheen and iridescence require the full model.
                     if enabled(13) || enabled(21) || mode.is_none_or(|x| x == 4.) {
                         self.extended = true;
@@ -156,6 +158,12 @@ mod tests {
             let mut f = Features::default();
             f.observe(&m);
             assert_eq!(f.defines().contains("NB_LEGACY_WALK"), enabled);
+            let mut project = Features {
+                project: true,
+                ..Default::default()
+            };
+            project.observe(&m);
+            assert_eq!(project.legacy_walk, (1..=3).contains(&v));
         }
         let mut m = program();
         m["node_graph"]["ops"][3][2][0] = json!(1);
