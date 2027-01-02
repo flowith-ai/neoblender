@@ -55,6 +55,7 @@ def apply(scene, req, notes, post):
     (Path(req["out"]) / "shutter-camera").write_text(camera)
     post["shutter"] = plan
     post["frame"] = scene.frame_current
+    post["subframe"] = scene.frame_subframe
     notes.add(f"{camera} / Motion Blur: {len(plan)} shutter times, fast motion can show discrete steps")
     # Objects explicitly excluded from motion blur keep their frame transform.
     # A deforming mesh or an instancer may also need the original geometry.

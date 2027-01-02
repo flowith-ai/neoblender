@@ -38,7 +38,7 @@ def _signed(point):
     return result * np.float32(0.982)
 
 
-def noise(points, scale, detail, roughness, lacunarity, distortion, normalize):
+def noise(points, scale, detail, roughness, lacunarity, distortion, normalize, channel=None):
     """Evaluate constant controls in bounded vertex batches. Preserve fractional detail."""
     result = np.empty((len(points), 1), np.float32)
     detail = np.clip(detail, 0, 15)
@@ -46,6 +46,8 @@ def noise(points, scale, detail, roughness, lacunarity, distortion, normalize):
         p = np.asarray(points[start : start + 65536], np.float32) * np.float32(scale)
         if distortion:
             p += np.float32(distortion) * np.column_stack([_signed(p + _offset(i)) for i in range(3)])
+        if channel is not None:
+            p += _offset(channel)
         total = np.zeros(len(p), np.float32)
         weight, maximum = 1.0, 0.0
         for i in range(int(detail) + 1):

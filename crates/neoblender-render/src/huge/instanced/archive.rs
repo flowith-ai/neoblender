@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-type Pipes = BTreeMap<&'static str, Obj<dyn MTLComputePipelineState>>;
+pub(super) type Pipes = BTreeMap<&'static str, Obj<dyn MTLComputePipelineState>>;
 type Archive = Obj<dyn MTLBinaryArchive>;
 
 fn directory() -> Option<PathBuf> {

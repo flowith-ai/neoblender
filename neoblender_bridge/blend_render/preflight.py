@@ -14,9 +14,15 @@ def check_camera(camera):
             data.panorama_type == "FISHEYE_EQUIDISTANT",
             f"{camera.name_full}: unsupported PANO camera {data.panorama_type}",
         )
-        require(not data.shift_x and not data.shift_y, f"{camera.name_full}: shifted fisheye camera")
+        require(
+            not data.shift_x and not data.shift_y,
+            f"{camera.name_full}: shifted fisheye camera",
+        )
     else:
-        require(data.type in {"PERSP", "ORTHO"}, f"{camera.name_full}: unsupported {data.type} camera")
+        require(
+            data.type in {"PERSP", "ORTHO"},
+            f"{camera.name_full}: unsupported {data.type} camera",
+        )
 
 
 def check_file(job):
@@ -35,12 +41,16 @@ def check_file(job):
     enabled = [layer for layer in scene.view_layers if layer.use]
     name = job.get("layer")
     choices = [layer for layer in enabled if not name or layer.name == name]
+    if not choices and not name and not job.get("strict"):
+        return
     require(choices, f"select one enabled --layer from {[v.name for v in enabled]}")
     if job.get("frame") is None and not scene.timeline_markers:
         camera = scene.camera
+        if not camera and not job.get("strict"):
+            return
         require(camera, f"scene {scene.name}: no active camera")
         check_camera(camera)
-    if len(choices) == 1:
+    if len(choices) == 1 and job.get("strict"):
         world = getattr(choices[0], "world_override", None) or scene.world
         if world:
             try:
