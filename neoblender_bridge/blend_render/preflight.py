@@ -1,5 +1,6 @@
 """Cheap structural checks for large single-scene files, before viewport evaluation."""
 
+import sys
 from pathlib import Path
 
 import bpy
@@ -26,6 +27,11 @@ def check_camera(camera):
 
 
 def check_file(job):
+    # configure() checks the active camera, view layer and world before
+    # rendering. When background load is lazy, importing the entire scene
+    # as a separate library only duplicates that work.
+    if "--disable-depsgraph-on-file-load" in sys.argv:
+        return
     source = Path(job["blend"])
     if job.get("shutter_index") or job.get("still") or source.stat().st_size < 128 * 1024 * 1024:
         return

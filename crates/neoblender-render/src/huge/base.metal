@@ -37,10 +37,19 @@ constant uint TAB_RES = 16;
 #ifndef NB_COMPACT
 #define NB_COMPACT 0
 #endif
+#ifdef NB_NO_FIBER
+constant bool NB_HAS_FIBER=false;
+#else
+constant bool NB_HAS_FIBER=true;
+#endif
 #ifdef NB_INSTANCED
 constant bool FC_HAS_TEXTURE=true;
 constant bool FC_FIXED_LOBES=false;
+#ifdef NB_NO_TRANSMISSION
+constant bool FC_HAS_TRANSMISSION=false;
+#else
 constant bool FC_HAS_TRANSMISSION=true;
+#endif
 #else
 // Compile-time specialization constants: dead-strip transparent intersection_query and volume math when unused.
 constant bool FC_HAS_TRANSPARENT [[function_constant(0)]];
@@ -1375,7 +1384,7 @@ inline float3 beckmann_visible(float3 wi, float2 width, float2 u) {
 inline float4 eval_lobe(thread const Lobe &l, float3 wi, float3 wo, bool geo_trans, bool directional = false) {
     if (l.kind != K_DIFFUSE && l.kind <= K_GLASS && l.alpha == 0.f) return float4(0);
     float3 n = l.n;
-    if (l.kind == K_FIBER) {
+    if (NB_HAS_FIBER && l.kind == K_FIBER) {
         if (!NB_COMPACT && l.eta > 1.f) return fiber_eval(l,wi,wo);
 #ifndef NB_INSTANCED
         if ((l.eta < 0.f) != geo_trans) return float4(0);
@@ -1860,7 +1869,7 @@ inline bool sample_closure(thread const Ctx &ctx, thread const Closure &c, float
     if (u.y < prob) {
         wo = to_world(sample_cos_hemisphere(u.y / prob, u.z), t, b, l.n);
         label = L_GLOSSY;
-    } else if (l.kind == K_FIBER) {
+    } else if (NB_HAS_FIBER && l.kind == K_FIBER) {
 #ifdef NB_INSTANCED
         if(!NB_COMPACT && l.eta>1.f&&c.n>1u){
             // Draw a fiber mode conditioned on the selected closure.
@@ -2043,7 +2052,7 @@ inline bool sample_closure(thread const Ctx &ctx, thread const Closure &c, float
     // The chosen lobe samples its entire azimuthal distribution. If the
     // evaluation above excluded that draw, restore only its contribution
     // and its share of the mixture PDF. Other lobes keep their own support.
-    if (l.kind == K_FIBER && l.eta <= 1.f && !legacy_hair_support(l, wi, wo)) {
+    if (NB_HAS_FIBER && l.kind == K_FIBER && l.eta <= 1.f && !legacy_hair_support(l, wi, wo)) {
         float4 draw = legacy_hair_eval(l, wi, wo, true);
         e.xyz += draw.xyz;
         e.w += draw.w * l.sw / c.sw_sum;

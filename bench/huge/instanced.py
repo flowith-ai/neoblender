@@ -92,6 +92,8 @@ version = bpy.app.build_hash.decode()
 atlas = (
     WorkerAtlas(out, version, workers) if workers else AtlasWriter(out, version, base)
 )
+if project and not workers:
+    atlas.async_raw = atlas.async_pack = True
 parts = {"triangulate_ms": 0.0, "write_ms": 0.0, "tangents_ms": 0.0}
 batch = None
 
@@ -1270,6 +1272,8 @@ class Export(bpy.types.RenderEngine):
             self.end_result(self.begin_result(0, 0, 1, 1))
             complete = True
         except Exception:  # noqa: BLE001 - bpy swallows callback errors. Check completion below.
+            if project and atlas.pool:
+                atlas.pool.shutdown()
             if project:
                 project.failure(out, sys.exc_info()[1])
             traceback.print_exc()

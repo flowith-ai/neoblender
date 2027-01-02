@@ -224,21 +224,31 @@ mod project {
                 .unwrap_or(&self.0);
             #[cfg(not(windows))]
             let cwd = &self.0;
-            cmd.args([
-                "-b",
-                "--factory-startup",
-                "--disable-autoexec",
-                "-t",
-                "3",
-                "--python-exit-code",
-                "1",
-                "-P",
-            ])
-            .arg(self.0.join(script))
-            .arg("--")
-            .arg(job.to_string())
-            .env("NB_PACK_IMAGES", "1")
-            .current_dir(cwd);
+            // Use the same large-project boundary as check_file. Loading
+            // lazily lets configure() reject unsupported cameras and layers
+            // before evaluation without first importing a second scene.
+            let large = job["blend"]
+                .as_str()
+                .and_then(|p| fs::metadata(p).ok())
+                .is_some_and(|m| m.len() >= 128 << 20);
+            cmd.args(["-b", "--factory-startup", "--disable-autoexec"]);
+            if large && script == "instanced.py" && job["strict"] != true {
+                cmd.arg("--disable-depsgraph-on-file-load");
+            }
+            // Extra workers help procedural evaluation. Keep the original
+            // budget for heavy snapshots and their compositor, where more
+            // workers can change stroke ordering and increase peak memory.
+            let threads = if large || script == "finish.py" {
+                3
+            } else {
+                std::thread::available_parallelism().map_or(3, |n| n.get().min(10))
+            };
+            cmd.args(["-t", &threads.to_string(), "--python-exit-code", "1", "-P"])
+                .arg(self.0.join(script))
+                .arg("--")
+                .arg(job.to_string())
+                .env("NB_PACK_IMAGES", "1")
+                .current_dir(cwd);
             cmd
         }
 

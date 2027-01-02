@@ -2,11 +2,15 @@
 //! Absolute pixel addresses and sample lanes are unchanged by partitioning.
 
 pub(super) fn project_paths(wave: bool, shadow_vm: bool, dense: bool) -> u32 {
+    // A serial path has no continuation buffers. Small strips leave
+    // nearly all lanes idle while the slowest transparency stack drains.
+    // The feedback controller starts at 16K and can grow to 32K on
+    // ordinary scenes. The independent dense grid check also caps waves.
     match (wave, shadow_vm, dense) {
-        (true, false, _) => 1 << 15,
-        (false, false, _) => 1 << 14,
-        (_, true, true) => 1 << 12,
-        (_, true, false) => 1 << 13,
+        (true, true, true) => 1 << 12,
+        (true, true, false) => 1 << 13,
+        (_, _, true) => 1 << 14,
+        (_, _, false) => 1 << 15,
     }
 }
 
@@ -48,13 +52,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn costly_shadow_crossings_keep_the_smaller_budget() {
-        assert_eq!(project_paths(true, false, false), 32768);
-        assert_eq!(project_paths(false, false, true), 16384);
-        for wave in [true, false] {
-            assert_eq!(project_paths(wave, true, true), 4096);
-            assert_eq!(project_paths(wave, true, false), 8192);
+    fn serial_shadow_bands_fit_the_grid_and_wave_queues_retain_their_bounds() {
+        for vm in [true, false] {
+            assert_eq!(project_paths(false, vm, false), 32768);
+            assert_eq!(project_paths(false, vm, true), 16384);
         }
+        assert_eq!(project_paths(true, true, true), 4096);
+        assert_eq!(project_paths(true, true, false), 8192);
+        assert_eq!(project_paths(true, false, true), 16384);
+        assert_eq!(project_paths(true, false, false), 32768);
     }
 
     #[test]

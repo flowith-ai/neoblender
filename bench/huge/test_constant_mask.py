@@ -66,6 +66,45 @@ class ConstantMask(unittest.TestCase):
 
 
 class BackgroundBuffers(unittest.TestCase):
+    def test_pack_private_pixels_and_preserve_byte_rounding(self):
+        from export_cache import rgba8
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            atlas = AtlasWriter(path, "1")
+            atlas.async_pack = True
+            values = np.linspace(-0.1, 1.1, 256 * 256 * 4, dtype=np.float32)
+            im = NS(
+                as_pointer=lambda: 1, source="GENERATED", size=(256, 256),
+                alpha_mode="STRAIGHT", is_float=False,
+                pixels=NS(foreach_get=lambda a: np.copyto(a, values)),
+            )
+            atlas.layout(im)
+            expected = rgba8(values.copy(), "sRGB", "STRAIGHT").tobytes()
+            for i in range(4):
+                atlas.store(im, "sRGB", 256, 256, True, 16384, i)
+                self.assertLessEqual(len(atlas.tasks), 2)
+            values.fill(0)
+            self.assertEqual(atlas.finish()["written"], 4 * len(expected))
+            for i in range(4):
+                self.assertEqual((path / f"node{i}.rgba").read_bytes(), expected)
+
+    def test_failed_pack_is_joined_before_publication(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            atlas = AtlasWriter(path, "1")
+            atlas.async_pack = True
+            im = NS(
+                as_pointer=lambda: 1, source="GENERATED", size=(256, 256),
+                alpha_mode="NONE", is_float=False,
+                pixels=NS(foreach_get=lambda a: a.fill(np.nan)),
+            )
+            atlas.layout(im)
+            atlas.store(im, "Raw", 256, 256, True, 16384, 0)
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                atlas.finish()
+            self.assertFalse((path / "images.json").exists())
+
     def test_rna_is_copied_and_ready_waits_for_write(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td)

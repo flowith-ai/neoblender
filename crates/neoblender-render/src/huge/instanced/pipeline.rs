@@ -189,6 +189,11 @@ impl Generator<'_> {
             debug
         };
         let debug = format!("{debug}#define NB_NODE_QUERIES {}\n", u8::from(features.queries));
+        let debug = if features.prune() && layouts.opcodes != 0 {
+            format!("{debug}#define NB_PROJECT_OPS 0x{:x}ULL\n", layouts.opcodes)
+        } else {
+            debug
+        };
         let reference = crate::pathtracer::physics_reference();
         let unclamped = crate::pathtracer::physics_unclamped();
         let debug = format!("{debug}#define NB_LAYER_BASE {layer_offset}u\n");

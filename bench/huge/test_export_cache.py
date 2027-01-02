@@ -140,6 +140,13 @@ class Atlas(unittest.TestCase):
                 output.read_bytes(), (expected.astype("u1") * 255).tobytes()
             )
 
+    def test_premultiplication_matches_rgb_broadcast_across_tiles(self):
+        rgba = np.random.default_rng(8).uniform(-0.25, 1.25, (65540, 4)).astype("f4")
+        expected = rgba.copy()
+        expected[:, :3] *= expected[:, 3:]
+        expected = np.rint(np.clip(expected, 0, 1) * 255).astype("u1")
+        np.testing.assert_array_equal(rgba8(rgba, "sRGB", "STRAIGHT"), expected)
+
     def test_padding_and_invalid_channels(self):
         self.assertEqual(
             rgba8(np.ones((5, 4), np.float32), "Raw", "NONE").shape, (8, 4)

@@ -20,6 +20,11 @@ pub(super) struct Features {
     pub(super) mixed_profiles: bool,
     pub(super) beckmann: bool,
     pub(super) lobes: usize,
+    pub(super) preserve_program: bool,
+    pub(super) fiber: bool,
+    pub(super) transmission: bool,
+    pub(super) coat: bool,
+    pub(super) metal: bool,
 }
 
 impl Features {
@@ -29,6 +34,11 @@ impl Features {
         let graph = &material["node_graph"];
         if graph["version"] != 2 {
             self.extended = true;
+            // Older layouts lack the full socket table.
+            self.fiber = true;
+            self.transmission = true;
+            self.coat = true;
+            self.metal = true;
             return;
         }
         let ops = graph["ops"].as_array().unwrap();
@@ -51,6 +61,12 @@ impl Features {
             let sockets = &leaf[2];
             let enabled = |i: usize| literal(&sockets[i]) != Some(0.);
             let kind = leaf[0].as_u64().unwrap();
+            self.fiber |= matches!(kind, 14 | 15);
+            if matches!(kind, 0 | 2..=4) {
+                self.transmission |= matches!(kind, 3 | 4) || enabled(6);
+                self.coat |= enabled(8);
+                self.metal |= kind == 2 || enabled(5);
+            }
             if self.project && matches!(kind, 0 | 1) && enabled(27) {
                 // Even a single scattering profile needs its own frame
                 // if the next leaf can replace normal, roughness or IOR.
@@ -108,9 +124,26 @@ impl Features {
         }
     }
 
+    pub(super) fn prune(&self) -> bool {
+        self.project && !self.preserve_program
+    }
+
     pub(super) fn defines(&self) -> String {
+        let mut excludes = String::new();
+        if self.prune() {
+            for (used, name) in [
+                (self.fiber, "FIBER"),
+                (self.transmission, "TRANSMISSION"),
+                (self.coat, "COAT"),
+                (self.metal, "METAL"),
+            ] {
+                if !used {
+                    excludes.push_str(&format!("#define NB_NO_{name} 1\n"));
+                }
+            }
+        }
         format!(
-            "{}{}{}{}#define NB_BUMP_FOOTPRINT {}\n#define NB_COMPACT {}\n#define NB_LOBES {}\n",
+            "{excludes}{}{}{}{}#define NB_BUMP_FOOTPRINT {}\n#define NB_COMPACT {}\n#define NB_LOBES {}\n",
             if self.mixed_profiles {
                 "#define NB_MIXED_PROFILES 1\n"
             } else {
@@ -153,6 +186,36 @@ mod tests {
         f.observe(&m);
         f.observe(&program());
         assert!(f.defines().contains("#define NB_BECKMANN 1"));
+    }
+
+    #[test]
+    fn only_project_constants_can_rule_out_closures() {
+        let mut f = Features::default();
+        let mut m = program();
+        m["node_graph"]["leaves"].as_array_mut().unwrap().truncate(1);
+        m["node_graph"]["leaves"][0][2][27] = json!(0);
+        f.observe(&m);
+        assert!(!f.defines().contains("NB_NO_"));
+        f.project = true;
+        assert_eq!(f.defines().matches("NB_NO_").count(), 4);
+        f.preserve_program = true;
+        assert!(!f.prune() && !f.defines().contains("NB_NO_"));
+        f.preserve_program = false;
+        for slot in [5, 6, 8] {
+            m["node_graph"]["leaves"][0][2][slot] = json!(1);
+        }
+        f.observe(&m);
+        assert_eq!(f.defines().matches("NB_NO_").count(), 1);
+        assert!(f.defines().contains("NB_NO_FIBER"));
+        f.observe(&program());
+        assert!(!f.defines().contains("NB_NO_"));
+        for kind in [2, 3, 4] {
+            let mut f = Features::default();
+            m["node_graph"]["leaves"][0] = json!([kind, 0, vec![0; 28]]);
+            f.observe(&m);
+            assert_eq!(f.transmission, kind != 2);
+            assert_eq!(f.metal, kind == 2);
+        }
     }
 
     #[test]
