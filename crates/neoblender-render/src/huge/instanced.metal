@@ -419,10 +419,17 @@ __attribute__((always_inline)) inline device const float4 *medium_eval(
 }
 #endif
 #if NB_SCATTERING
+#if defined(NB_SPOT_CONES) && defined(NB_PROJECT_CAPTURE)
+#define NB_VOLUME_SPOTS 1
+#endif
 struct MediumSpan{
     float3 T,weight;
 #ifdef NB_PROJECT_CAPTURE
     float3 emitted;
+#endif
+#if NB_VOLUME_SPOTS
+    float3 spotScatter;
+    float spotG;
 #endif
     float t,g;
 };
@@ -432,7 +439,7 @@ struct MediumSpan{
 // Keep the free-flight sample and its weight in the same inline path.
 // With noinline, identical Junk Shop replays diverged inside the fog on M5 Max.
 __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneBuffers &b,uint id,
-       float3 origin,float3 dir,float dist,float target,uint flags=2u){
+       float3 origin,float3 dir,float dist,float target,uint flags=2u,float spotT=-1.f){
     MediumSpan result={};result.T=1;
     ProjectPlacement place=b.places[id];
     ProjectMesh shell=b.mesh[uint(place.mesh)];
@@ -468,6 +475,16 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
             float3 length=select((1.f-exp(-tau))/max(loss,1.e-20f),step*(1.f-.5f*tau),tau<.001f);
             float3 source=regs[uint(leaf[6].w)].xyz*regs[uint(leaf[7].x)].x*regs[uint(leaf[1].x)].x;
             result.emitted+=exp(-depth)*max(source,0.f)*length;
+        }
+#endif
+#if NB_VOLUME_SPOTS
+        // Evaluate the independent direct-light proposal on the *same*
+        // piecewise-constant medium as the free-flight estimator.
+        float at=spotT-float(i)*step;
+        if(at>=0.f && at<step && uint(leaf[0].x)!=11u){
+            float3 scatter=max(0.f,regs[uint(leaf[1].y)].xyz)*max(0.f,regs[uint(leaf[1].w)].x);
+            result.spotScatter=scatter*exp(-depth-loss*at);
+            result.spotG=clamp(regs[uint(leaf[2].x)].x,-.999f,.999f);
         }
 #endif
         float sigma=maxc(loss);
@@ -642,6 +659,40 @@ inline uint lamp_kind(constant LampData &l){
     return uint(l.center.w);
 #endif
 }
+#if NB_VOLUME_SPOTS
+struct SpotDraw{float t,invPdf;int id;float2 disk;};
+// A narrow cone intersects only a small fraction of a long fog segment.
+// Pick a spot uniformly, then sample a truncated Cauchy distribution about
+// the camera ray's closest approach to its axis. Its support is the entire
+// segment, including the penumbra of a finite-radius lamp.
+inline SpotDraw volume_spot(thread const SceneBuffers &b,uint count,ray r,float dist,float4 u){
+    SpotDraw v={};
+    uint spots=0;
+    for(uint i=0;i<count;i++)spots+=uint(lamp_kind(b.lights[i])==5u);
+    if(!spots)return v;
+    uint pick=min(uint(u.x*float(spots)),spots-1);
+    for(uint i=0;i<count;i++){
+        constant LampData &l=b.lights[i];
+        if(lamp_kind(l)!=5u || pick-- != 0u)continue;
+        float3 axis=l.z.xyz,delta=r.origin-l.center.xyz;
+        float3 across=r.direction-axis*dot(r.direction,axis);
+        float denom=max(dot(across,across),1.e-8f);
+        float center=clamp(-dot(across,delta)/denom,0.f,dist);
+        float height=abs(dot(delta+r.direction*center,axis));
+        float slope=sqrt(max(0.f,1.f-l.x.x*l.x.x))/max(l.x.x,.001f);
+        // For a uniform chord the minimum-variance Cauchy scale is
+        // its RMS distance from the centre (half-length / sqrt(3)).
+        float width=clamp((height*slope+l.x.w)*rsqrt(3.f*denom),dist*1.e-5f,dist);
+        float lo=atan(-center/width),hi=atan((dist-center)/width);
+        float x=tan(mix(lo,hi,u.y));
+        v.t=clamp(center+width*x,0.f,dist);
+        v.invPdf=float(spots)*(hi-lo)*width*(1.f+x*x);
+        v.id=int(i);v.disk=u.zw;
+        break;
+    }
+    return v;
+}
+#endif
 // New project captures pack spot cutoff and blend in the unused point
 // axes. Use the identical angular weight on direct draws and lamp hits.
 inline bool point_lamp(uint kind){
@@ -1001,7 +1052,7 @@ inline bool lamp_next(float2 mass,float x,float2 upper,float budget){
     float low=fma(-upper.x,budget,edge);
     return high>=fma(upper.y,budget,-fma(mass.y,x,low));
 }
-__attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBuffers &b,uint count,float3 p,float3 u,bool spatialMis=false,uint receiver=0u,bool surface=true,float skyColumn=-1.f,uint bounce=0u,bool temper=false,uint excluded=0u){
+__attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBuffers &b,uint count,float3 p,float3 u,bool spatialMis=false,uint receiver=0u,bool surface=true,float skyColumn=-1.f,uint bounce=0u,bool temper=false,uint excluded=0u,int spot=-1){
     SampledLamp v={};
 #ifdef NB_FIXED_LAMP_COUNT
     count=NB_FIXED_LAMP_COUNT;
@@ -1009,7 +1060,7 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
     float2 mass=float2(0.f);
     uint last=count;
     for(uint i=0;i<count;i++){
-        float a=draw_importance(b.lights[i],p,receiver,temper);
+        float a=spot>=0?float(i==uint(spot)):draw_importance(b.lights[i],p,receiver,temper);
         if(a>0.f)last=i;
         mass=lamp_add(mass,a);
     }
@@ -1052,7 +1103,7 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
 #endif
     for(uint i=0;i<count;i++){
         constant LampData &l=b.lights[i];
-        float a=draw_importance(l,p,receiver,temper);
+        float a=spot>=0?float(i==uint(spot)):draw_importance(l,p,receiver,temper);
         if(a<=0.f)continue;
         // Half-open intervals: a draw exactly on the edge belongs to
         // the next lamp. Any residual rounding at the
@@ -1060,6 +1111,11 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
         upper=lamp_add(upper,a);
         if(i!=last && lamp_next(mass,u.x,upper,budget))continue;
         uint kind=lamp_kind(l);
+#if NB_VOLUME_SPOTS
+        // Keep the original probabilities of non-spot lights. A spot on
+        // the camera segment has its own distance and light proposal.
+        if(spot==-2 && kind==5u)return v;
+#endif
 #ifdef NB_LAMP_POLICY
         // Cycles tests the bounce limit after the light draw. Rejecting
         // here leaves selection probabilities of all other lamps intact.
@@ -2762,13 +2818,40 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #else
             float target=!terminal&&scatters<=volume_limit?-log(max(1.e-8f,1.f-random_f(seed))):INFINITY;
 #endif
+            int ordinary=-1;
+#if NB_VOLUME_SPOTS
+            SpotDraw beam={};
+            if(!terminal && scatters<=volume_limit && (info.flags&1u) && h.distance>0.f && isfinite(h.distance)){
+                Sampler s=stream;
+                s.pixel_seed^=0xa2d45123u;
+                s.group=step;
+                beam=volume_spot(b,batch.lights,r,h.distance,next4(s,net));
+                if(beam.invPdf>0.f)ordinary=-2;
+            }
+            auto span=medium_span(b,medium,r.origin,r.direction,h.distance,target,info.flags,
+                                  ordinary==-2?beam.t:-1.f);
+            if(ordinary==-2 && maxc(span.spotScatter)>0.f){
+                float3 p=r.origin+beam.t*r.direction;
+                SampledLamp lamp=draw_lamp(b,batch.lights,p,float3(.5f,beam.disk),false,0u,false,-1.f,
+                                           info.depth.x,false,excluded_lights(b,medium),beam.id);
+                if((lamp.mask&32u)&&maxc(lamp.le)>0.f){
+                    float g=span.spotG;
+                    float den=max(1.e-7f,1.f+g*g-2.f*g*dot(r.direction,lamp.dir));
+                    float phase=.25f*INV_PI_F*(1.f-g*g)/(den*sqrt(den));
+                    ray shadow(p,lamp.dir,0.f,lamp.dist*.99995f);
+                    float3 vis=lamp.shadow?transmit_scene(as,b,shadow,window,medium,info.transparent):float3(1);
+                    L+=clipped(tp*span.spotScatter*lamp.le*vis*phase*beam.invPdf,direct_limit(limit,lamp));
+                }
+            }
+#else
             auto span=medium_span(b,medium,r.origin,r.direction,h.distance,target,info.flags);
+#endif
 #ifdef NB_PROJECT_CAPTURE
             L+=clipped(tp*span.emitted,hitLimit);
 #endif
             if(maxc(span.weight)>0.f){
                 float3 p=r.origin+span.t*r.direction;
-                SampledLamp lamp=draw_lamp(b,batch.lights,p,next4(stream,net).xyz,false,0u,false,-1.f,info.depth.x,false,excluded_lights(b,medium));
+                SampledLamp lamp=draw_lamp(b,batch.lights,p,next4(stream,net).xyz,false,0u,false,-1.f,info.depth.x,false,excluded_lights(b,medium),ordinary);
                 if((lamp.mask&32u)&&maxc(lamp.le)>0.f){
                     float g=span.g;
                     float den=max(1.e-7f,1.f+g*g-2.f*g*dot(r.direction,lamp.dir));
