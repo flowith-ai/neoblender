@@ -414,8 +414,9 @@ mod project {
                 // and draining both logs before removing the scratch folder.
                 let _ = child.wait_with_output();
             }
-            // On Windows a child can finish with its working directory
-            // still held open briefly (notably after a Python exception).
+            drop(self.2.take()); // join the export verifier before removing its scratch
+                                 // On Windows a child can finish with its working directory
+                                 // still held open briefly (notably after a Python exception).
             let mut attempts = 0;
             loop {
                 match fs::remove_dir_all(&self.0) {
@@ -490,6 +491,9 @@ mod project {
         }
         if scratch.1.is_some() {
             details["retained_writer"] = json!(true);
+        }
+        if let Some(ticket) = &mut scratch.2 {
+            ticket.begin(&scratch.0);
         }
         Ok((scratch, details))
     }

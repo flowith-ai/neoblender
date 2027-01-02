@@ -314,7 +314,13 @@ fn key_for(job: &Value, exe: &Path, app: &Path) -> io::Result<String> {
     Ok(hex(&digest(&bytes)))
 }
 
+enum Staged {
+    Ready(Manifest),
+    Skipped(String),
+}
+
 pub(super) struct Ticket {
+    worker: Option<std::thread::JoinHandle<io::Result<Staged>>>,
     store: Store,
     key: String,
     input: PathBuf,
@@ -324,6 +330,14 @@ pub(super) struct Ticket {
     post: Option<(String, String)>,
     bytes: u64,
     status: String,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl Ticket {
@@ -349,6 +363,7 @@ impl Ticket {
             hit: false,
             post: None,
             bytes: 0,
+            worker: None,
             status: "miss".into(),
         })
     }
@@ -413,25 +428,42 @@ impl Ticket {
         Ok(())
     }
 
-    fn publish(&mut self, scratch: &Path, film: Option<&str>) -> io::Result<()> {
+    /// Only sealed, read-only export streams are consumed during tracing.
+    /// The worker never publishes. Drop fences it on all failure paths.
+    pub(super) fn begin(&mut self, scratch: &Path) {
+        if self.hit || self.worker.is_some() {
+            return;
+        }
+        let scratch = scratch.to_owned();
+        let (key, input, blender) = (self.key.clone(), self.input.clone(), self.blender.clone());
+        let (start, limit) = (self.start, self.store.limit);
+        self.worker = std::thread::Builder::new()
+            .name("export-check".into())
+            .spawn(move || Self::stage(&scratch, key, &input, &blender, start, limit))
+            .ok();
+    }
+
+    fn stage(
+        scratch: &Path,
+        key: String,
+        input: &Path,
+        executable: &Path,
+        started: SystemTime,
+        limit: u64,
+    ) -> io::Result<Staged> {
         let inputs: Value = serde_json::from_slice(&fs::read(scratch.join("inputs.json"))?)?;
         if let Some(reason) = inputs["reason"].as_str() {
-            self.status = reason.to_owned();
-            return Ok(());
+            return Ok(Staged::Skipped(reason.to_owned()));
         }
         let inputs: Inputs = serde_json::from_value(inputs)?;
         ensure(
-            inputs.binary.canonicalize()? == self.blender.canonicalize()?
+            inputs.binary.canonicalize()? == executable.canonicalize()?
                 && inputs.version.starts_with(&[5, 3])
-                && inputs.files.contains_key(&self.input),
+                && inputs.files.contains_key(input),
         )?;
         let mut sources = BTreeMap::new();
         let mut buf = vec![0; CHUNK];
-        let start = self
-            .start
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
+        let start = started.duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
         for (p, (target, size, mtime, _ctime)) in inputs.files {
             let s = stamp(&p, &mut buf)?;
             ensure(
@@ -448,9 +480,9 @@ impl Ticket {
             }
             sources.insert(p, s);
         }
-        let blender = stamp(&self.blender, &mut buf)?;
+        let blender = stamp(executable, &mut buf)?;
         ensure(u128::from(blender.id.modified) < start)?;
-        sources.insert(self.blender.clone(), blender);
+        sources.insert(executable.to_owned(), blender);
         // Stage inside the render scratch. Its existing interrupt guard
         // also owns this unpublished cache on cancellation.
         let pending = scratch.join(".snapshot");
@@ -472,36 +504,52 @@ impl Ticket {
                 continue;
             }
             size = size.saturating_add(plain(&item.path())?);
-            if size > self.store.limit {
-                self.status = "over limit".into();
-                return Ok(());
+            if size > limit {
+                return Ok(Staged::Skipped("over limit".into()));
             }
             let dst = pending.join(&name);
             fs::copy(item.path(), &dst)?;
             streams.insert(name, content(&dst, &mut buf)?);
         }
-        let post = if let Some(film) = film {
-            let target = pending.join("post.png");
-            fs::copy(scratch.join("result.png"), &target)?;
-            Some((film.to_owned(), content(&target, &mut buf)?))
-        } else {
-            None
-        };
-        for (p, s) in &sources {
-            ensure(identity(p)? == s.id)?;
-        }
-        for p in &inputs.missing {
-            ensure(p.is_absolute() && !p.try_exists()?)?;
-        }
-        let m = Manifest {
-            missing: inputs.missing,
-            key: self.key.clone(),
+        Ok(Staged::Ready(Manifest {
+            key,
             version: inputs.version,
             build: inputs.build,
             sources,
+            missing: inputs.missing,
             streams,
-            post,
+            post: None,
+        }))
+    }
+
+    fn publish(&mut self, scratch: &Path, film: Option<&str>) -> io::Result<()> {
+        let mut m = match self
+            .worker
+            .take()
+            .ok_or(io::ErrorKind::Other)?
+            .join()
+            .map_err(|_| io::ErrorKind::Other)??
+        {
+            Staged::Skipped(reason) => {
+                self.status = reason;
+                return Ok(());
+            }
+            Staged::Ready(m) => m,
         };
+        let pending = scratch.join(".snapshot");
+        m.post = if let Some(film) = film {
+            let target = pending.join("post.png");
+            fs::copy(scratch.join("result.png"), &target)?;
+            Some((film.to_owned(), content(&target, &mut vec![0; CHUNK])?))
+        } else {
+            None
+        };
+        for (p, s) in &m.sources {
+            ensure(identity(p)? == s.id)?;
+        }
+        for p in &m.missing {
+            ensure(p.is_absolute() && !p.try_exists()?)?;
+        }
         let bytes = serde_json::to_vec(&m)?;
         ensure(bytes.len() <= MAX_MANIFEST as usize)?;
         fs::write(pending.join("manifest.sha256"), hex(&digest(&bytes)))?;
@@ -597,6 +645,7 @@ mod tests {
                 hit: false,
                 post: None,
                 bytes: 0,
+                worker: None,
                 status: String::new(),
             }
         }
@@ -631,6 +680,7 @@ mod tests {
             ] {
                 fs::write(src.join(name), name).unwrap();
             }
+            t.begin(&src);
             let film = film_key([(&t, src.as_path())].into_iter()).unwrap();
             assert_eq!(t.finish(&src, true, Some(&film))["status"], "stored");
             film
