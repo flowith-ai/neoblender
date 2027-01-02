@@ -2,6 +2,9 @@
 //! restored into a new private scratch directory and traced normally.
 //! Never execute code, read arbitrary file names or restore renderer state
 //! from an entry. Failure to verify an input always falls back to Blender.
+#[path = "snapshot_space.rs"]
+mod space;
+
 use crate::fetch::sha256::{hex, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -252,6 +255,10 @@ impl Store {
     // The write lock covers restore, eviction and the atomic rename, never
     // mesh evaluation or tracing. A contended cache can simply be bypassed.
     fn trim(&self, incoming: u64) -> io::Result<()> {
+        self.trim_for(incoming, space::available(&self.root)?)
+    }
+
+    fn trim_for(&self, incoming: u64, available: u64) -> io::Result<()> {
         ensure(incoming <= self.limit)?;
         let mut entries = Vec::new();
         let mut used = incoming;
@@ -272,15 +279,19 @@ impl Store {
             used = used.checked_add(size).ok_or(io::ErrorKind::InvalidData)?;
             entries.push((path.join("format").metadata()?.modified()?, size, path));
         }
+        // Incoming data has already been staged on this filesystem.
+        let limit = space::ceiling(available, used, self.limit);
+        // A single oversized export must not evict every smaller project.
+        ensure(incoming <= limit)?;
         entries.sort_unstable();
         for (_, size, path) in entries {
-            if used <= self.limit {
+            if used <= limit {
                 break;
             }
             fs::remove_dir_all(path)?;
             used -= size;
         }
-        Ok(())
+        ensure(available > space::RESERVE && used <= limit)
     }
 }
 
@@ -376,7 +387,13 @@ impl Ticket {
     // the whole scratch directory before asking Blender for a new export.
     pub(super) fn restore(&mut self, scratch: &Path) -> io::Result<()> {
         let _lock = self.store.lock()?;
-        self.store.trim(0)?;
+        let available = space::available(&self.store.root)?;
+        if available <= space::RESERVE {
+            self.status = "low disk space".into();
+            let _ = self.store.trim_for(0, available);
+            return Ok(());
+        }
+        self.store.trim_for(0, available)?;
         let entry = self.entry();
         if !owned(&entry) {
             return Ok(());
@@ -431,15 +448,16 @@ impl Ticket {
     /// Only sealed, read-only export streams are consumed during tracing.
     /// The worker never publishes. Drop fences it on all failure paths.
     pub(super) fn begin(&mut self, scratch: &Path) {
-        if self.hit || self.worker.is_some() {
+        if self.hit || self.worker.is_some() || self.status == "low disk space" {
             return;
         }
         let scratch = scratch.to_owned();
         let (key, input, blender) = (self.key.clone(), self.input.clone(), self.blender.clone());
         let (start, limit) = (self.start, self.store.limit);
+        let root = self.store.root.clone();
         self.worker = std::thread::Builder::new()
             .name("export-check".into())
-            .spawn(move || Self::stage(&scratch, key, &input, &blender, start, limit))
+            .spawn(move || Self::stage(&scratch, key, &input, &blender, start, limit, &root))
             .ok();
     }
 
@@ -450,8 +468,12 @@ impl Ticket {
         executable: &Path,
         started: SystemTime,
         limit: u64,
+        root: &Path,
     ) -> io::Result<Staged> {
         let inputs: Value = serde_json::from_slice(&fs::read(scratch.join("inputs.json"))?)?;
+        if !space::can_stage(space::available(root)?, MAX_MANIFEST) {
+            return Ok(Staged::Skipped("low disk space".into()));
+        }
         if let Some(reason) = inputs["reason"].as_str() {
             return Ok(Staged::Skipped(reason.to_owned()));
         }
@@ -494,6 +516,7 @@ impl Ticket {
         }
         builder.create(&pending)?;
         let mut streams = BTreeMap::new();
+        let mut plan = Vec::new();
         let mut size = 0u64;
         for item in fs::read_dir(scratch)? {
             let item = item?;
@@ -507,8 +530,16 @@ impl Ticket {
             if size > limit {
                 return Ok(Staged::Skipped("over limit".into()));
             }
+            plan.push((name, item.path()));
+        }
+        for (name, path) in plan {
+            // Scratch can be on a different volume. Check again between
+            // copies because a renderer or another app may still be writing.
+            if !space::can_stage(space::available(scratch)?, size.saturating_add(MAX_MANIFEST)) {
+                return Ok(Staged::Skipped("low disk space".into()));
+            }
             let dst = pending.join(&name);
-            fs::copy(item.path(), &dst)?;
+            size = size.saturating_sub(fs::copy(path, &dst)?);
             streams.insert(name, content(&dst, &mut buf)?);
         }
         Ok(Staged::Ready(Manifest {
@@ -537,6 +568,15 @@ impl Ticket {
             Staged::Ready(m) => m,
         };
         let pending = scratch.join(".snapshot");
+        let output = if film.is_some() {
+            plain(&scratch.join("result.png"))?
+        } else {
+            0
+        };
+        if !space::can_stage(space::available(scratch)?, output.saturating_add(MAX_MANIFEST)) {
+            self.status = "low disk space".into();
+            return Ok(());
+        }
         m.post = if let Some(film) = film {
             let target = pending.join("post.png");
             fs::copy(scratch.join("result.png"), &target)?;
@@ -562,10 +602,18 @@ impl Ticket {
         }
         let _lock = self.store.lock()?;
         let target = self.entry();
+        let free = space::available(&self.store.root)?;
+        if free <= space::RESERVE {
+            self.status = "low disk space".into();
+            return Ok(());
+        }
         if owned(&target) {
             fs::remove_dir_all(&target)?;
         }
-        self.store.trim(size)?;
+        if self.store.trim_for(size, free).is_err() {
+            self.status = "cache budget unavailable".into();
+            return Ok(());
+        }
         fs::rename(pending, target)?;
         self.bytes = size;
         self.status = "stored".into();
@@ -573,11 +621,16 @@ impl Ticket {
     }
 
     pub(super) fn finish(&mut self, scratch: &Path, complete: bool, film: Option<&str>) -> Value {
-        if !self.hit {
+        if !self.hit && self.status != "low disk space" {
             if !complete {
                 self.status = "incomplete evaluation".into();
             } else if self.publish(scratch, film).is_err() {
                 self.status = "unverified or unavailable".into();
+            }
+        }
+        if self.status == "low disk space" {
+            if let Ok(_lock) = self.store.lock() {
+                let _ = self.store.trim(0);
             }
         }
         json!({"status":self.status,"hit":self.hit,"bytes":self.bytes,"limit_bytes":self.store.limit})
@@ -680,6 +733,7 @@ mod tests {
             ] {
                 fs::write(src.join(name), name).unwrap();
             }
+            t.restore(&src).unwrap();
             t.begin(&src);
             let film = film_key([(&t, src.as_path())].into_iter()).unwrap();
             assert_eq!(t.finish(&src, true, Some(&film))["status"], "stored");
@@ -772,6 +826,36 @@ mod tests {
             assert_ne!(base, key(changed));
         }
     }
+    #[test]
+    fn low_space_declines_staging_and_reclaims_only_old_owned_data() {
+        let fx = Fixture::new();
+        let ticket = fx.ticket();
+        let store = &ticket.store;
+        let _lock = store.lock().unwrap();
+        let old = store.root.join("a".repeat(64));
+        let new = store.root.join("b".repeat(64));
+        let other = store.root.join("c".repeat(64));
+        for path in [&old, &new, &other] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("format"), OWNER).unwrap();
+        }
+        fs::write(other.join("keep"), b"unrelated").unwrap();
+        File::options()
+            .write(true)
+            .open(old.join("format"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        assert!(!space::can_stage(space::RESERVE + 1023, 1024));
+        assert!(space::can_stage(space::RESERVE + 1024, 1024));
+        assert!(store.trim_for(store.limit, space::RESERVE + 100).is_err());
+        assert!(old.exists() && new.exists());
+        assert!(store.trim_for(0, space::RESERVE).is_err());
+        assert!(!old.exists() && new.exists() && other.join("keep").exists());
+        assert!(store.trim_for(0, 1).is_err());
+        assert!(!new.exists() && other.join("keep").exists());
+    }
+
     #[test]
     fn least_recently_used_entries_alone_are_evicted() {
         let fx = Fixture::new();
