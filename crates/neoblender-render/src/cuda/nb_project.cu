@@ -559,7 +559,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         Aov aux;
         aov_clear(aux);
         Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, 0.f, false, aux, s.metal, f3(0.f),
-                                   false, f3(1.f));
+                                   false, f3(1.f), s.coat_normal, s.spec_level);
         // Glossy has a constant reflectance. Principled metallic has a
         // view-dependent Fresnel term and a distinct multiscatter gain.
         if (s.glossy) {

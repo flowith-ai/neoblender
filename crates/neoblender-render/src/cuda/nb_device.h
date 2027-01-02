@@ -876,7 +876,8 @@ NB_INLINE void push_slot(Closure &c, int slot, float sw, float3 weight, float3 n
 // `glass_entry`: captured thickness attenuation applied to the glass tint on entry (front faces), else 1.
 NB_INLINE Closure build_closure(const NbMatG &m, float3 base, float rough_in, float3 n, float3 ng,
                                 float3 wi, bool backfacing, float blur, bool want_aov, Aov &aov, float metal_in,
-                                float3 emission, bool unlit, float3 glass_entry) {
+                                float3 emission, bool unlit, float3 glass_entry,
+                                float3 coat_normal = {}, float spec_level = .5f) {
     Closure c;
 #pragma unroll
     for (int k = 0; k < N_SLOTS; k++) { c.sw[k] = 0.0f; c.wt[k] = f3(0.0f); }
@@ -896,7 +897,8 @@ NB_INLINE Closure build_closure(const NbMatG &m, float3 base, float rough_in, fl
 
     float coat_w = fmaxf(coat_in, 0.0f);
     if (coat_w > WEIGHT_CUTOFF) {
-        float3 cn = ensure_valid_specular_reflection(ng, wi, n);
+        // Imported Principled nodes have an independent Coat Normal socket.
+        float3 cn = ensure_valid_specular_reflection(ng, wi, is_zero(coat_normal) ? n : coat_normal);
         float cr = clampf(m.p2[0], 0.0f, 1.0f);
         float ca = cr * cr;
         float mu = fmaxf(dot(wi, cn), 0.0f);
@@ -947,6 +949,12 @@ NB_INLINE Closure build_closure(const NbMatG &m, float3 base, float rough_in, fl
         w *= (1.0f - trans);
     }
 
+    // Specular IOR Level changes dielectric reflection only, never glass.
+    if (spec_level != .5f) {
+        float root = fminf(.99999f, sqrtf(2.f * fmaxf(0.f, spec_level) * f0_from_ior(ior)));
+        float eta = (1.f + root) / (1.f - root);
+        ior = ior < 1.f ? 1.f / eta : eta;
+    }
     if (fabsf(ior - 1.0f) > 1e-6f && maxc(w) > 0.0f) {
         float f0 = f0_from_ior(ior);
         float s = tab_s_ior(alpha0, mu, fmaxf(ior, 1.0f / ior));

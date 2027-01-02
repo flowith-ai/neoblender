@@ -7,7 +7,7 @@ struct ProjectHit {
     float t, u, v;
 };
 struct SurfacePoint {
-    float3 p, local, n, ng, wi, uv, tangent, bitangent, bary;
+    float3 p, local, n, ng, wi, uv, tangent, bitangent, bary, du, dv;
     float4 strand, color;
     float pixel;
     bool back;
@@ -24,11 +24,34 @@ NB_INLINE ProjectMesh project_mesh(unsigned inst) {
     return project.buf.mesh[unsigned(project.buf.instance[inst].a[12])];
 }
 
+// The same camera differential and tangent plane as Metal's instanced
+// NodePoint. Pixel size depends on the hit, even across transparent sheets.
+NB_INLINE float project_pixel(float3 p) {
+    const auto &c = project.info.camera;
+    float dx = (c[4][2] - c[4][0]) / project.info.width, dy = (c[4][3] - c[4][1]) / project.info.height;
+    if (project.info.flags & 1) return .5f * (dx + dy);
+    float3 d = p - v3(c[0]);
+    float3 v = f3(dot(d, v3(c[2])), dot(d, v3(c[3])), dot(d, v3(c[1])));
+    float3 center = v / fmaxf(1.e-6f, fabsf(v.z));
+    float3 axis = safe_normalize(center);
+    return .5f * length(v) *
+           (length(axis - safe_normalize(center + f3(dx, 0, 0))) +
+            length(axis - safe_normalize(center + f3(0, dy, 0))));
+}
+NB_INLINE float3 bump_x(float3 ng) {
+    float3 v = cross(f3(1.f), ng);
+    return safe_normalize(is_zero(v) ? cross(f3(-1, 1, 1), ng) : v);
+}
+NB_INLINE float3 local_delta(const float *a, float3 v) {
+    float3 x = v3(a), y = v3(a + 3), z = v3(a + 6), u = cross(y, z);
+    float det = dot(x, u);
+    return f3(dot(u, v), dot(cross(z, x), v), dot(cross(x, y), v)) / copysignf(fmaxf(1.e-30f, fabsf(det)), det);
+}
 NB_INLINE SurfacePoint project_point(ProjectHit h, float3 p, float3 wi, const ProjectMesh &m) {
     SurfacePoint q = {};
     q.p = p;
     q.wi = wi;
-    q.pixel = fmaxf(1.e-6f, h.t * (project.info.camera[4][2] - project.info.camera[4][0]) / project.info.width);
+    q.pixel = project_pixel(p);
     const float *a = project.buf.instance[h.inst].a;
     if (m.stride) {
         unsigned strand = h.prim / (m.stride - 3), k = m.base + h.prim + 3 * strand + 1;
@@ -74,11 +97,14 @@ NB_INLINE SurfacePoint project_point(ProjectHit h, float3 p, float3 wi, const Pr
     q.n = safe_normalize(u0 * n.x + u1 * n.y + u2 * n.z) * sign;
     if (dot(q.n, wi) <= 0.f || is_zero(n)) q.n = q.ng;
     float det = (v[14] - v[6]) * (v[23] - v[7]) - (v[15] - v[7]) * (v[22] - v[6]);
-    if (fabsf(det) > 1.e-12f) {
-        q.tangent = safe_normalize((e * (v[23] - v[7]) - f * (v[15] - v[7])) / det);
-        q.bitangent = safe_normalize((f * (v[14] - v[6]) - e * (v[22] - v[6])) / det);
-    } else
-        make_frame(q.n, q.tangent, q.bitangent);
+    make_frame(q.n, q.tangent, q.bitangent);
+    if (fabsf(det) > 1.e-14f) {
+        q.du = (e * (v[23] - v[7]) - f * (v[15] - v[7])) / det;
+        q.dv = (f * (v[14] - v[6]) - e * (v[22] - v[6])) / det;
+        q.tangent = safe_normalize(q.du - q.n * dot(q.du, q.n));
+        q.bitangent = cross(q.n, q.tangent);
+        if (dot(q.bitangent, q.dv) < 0) q.bitangent = -q.bitangent;
+    }
     return q;
 }
 
@@ -203,17 +229,82 @@ NB_INLINE float3 rotate_map(unsigned mode, float3 v, float3 loc, float3 angle, f
     float3 p = x * v.x + y * v.y + z * v.z;
     return mode == 3 ? safe_normalize(p) : mode == 0 ? p + loc : p;
 }
+// PCG3D as used by node_cell_jitter in material_nodes.metal. The
+// intermediate xor is an arithmetic shift, including for negative cells.
+NB_INLINE float3 cell_jitter(float3 cell) {
+    unsigned x = unsigned(int(cell.x)) * 1664525u + 1013904223u, y = unsigned(int(cell.y)) * 1664525u + 1013904223u,
+             z = unsigned(int(cell.z)) * 1664525u + 1013904223u;
+    for (int i = 0; i < 2; i++) {
+        x += y * z;
+        y += z * x;
+        z += x * y;
+        if (!i) {
+            x ^= int(x) >> 16;
+            y ^= int(y) >> 16;
+            z ^= int(z) >> 16;
+        }
+    }
+    return f3(float(x & 0x7fffffffu), float(y & 0x7fffffffu), float(z & 0x7fffffffu)) / 2147483647.f;
+}
+NB_INLINE float3 cell_offset(int k) {
+    return f3(float(k % 3 - 1), float(k / 3 % 3 - 1), float(k / 9 - 1));
+}
+NB_COLD float3 project_cells(float3 p, float scale, float randomness, unsigned mode) {
+    float3 origin = f3(floorf(p.x), floorf(p.y), floorf(p.z)), delta = p - origin;
+    float first = NB_INF, second = NB_INF, jitter = sat(randomness);
+    float3 a = f3(0.f), b = f3(0.f);
+    for (int k = 0; k < 27; ++k) {
+        float3 d = cell_offset(k);
+        float3 diff = delta - (d + cell_jitter(origin + d) * jitter);
+        float t = mode & 16 ? fabsf(diff.x) + fabsf(diff.y) + fabsf(diff.z) : length(diff);
+        if (t < first) {
+            second = first;
+            b = a;
+            first = t;
+            a = d;
+        } else if (t < second) {
+            second = t;
+            b = d;
+        }
+    }
+    float3 cell = origin + (mode & 4 ? b : a);
+    if (mode == 8 || mode == 9) {
+        float3 center = cell_jitter(cell) * jitter, nearest = a + center - delta;
+        float edge = NB_INF;
+        for (int k = 0; k < 27; ++k) {
+            if (k == 13) continue;
+            float3 d = cell_offset(k);
+            float3 axis = d + cell_jitter(cell + d) * jitter - center;
+            if (mode == 9)
+                edge = fminf(edge, .5f * length(axis));
+            else if (dot(axis, axis) > 1.e-4f)
+                edge = fminf(edge, dot(nearest + axis * .5f, safe_normalize(axis)));
+        }
+        return f3(edge);
+    }
+    if ((mode & 3) == 1) return cell_jitter(cell);
+    if ((mode & 3) == 2) return (cell + cell_jitter(cell) * randomness) * div0(1.f, scale);
+    return f3(mode & 4 ? second : first);
+}
 NB_INLINE float3 project_coord(unsigned mode, const float4 *g, const SurfacePoint &q, const float *inst, float width) {
-    float3 shift = mode < 32 ? f3(0.f) : (mode < 64 ? q.tangent : q.bitangent) * q.pixel * width;
+    float3 shift = f3(0.f);
+    if (mode >= 32) {
+        float3 x = bump_x(q.ng);
+        shift = (mode < 64 ? x : cross(q.ng, x)) * q.pixel * width;
+    }
+    float3 local = mode < 32 ? q.local : q.local + local_delta(inst, shift);
     switch (mode % 32) {
     case 0: {
-        float3 s = xyz(g[4]), p = (q.local + shift - xyz(g[3])) * s;
+        float3 s = xyz(g[4]), p = (local - xyz(g[3])) * s;
         return f3(s.x == 0 ? .5f : p.x, s.y == 0 ? .5f : p.y, s.z == 0 ? .5f : p.z);
     }
     case 1:
-        return q.local + shift;
-    case 2:
-        return q.uv + f3(dot(shift, q.tangent), dot(shift, q.bitangent), 0);
+        return local;
+    case 2: {
+        if (mode < 32) return q.uv;
+        float3 d = cross(q.du, q.dv);
+        return q.uv + f3(dot(d, cross(shift, q.dv)), dot(d, cross(q.du, shift)), 0) / fmaxf(1.e-20f, dot(d, d));
+    }
     case 3:
         return q.p + shift;
     case 4:
@@ -372,7 +463,8 @@ NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
     return v[0] * w.x + v[1] * w.y + v[2] * w.z;
 }
 struct Surface {
-    float3 base, n, emission, pass;
+    float3 base, n, coat_normal, emission, pass;
+    float spec_level;
     float rough, metal, eta, trans, coat, coat_rough, weight, holdout;
     bool translucent, glossy, beckmann, multi, velvet;
     float4 scatter;
@@ -517,11 +609,17 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
             break;
         }
         case 13: {
-            float step = fmaxf(1.e-8f, q.pixel * (len ? r[0].x : .1f));
-            float3 grad = (q.tangent * (b.x - a.x) + q.bitangent * (c.x - a.x)) / step;
-            float3 nr = is_zero(d) ? q.n : d;
-            v = safe_normalize(
-                mix3(nr, safe_normalize(nr - grad * (ARG(5).x * (mode & 1 ? -1.f : 1.f))), sat(ARG(4).x)));
+            float3 x = bump_x(q.ng), y = cross(q.ng, x);
+            float3 du = cross(y, d), dv = cross(d, x);
+            float det = dot(x, du) * q.pixel * (len ? r[0].x : .1f);
+            if (fabsf(det) < 1.e-12f) {
+                v = d;
+                break;
+            }
+            float3 grad = (du * (b.x - a.x) + dv * (c.x - a.x)) / det;
+            float amount = ARG(5).x * (mode & 1 ? -1.f : 1.f);
+            if (mode & 2) amount *= length(f3(dot(xyz(g[8]), q.n), dot(xyz(g[9]), q.n), dot(xyz(g[10]), q.n)));
+            v = safe_normalize(mix3(d, safe_normalize(d - grad * amount), sat(ARG(4).x)));
             break;
         }
         case 14: {
@@ -593,19 +691,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         }
         case 19:
         case 45: {
-            float3 p = a * b.x, cell = f3(floorf(p.x), floorf(p.y), floorf(p.z)), color = f3(0.f);
-            float best = 16.f;
-            for (int k = 0; k < 27; k++) {
-                float3 t = cell + f3(float(k % 3 - 1), float(k / 3 % 3 - 1), float(k / 9 - 1));
-                unsigned id = hash_uint3(unsigned(int(t.x)), unsigned(int(t.y)), unsigned(int(t.z)));
-                float3 jitter = f3(to_unit(id), to_unit(hash_u32(id)), to_unit(hash_u32(id + 1)));
-                float dist = length(t + jitter * c.x - p);
-                if (dist < best) {
-                    best = dist;
-                    color = jitter;
-                }
-            }
-            v = mode & 1 ? color : f3(best);
+            v = project_cells(a * b.x, b.x, c.x, mode);
             break;
         }
         case 20:
@@ -746,6 +832,9 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         s.trans = kind == 3 || kind == 4 ? 1.f : kind == 0 ? sat(SOCKET(6).x) : 0.f;
         s.coat = kind == 0 ? sat(SOCKET(8).x) : 0.f;
         s.coat_rough = sat(SOCKET(9).x);
+        float3 cn = xyz(SOCKET(12));
+        s.coat_normal = is_zero(cn) ? q.n : safe_normalize(cn);
+        s.spec_level = kind == 0 ? SOCKET(16).x : .5f;
         float3 n = xyz(SOCKET(2));
         if (!is_zero(n) && dot(n, q.wi) > 0.f && dot(n, q.ng) > 0.f) s.n = safe_normalize(n);
         s.translucent = kind == 5;
