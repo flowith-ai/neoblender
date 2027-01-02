@@ -6,7 +6,7 @@ from types import SimpleNamespace as Stub
 import numpy as np
 from temporal import (
     Recapture, animated_shader, choose_instance, deformed, first_source,
-    identity, instance_choices, mirror_volume_action, pose_block,
+    identity, instance_choices, mirror_volume_action, pose_block, same_copy,
 )
 
 
@@ -169,6 +169,19 @@ class TemporalTests(unittest.TestCase):
         self.assertIsNone(choose_instance(catalog, a, b, [0], capture))
         capture["materials"][0]["instance_fields"] = ["per_copy"]
         self.assertIsNone(instance_choices(records, capture)[b[:2]])
+
+    def test_repeated_copy_rechecks_visibility_owner_mesh_order_and_seed(self):
+        ids = [3]
+        record = (("owner", ("A",), 52), ids, ())
+        previous = (ids, record[0][:2], 7, 15)
+        obj = Stub(original=Stub(as_pointer=lambda: 7), data=Stub(as_pointer=lambda: 15))
+        item = Stub(object=obj, random_id=52, show_self=True, is_instance=True)
+        self.assertTrue(same_copy(previous, record, item))
+        self.assertFalse(same_copy(previous, (record[0], [3], ()), item))
+        for field, replacement in (("random_id", 17), ("show_self", False), ("is_instance", False)):
+            self.assertFalse(same_copy(previous, record, Stub(**{**vars(item), field: replacement})))
+        for owner, mesh in ((2, 15), (7, 16)):
+            self.assertFalse(same_copy((*previous[:2], owner, mesh), record, item))
 
     def test_instance_identity_includes_random_seed(self):
         self.obj.original = Stub(name_full="source")

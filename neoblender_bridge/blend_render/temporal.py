@@ -395,6 +395,19 @@ def pose_block(instances):
     return block[:, :, :3]
 
 
+def same_copy(repeat, record, instance):
+    """A same-owner object can still switch prototypes or disappear."""
+    ids, binding, original, data = repeat
+    wanted, ordered, _ = record
+    if (ordered is not ids or wanted[2] is None or wanted[:2] != binding
+            or not instance.is_instance or not instance.show_self
+            or instance.random_id != wanted[2]):
+        return False
+    obj = instance.object
+    return (obj.original.as_pointer() == original and obj.data is not None
+            and obj.data.as_pointer() == data)
+
+
 def sample(dg, capture, reader, records, active, base, step):
     project = reader.project
     cam = dg.scene_eval.camera
@@ -450,7 +463,17 @@ def sample(dg, capture, reader, records, active, base, step):
     project.initial_domain = None
     matrices = pose_block(dg.object_instances) if base["bulk"] else None
     bindings_by_source = {}
+    # A run of identical one-slot meshes shares the already checked owner,
+    # evaluated geometry and slot list. Check the random id for *each* copy.
+    # Retain only integers, never objects borrowed from the iterator.
+    repeat = None
     for ordinal, instance in enumerate(dg.object_instances):
+        if repeat and index < len(records):
+            if same_copy(repeat, records[index], instance):
+                placements.append(ordinal)
+                index += 1
+                continue
+            repeat = None
         if capture["stats"]["strands"]:
             for key in strand_keys(instance, reader):
                 check(strand < len(base["hair"]) and key == base["hair"][strand],
@@ -516,6 +539,8 @@ def sample(dg, capture, reader, records, active, base, step):
                 matrices[ordinal] = np.asarray(transform, np.float32)[:3].T
             if len(ids) == 1:
                 placements.append(ordinal)
+                if not domain and not active and current == expected:
+                    repeat = ids, current[:2], key[0], key[1]
             else:
                 placements.extend([ordinal] * len(ids))
         # Pointers belong only to the current frame_set result.
