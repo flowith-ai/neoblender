@@ -84,6 +84,36 @@ class FrameLease(unittest.TestCase):
 
 
 class Atlas(unittest.TestCase):
+    def test_native_jobs_use_a_dense_sequence_and_preserve_alpha_policy(self):
+        raw = io.BytesIO()
+        Image.new("RGBA", (3, 1), (17, 9, 25, 64)).save(raw, "PNG")
+        data = raw.getvalue()
+        self.assertEqual(png_layout(data, native=True), (3, 1, False))
+        for marker in (b"acTL", b"tRNS"):
+            self.assertIsNone(png_layout(data + marker, native=True))
+        # Non-byte samples, interlacing and palettes need Blender.
+        for offset, value in ((24, 16), (25, 3), (28, 1)):
+            header = bytearray(data)
+            header[offset] = value
+            self.assertIsNone(png_layout(header, native=True))
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            writer = AtlasWriter(base, "test")
+            writer.native_png = True
+            for index, (mode, space, expected) in enumerate(
+                (("STRAIGHT", "sRGB", 1), ("NONE", "sRGB", 2),
+                 ("STRAIGHT", "Non-Color", 0), ("CHANNEL_PACKED", "sRGB", 0))
+            ):
+                image = SimpleNamespace(
+                    as_pointer=lambda i=index: i, alpha_mode=mode, source="FILE",
+                    is_dirty=False, packed_files=[None], packed_file=SimpleNamespace(data=data)
+                )
+                self.assertEqual(writer.layout(image), (3, 1, False))
+                writer.store(image, space, 3, 1, True, 1, 10 + index)
+                job = (base / f"embedded-{index}.png-job").read_bytes()
+                self.assertEqual(job, bytes([10 + index, 0, 0, 0, expected]) + data)
+            self.assertFalse(list(base.glob("*.pending")))
+
     def test_inverse_rows_and_all_straight_alpha_pairs_match_rna(self):
         # Include every possible channel/alpha pair, including hidden colours.
         r, a = np.indices((256, 256), dtype=np.uint8)
