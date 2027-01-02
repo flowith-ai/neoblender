@@ -461,7 +461,7 @@ def generated(o, mesh, program, points, lo, hi):
 
 
 def displace(o, mat, points, loops, corners, normals, vertices, mesh, data, stats):
-    from displacement import apply
+    from displacement import apply, displacement_source
     from displacement_values import texture
 
     mat = material_slot(mat)
@@ -471,7 +471,7 @@ def displace(o, mat, points, loops, corners, normals, vertices, mesh, data, stat
     socket = output.inputs["Displacement"]
     if not socket.is_linked:
         return
-    node = socket.links[0].from_node
+    node = displacement_source(socket)
     require(
         getattr(node, "space", "") == "OBJECT",
         f"{node.name}: require object-space displacement",

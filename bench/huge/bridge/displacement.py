@@ -4,6 +4,18 @@ import numpy as np
 from node_graph import Unsupported, require
 
 
+def displacement_source(socket):
+    seen = set()
+    while socket.is_linked:
+        node = socket.links[0].from_node
+        if node.type != "REROUTE":
+            return node
+        require(node not in seen, f"{node.name}: cyclic displacement")
+        seen.add(node)
+        socket = node.inputs[0]
+    raise Unsupported("disconnected displacement reroute")
+
+
 def image(n, uv, normals):
     im = n.image
     require(
@@ -123,6 +135,8 @@ def offsets(node, positions, normals, uv, matrix, lo, hi, attribute=None, textur
             return eval_socket(n.inputs[key], depth + 1)
 
         require(not n.mute, "muted displacement node")
+        if n.type == "REROUTE":
+            return get(0)
         if n.type == "GROUP":
             require(n.node_tree and len(groups) < 8, "displacement group depth")
             end = next(
@@ -305,7 +319,7 @@ def apply(mat, local, selected, corners, normals, matrix, tris, mesh, data, text
         return v[:, :3]
 
     delta = offsets(
-        socket.links[0].from_node,
+        displacement_source(socket),
         local[indices.ravel()],
         normals[selected.ravel()],
         tris[:, :, 6:].reshape(-1, 2),

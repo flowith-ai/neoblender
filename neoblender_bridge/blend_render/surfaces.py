@@ -444,6 +444,15 @@ class ProjectSurface(Surface):
         return self.emit("rotate", [source, center, vector, get("Angle")], int(node.invert))
 
     def shader_link(self, socket, weight, depth):
+        # Blender supplies a specific passthrough socket for each muted
+        # output. Follow that wire even when the output is a closure.
+        if socket.is_linked:
+            out = self.input_link(socket).from_socket
+            if out.node.mute and out.type == "SHADER":
+                link = next((e for e in out.node.internal_links if e.to_socket == out), None)
+                if link and link.from_socket.is_linked:
+                    require(depth < 24, f"{out.node.name}: recursive shader passthrough")
+                    return self.shader_link(link.from_socket, weight, depth + 1)
         # Blender implicitly converts a color connected to a shader input
         # into unit-strength emission, including inside Add/Mix Shader.
         if socket.is_linked and self.input_link(socket).from_socket.type in {"RGBA", "VECTOR", "VALUE"}:
