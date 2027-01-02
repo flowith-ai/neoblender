@@ -465,7 +465,7 @@ NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
     return v[0] * w.x + v[1] * w.y + v[2] * w.z;
 }
 struct Surface {
-    float3 base, n, coat_normal, emission, pass;
+    float3 base, n, coat_normal, emission, pass, diffuse;
     float spec_level;
     float3 fiber;
     float azimuth, offset;
@@ -790,6 +790,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
     }
     Surface s = {};
     s.n = q.n;
+    const float4 *leaves = op;
     float total = 0.f;
     const float *choice = nullptr;
     unsigned kind = 0;
@@ -849,9 +850,30 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
 #undef SOCKET
     }
     s.weight = total;
+    if (choice && g[11].y == 2.f) {
+        // A diffuse/GGX pair with a common normal fits the existing closure.
+        // Evaluate both lobes on every light draw. Selecting just the glossy
+        // leaf occasionally gives rare mirror hits the full surface weight.
+        const float4 *d = leaves[0].x == 1 ? leaves : leaves + 8;
+        const float4 *glo = leaves[0].x == 1 ? leaves + 8 : leaves;
+        if (d->x == 1 && glo->x == 2 && glo->y == 0) {
+            const float *di = reinterpret_cast<const float *>(d + 1);
+            const float *gi = reinterpret_cast<const float *>(glo + 1);
+            float wd = regs[unsigned(di[0])].x, wg = regs[unsigned(gi[0])].x;
+            if (wd > 0 && wg > 0 && di[2] == gi[2] && regs[unsigned(gi[3])].x > 0 &&
+                regs[unsigned(di[27])].x == 0 && maxc(xyz(regs[unsigned(di[1])])) > 0) {
+                s.diffuse = max3(f3(0.f), xyz(regs[unsigned(di[1])])) * wd;
+                choice = gi;
+                kind = 2;
+                s.glossy = true;
+                s.weight = 1.f;
+            }
+        }
+    }
     if (choice) {
 #define SOCKET(k) regs[unsigned(choice[k])]
         s.base = max3(f3(0.f), xyz(SOCKET(1)));
+        if (!is_zero(s.diffuse)) s.base *= SOCKET(0).x;
         s.rough = sat(SOCKET(3).x);
         s.metal = kind == 2 ? 1.f : kind == 0 ? sat(SOCKET(5).x) : 0.f;
         s.eta = kind == 0 || kind == 3 || kind == 4 ? fmaxf(.01f, SOCKET(4).x) : 1.f;

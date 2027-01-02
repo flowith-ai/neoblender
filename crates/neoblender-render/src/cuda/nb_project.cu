@@ -194,10 +194,13 @@ NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
         float3 x = xyz(l[1]), y = xyz(l[2]), z = xyz(l[3]);
         float2 disk = project_disk(u.y, u.z);
         if (kind == 2) {
-            sample.dir = safe_normalize(-z + (x * disk.x + y * disk.y) * tanf(.5f * l[2].w));
             sample.distance = 1.e20f;
-            float c = sat(dot(-z, sample.dir)), radius = tanf(.5f * l[2].w);
-            measure = PI_F * radius * radius * c * c * c;
+            // Uniform spherical cap. The half-angle formula also works for small suns.
+            float radius = 2.f * sinf(.25f * l[2].w);
+            float dc = .5f * radius * radius * u.y;
+            float scale = radius * sqrtf(fmaxf(0.f, 1.f - .5f * dc));
+            sample.dir = safe_normalize(-z * (1.f - dc) + (x * disk.x + y * disk.y) * scale);
+            measure = PI_F * radius * radius;
         } else {
             float3 delta = xyz(l[0]) - p;
             float factor;
@@ -300,10 +303,12 @@ NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool 
         if (kind == 2) {
             float c = dot(-d, xyz(l[3]));
             if (!miss || l[2].w <= 0 || c <= cosf(.5f * l[2].w)) continue;
-            float radius = tanf(.5f * l[2].w);
+            // The same cap solid angle and constant radiance as draw_lamp.
+            float radius = 2.f * sinf(.25f * l[2].w);
             area = PI_F * radius * radius;
-            jac = c * c * c;
-            gain = jac;
+            if (area <= 0.f) continue;
+            jac = 1.f;
+            gain = 1.f;
         } else {
             bool point = kind == 1 || kind == 5;
             float3 normal = point ? -safe_normalize(center) : xyz(l[3]);
@@ -643,7 +648,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             float weight = avg3(tp * opacity);
             if (guide) {
                 float3 n = s.n;
-                guide[0] += f4(clamp3(s.base, 0, 1) * weight, 0);
+                guide[0] += f4(clamp3(s.base + s.diffuse, 0, 1) * weight, 0);
                 guide[1] += f4(f3(dot(n, v3(cam[2])), dot(n, v3(cam[3])), dot(n, v3(cam[1]))) * weight, 0);
             }
             if (extended) {
@@ -719,6 +724,14 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                 cl.wt[S_METAL] =
                     s.base *
                     (s.multi ? energy_multiplier(s.rough * s.rough, sat(dot(q.wi, cl.n_spec)), s.base) : f3(1.f));
+            }
+            if (!is_zero(s.diffuse)) {
+                cl.wt[S_METAL] = s.base;
+                cl.wt[S_DIFF] = s.diffuse;
+                cl.sw[S_DIFF] = avg3(s.diffuse);
+                cl.sw[S_METAL] = avg3(cl.wt[S_METAL]);
+                cl.sw_sum = cl.sw[S_METAL] + cl.sw[S_DIFF];
+                cl.n = 2;
             }
             if (s.glass) {
                 // Standalone glass uses the socket color for both reflection
