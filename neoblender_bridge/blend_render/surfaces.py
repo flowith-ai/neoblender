@@ -284,7 +284,7 @@ class ProjectSurface(Surface):
         ):
             # Instances and shutter samples can each use a different basis.
             mode = enum(node.vector_type, "POINT VECTOR NORMAL") + 3 * int(node.convert_from == "WORLD")
-            return self.emit("object_transform", [self.input(node.inputs[0], shift)], mode)
+            return self.emit("object_transform", [self.input(node.inputs["Vector"], shift)], mode)
         if not node.mute and node.type == "VECTOR_ROTATE":
             return self._visit(node, self._rotation, node, shift)
         if node.type == "TEX_WHITE_NOISE" and node.noise_dimensions == "2D" and not node.mute:
@@ -375,7 +375,8 @@ class ProjectSurface(Surface):
         normal = node.vector_type == "NORMAL"
         if normal:
             matrix = matrix.to_3x3().inverted_safe().transposed()
-        src = self.input(node.inputs[0], shift)
+        # Blender 5.3 can put a disabled LightIndex before Vector.
+        src = self.input(node.inputs["Vector"], shift)
         result = self.emit(
             "combine",
             [
