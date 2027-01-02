@@ -402,6 +402,8 @@ enum Guides {
     MovieUhd,
     Prefilter,
     BalancedPrefilter,
+    // Same networks, different OIDN tiling. Keep the plan cache disjoint.
+    MovieSymmetric,
     BalancedAlbedo,
     Joint,
     Clean,
@@ -411,6 +413,23 @@ enum Guides {
 // On a UHD CPU film the default can spend several GiB on intermediates.
 // OIDN handles tile overlap and exposure internally. Keep this decision
 // a function of the device and plan key so a cached plan cannot go stale.
+fn metered_metal_budget_mb(guides: Guides, pixels: usize) -> i32 {
+    if guides == Guides::MovieSymmetric || pixels > 2_097_152 {
+        384
+    } else {
+        768
+    }
+}
+
+#[test]
+fn symmetric_movie_tiles_both_guides_without_changing_the_still_plan() {
+    let movie = Guides::MovieSymmetric;
+    assert!(movie.prefilter(false) && movie.prefilter(true));
+    assert_eq!(metered_metal_budget_mb(movie, 1920 * 1080), 384);
+    assert_eq!(metered_metal_budget_mb(Guides::BalancedPrefilter, 1920 * 1080), 768);
+    assert_eq!(metered_metal_budget_mb(Guides::BalancedPrefilter, 3840 * 2160), 384);
+}
+
 fn cpu_filter_budget_mb(kind: &str, key: Key) -> Option<i32> {
     if kind != "cpu" {
         return None;
@@ -566,7 +585,7 @@ fn packed_experiments_keep_unrequested_networks_and_identify_actual_backend() {
 impl Guides {
     fn prefilter(self, normal: bool) -> bool {
         match self {
-            Self::Prefilter | Self::BalancedPrefilter => true,
+            Self::Prefilter | Self::BalancedPrefilter | Self::MovieSymmetric => true,
             Self::BalancedAlbedo => !normal,
             Self::Noisy | Self::MovieUhd | Self::Clean | Self::Joint => false,
         }
@@ -791,7 +810,7 @@ impl Plan {
                 let budget = if kind == "metal" && meter_still {
                     // OIDN can otherwise hold several GiB per network
                     // at UHD. Let it tile the RT networks internally.
-                    Some(if w * h > 2_097_152 { 384 } else { 768 })
+                    Some(metered_metal_budget_mb(guides, w * h))
                 } else if kind == "metal" && guides == Guides::MovieUhd {
                     // Keep the balanced colour network, but let OIDN tile
                     // its intermediate storage. Cache this plan separately.
@@ -1769,6 +1788,8 @@ pub(crate) fn denoise_scaled<E>(
                 if quality && albedo.is_some() && normal.is_some() {
                     gpu_key.3 = match policy {
                         OidnDevice::PreferMetalCleanGuides | OidnDevice::PreferMetalPlane => Guides::Clean,
+                        // Only stills pass a seed, including region edits.
+                        OidnDevice::PreferMetalSymmetric if still_seed.is_none() => Guides::MovieSymmetric,
                         OidnDevice::PreferMetalBalancedGuides | OidnDevice::PreferMetalSymmetric => {
                             Guides::BalancedPrefilter
                         }
@@ -1849,7 +1870,9 @@ pub(crate) fn denoise_scaled<E>(
                         }
                     }
                 }
-                if policy == OidnDevice::PreferMetalSymmetric && gpu_key.3 == Guides::BalancedPrefilter {
+                if policy == OidnDevice::PreferMetalSymmetric
+                    && matches!(gpu_key.3, Guides::BalancedPrefilter | Guides::MovieSymmetric)
+                {
                     // Keep the frame meter fixed across crops and both
                     // orientations. The second network sees shadows one
                     // stop brighter. inputScale changes its noise model,
