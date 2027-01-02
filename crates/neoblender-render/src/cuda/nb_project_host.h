@@ -2,8 +2,13 @@
 // ASes, but shares the driver context, stream and lookup tables with stills.
 #pragma once
 #include "nb_project.h"
+#include <chrono>
 
 namespace {
+using ProjectClock = std::chrono::steady_clock;
+double project_seconds(ProjectClock::time_point since) {
+    return std::chrono::duration<double>(ProjectClock::now() - since).count();
+}
 struct ProjectGpu {
     OptixModule module = nullptr, curves = nullptr;
     OptixProgramGroup group[4] = {};
@@ -173,7 +178,7 @@ struct ProjectGpu {
         temp.free();
     }
 
-    void run(const ProjectInfo &info, const ProjectBuffers &src, const size_t *bytes, float *dst) {
+    void run(const ProjectInfo &info, const ProjectBuffers &src, const size_t *bytes, float *dst, double *seconds) {
         ProjectLaunch p = {};
         p.core.tab = g.tab.ptr;
         p.core.sobol = g.sobol.ptr;
@@ -188,10 +193,14 @@ struct ProjectGpu {
             device[i] = input[i].ptr;
         }
         memcpy(&p.buf, device, sizeof device);
+        CK(cu.cuStreamSynchronize(g.stream));
+        auto start = ProjectClock::now();
         if (info.placements) scene(p, src);
+        seconds[1] = project_seconds(start);
         const size_t total = size_t(info.width) * info.height * (info.planes + 2 * info.guides) * sizeof(float) * 4;
         film.reserve(total);
         p.film = reinterpret_cast<float *>(film.ptr);
+        start = ProjectClock::now();
         // Bound individual launches on display adapters with a watchdog.
         unsigned rows = 262144 / info.width;
         if (!rows) rows = 1;
@@ -204,6 +213,7 @@ struct ProjectGpu {
                 CK(cu.cuStreamSynchronize(g.stream));
             }
         }
+        seconds[2] = project_seconds(start);
         CK(cu.cuMemcpyDtoHAsync(dst, film.ptr, total, g.stream));
         CK(cu.cuStreamSynchronize(g.stream));
     }
@@ -211,13 +221,15 @@ struct ProjectGpu {
 } // namespace
 
 extern "C" int nbc_project(const char *ptx, size_t size, const ProjectInfo *info, const ProjectBuffers *src,
-                           const size_t *bytes, float *film, char *err, int errlen) {
+                           const size_t *bytes, float *film, double *seconds, char *err, int errlen) {
     std::lock_guard<std::mutex> lk(g.mu);
     try {
         make_current();
         ProjectGpu gpu;
+        auto start = ProjectClock::now();
         gpu.compile(ptx, size, bytes[3] != 0);
-        gpu.run(*info, *src, bytes, film);
+        seconds[0] = project_seconds(start);
+        gpu.run(*info, *src, bytes, film, seconds);
         return 0;
     } catch (const Fail &f) {
         set_err(err, errlen, f.msg);

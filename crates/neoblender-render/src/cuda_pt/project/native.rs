@@ -98,6 +98,7 @@ unsafe extern "C" {
         buffers: *const *const u8,
         bytes: *const usize,
         film: *mut f32,
+        seconds: *mut f64,
         error: *mut u8,
         capacity: i32,
     ) -> i32;
@@ -344,6 +345,7 @@ fn mesh(s: &Asset, m: &Material, sizes: [usize; 4]) -> Result<Mesh, String> {
 }
 
 pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value, String> {
+    let start = std::time::Instant::now();
     let file = fs::File::open(dir.join("native.json")).map_err(|e| e.to_string())?;
     let spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
     let (w, h) = (spec.width as usize, spec.height as usize);
@@ -516,6 +518,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     let bytes = buffers.map(<[u8]>::len);
     let mut film = vec![[0_f32; 4]; w * h * (planes + 2 * guides) as usize];
     let mut error = [0; 4096];
+    let mut seconds = [0_f64; 3];
     let ptx = include_bytes!(concat!(env!("OUT_DIR"), "/nb_project.ptx"));
     // SAFETY: fixed-width POD ABI, spans checked above. nbc_project waits for
     // all copies and launches before returning, including on error.
@@ -527,6 +530,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
             ptrs.as_ptr(),
             bytes.as_ptr(),
             film.as_mut_ptr().cast(),
+            seconds.as_mut_ptr(),
             error.as_mut_ptr(),
             error.len() as i32,
         )
@@ -566,7 +570,8 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
         json!({"warnings":notes,"denoiser":if spec.project_denoise{"oidn_guided"}else{"none"},"shared_filter":false,
         "optix":{"device":device,"geometry_structures":meshes.len(),"instances":placements.len(),
             "unique_triangles":corners.len()/3,"curve_points":points.len(),"mesh_lights":emitters.len(),
-            "input_bytes":bytes.iter().sum::<usize>()}}),
+            "input_bytes":bytes.iter().sum::<usize>(),
+            "seconds":{"compile":seconds[0],"acceleration":seconds[1],"trace":seconds[2],"native":start.elapsed().as_secs_f64()}}}),
     )
 }
 
