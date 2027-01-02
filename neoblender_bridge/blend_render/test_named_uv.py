@@ -1,0 +1,41 @@
+"""Regression for UV Map -> procedural texture -> Bump in imported projects."""
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as Stub
+from unittest.mock import patch
+
+bench = Path(__file__).resolve().parents[2] / "bench"
+paths = [bench / "huge", bench / "huge/bridge", bench / "integrated/compat"]
+with patch.object(sys, "path", [*map(str, paths), *sys.path]):
+    from surfaces import ProjectSurface
+
+
+class NamedUV(unittest.TestCase):
+    def setUp(self):
+        self.c = ProjectSurface(bench, {}, None, {}, None)
+        self.c.sources = {}
+        self.c.channel("attr", "mask", 0)
+        self.pin = Stub(node=Stub(type="UVMAP", name="coords", uv_map="second", mute=False, from_instancer=False))
+
+    def test_width_and_channel_survive_common_subexpression_elimination(self):
+        c = self.c
+        c.bump_width = 0.25
+        ops = [c.ops[c.output(self.pin, axis)] for axis in range(3)]
+        self.assertEqual(c.channels, [("attr", "mask"), ("uv", "second")])
+        self.assertEqual([op[:2] for op in ops], [["channel_data", m] for m in (9, 13, 14)])
+        self.assertEqual([op[3][0][0] for op in ops[1:]], [0.25, 0.25])
+
+    def test_nested_offsets_are_combined_in_coordinate_space(self):
+        c = self.c
+        center = c.output(self.pin, 0)
+        self.assertEqual(c.output(self.pin, (0, 0)), center)
+        x = c.output(self.pin, (0.1, 0))
+        y = c.output(self.pin, (0, 0.3))
+        add = c.ops[c.output(self.pin, (0.1, 0.3))]
+        self.assertEqual(add[:2], ["vector", 0])
+        self.assertEqual(add[2][0], x)
+        sub = c.ops[add[2][1]]
+        self.assertEqual(sub[:2], ["vector", 1])
+        self.assertEqual(sub[2][:2], [y, center])

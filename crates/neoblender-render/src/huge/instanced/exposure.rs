@@ -36,6 +36,8 @@ pub(super) fn write_guides(dir: &Path, albedo: &Plane, normal: &Plane) -> Result
 #[serde(deny_unknown_fields)]
 pub(super) struct Step {
     camera: [[f32; 4]; 10],
+    #[serde(default)]
+    pub(super) world_map: bool,
     lamps: Vec<[[f32; 4]; 6]>,
     lamp_ranges: Vec<[f32; 4]>,
     placements: Vec<u32>,

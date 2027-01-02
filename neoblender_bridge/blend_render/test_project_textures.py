@@ -10,11 +10,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bench" / "huge" / 
 try:
     from directional_world import directions, preetham, repeat_image, window
     from displacement_values import noise
+    from node_graph import pointiness
 finally:
     sys.path.pop(0)
 
 
 class TextureTests(unittest.TestCase):
+    def test_project_weld_preserves_pointiness_and_reduction_order(self):
+        rng = np.random.default_rng(987)
+        points = rng.integers(-3, 4, (200, 3)).astype(np.float32)
+        points[0] = [0, -0.0, 0]
+        points[1] = [-0.0, 0, 0]
+        normals = rng.normal(size=points.shape).astype(np.float32)
+        edges = rng.integers(0, len(points), (500, 2), dtype=np.int32)
+        for pairs in (edges[:0], edges, np.vstack([edges, edges[:, ::-1]])):
+            np.testing.assert_array_equal(
+                pointiness(points, normals, pairs, project=True),
+                pointiness(points, normals, pairs),
+            )
+
     def test_displacement_matches_noise_texture_factor(self):
         # Blender 5.3 Noise Texture evaluated on four points in a geometry
         # node tree, with and without distortion. Include negative cells.

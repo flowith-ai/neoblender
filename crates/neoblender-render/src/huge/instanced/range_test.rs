@@ -121,6 +121,9 @@ inline float pair_balance(float p,float q){{return p*p/(p*p+q*q);}}
 {}
 {};
 {}
+#if NB_VOLUME_SPOTS
+{}
+#endif
 {}
 {}
 {}
@@ -135,6 +138,7 @@ kernel void probe(constant LampData *l, device float4 *out, uint i [[thread_posi
         function("inline void make_frame("),
         function("struct SampledLamp{"),
         function("inline uint lamp_kind("),
+        function("inline bool volume_beam("),
         function("inline float draw_importance("),
         function("inline float2 lamp_add("),
         function("inline bool lamp_next("),
@@ -242,9 +246,37 @@ fn spot_probe() -> String {
     )
 }
 
+fn beam_probe() -> String {
+    lamp_probe_shader(
+        &format!("#define NB_SPOT_CONES 1\n#define NB_VOLUME_SPOTS 1\n#define NB_BEAM_COS {BEAM_COS}f"),
+        r#"
+    SceneBuffers b={l+i};
+    float3 u=float3(.5f,0.f,0.f);
+    SampledLamp surface=draw_lamp(b,1u,0.f,u);
+    SampledLamp fog=draw_lamp(b,1u,0.f,u,false,0u,false,-1.f,0u,false,0u,-2);
+    SampledLamp beam=draw_lamp(b,1u,0.f,u,false,0u,false,-1.f,0u,false,0u,0);
+    out[i]=float4(surface.le.x,fog.le.x,volume_beam(l[i])?beam.le.x:0.f,0.f);"#,
+    )
+}
+
+#[test]
+#[ignore = "requires the local Metal queue"]
+fn camera_fog_assigns_each_spot_to_exactly_one_proposal() {
+    let lights = [0.5, 0.99].map(|cosine| {
+        [
+            [0., 0., 1., 5.],
+            [cosine, 0., 0., 0.],
+            [0.; 4],
+            [0., 0., -1., 1.],
+            [4. * std::f32::consts::PI, 0., 0., 62.],
+        ]
+    });
+    check_lamp_probe(beam_probe(), &lights, &[[1., 1., 0., 0.], [1., 0., 1., 0.]]);
+}
+
 #[test]
 fn lamp_bounce_probe_compiles() {
-    for shader in [bounce_probe(), spot_probe()] {
+    for shader in [bounce_probe(), spot_probe(), beam_probe()] {
         autoreleasepool(|_| {
             if let Some(d) = system_default_device() {
                 let _library = d
