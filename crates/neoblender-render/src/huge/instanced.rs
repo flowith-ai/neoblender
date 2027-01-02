@@ -2576,6 +2576,7 @@ fn render_inner<'scope>(
                                     *cb = queue.commandBuffer().ok_or("timestamp")?;
                                     Ok(())
                                 };
+                            let mut batch_steps = if spec.project { steps.min(2) } else { steps };
                             for stage in 0..steps {
                                 // Replay and adaptive mode are mutually exclusive.
                                 // Band origins are independent of the packed job count.
@@ -2758,15 +2759,37 @@ fn render_inner<'scope>(
                                 // Even a two-row band with several inline visibility walks
                                 // can impede desktop interaction. Split at stage fences so
                                 // the sample IDs, continuation order and filter stay intact.
-                                let batch_steps = if spec.project { steps.min(2) } else { steps };
-                                let limit =
-                                    retry.limit(throttle.get().trace(stage_capacity, batch_steps, serial_bands));
+                                let sparse_tail = spec.project && batch_steps > 2 && !throttle.get().active();
+                                let limit = retry.limit(throttle.get().trace(
+                                    stage_capacity,
+                                    if spec.project && !sparse_tail {
+                                        batch_steps.min(2)
+                                    } else {
+                                        batch_steps
+                                    },
+                                    serial_bands && !sparse_tail,
+                                ));
                                 if (more_stages || has_film)
                                     && (split
                                         || (more_stages && encoded.get() >= limit.stages)
                                         || (!more_stages && (replayable || serial_bands || throttle.get().active())))
                                 {
                                     boundary(&mut cb, if phase == 1 { "visibility" } else { "trace_shade" }, stage)?;
+                                    if spec.project && more_stages && !split && !debug_interval {
+                                        // SAFETY: boundary waited for this stage. Project bands
+                                        // are serial and use a disjoint, zeroed counter block.
+                                        let active = &continuations.as_ref().unwrap().0[slot];
+                                        let alive =
+                                            unsafe { active.contents().as_ptr().cast::<u32>().add(stage + 1).read() };
+                                        batch_steps = bands::tail_stages(pixels * group, alive, steps - stage - 1);
+                                        if batch_steps == 0 {
+                                            // The last band still owes the complete film pass.
+                                            if !has_film {
+                                                return Ok((None, subtotal));
+                                            }
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             // Neighbouring filter footprints can straddle a band edge.
