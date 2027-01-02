@@ -2583,7 +2583,9 @@ fn render_inner<'scope>(
         if long_serial {
             camera.allow_serial_tail();
         }
-        if dense_curves && !wave {
+        if dense_curves {
+            // Charge the complete band to the local target. Waves include
+            // all continuation stages in this time, not just their head.
             camera.start_groom();
         }
         camera.check_row()?;
@@ -2781,7 +2783,7 @@ fn render_inner<'scope>(
                         && phase == 0
                         && wave
                         && !throttle.get().active()
-                        && camera.measured_below(first_row, height, 16.)
+                        && camera.measured_below(first_row, height, camera.target())
                     {
                         4
                     } else {

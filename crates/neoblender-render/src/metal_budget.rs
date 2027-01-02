@@ -477,10 +477,11 @@ mod tests {
     #[test]
     fn dense_curve_wave_stays_in_measured_rows_and_respects_pressure() {
         let mut b = Bands::camera(48, 1024, true, false, false);
+        b.start_groom();
         assert_eq!(b.groom_rows(0, 48, false), 4);
         b.record(0, 12, 6.);
         assert_eq!(b.groom_rows(0, 48, false), 12);
-        b.record(12, 4, 36.);
+        b.record(12, 4, 60.);
         assert_eq!(b.groom_rows(12, 36, false), 2);
         assert_eq!(b.groom_rows(16, 32, false), 4);
         assert_eq!(b.groom_rows(0, 48, true), 2);
