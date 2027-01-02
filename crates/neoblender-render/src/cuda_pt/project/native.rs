@@ -17,6 +17,7 @@ struct Asset {
 #[derive(Deserialize)]
 struct Spec {
     border: Option<[u32; 4]>,
+    camera_medium: Option<usize>,
     width: u32,
     height: u32,
     camera: [Row; 10],
@@ -112,8 +113,9 @@ struct Info {
     top: u32,
     full_width: u32,
     full_height: u32,
+    camera_glow: Row,
 }
-const _: () = assert!(std::mem::size_of::<Info>() == 256);
+const _: () = assert!(std::mem::size_of::<Info>() == 272);
 const _: () = assert!(std::mem::size_of::<Mesh>() == 32);
 
 unsafe extern "C" {
@@ -181,6 +183,7 @@ struct Material {
     channels: usize,
     strand_channels: Option<[u32; 2]>,
     power: f32,
+    glow: Option<Row>,
 }
 
 // Project-only annotations on the validated program. Shadow rays consume
@@ -280,6 +283,57 @@ fn uniform_shadow(rows: &[Row]) -> Option<Row> {
     out[..3].iter().all(|&v| (0. ..=1.).contains(&v)).then_some(out)
 }
 
+// The zero-density Principled Volume limit of the instanced renderer.
+// Prove spatial constancy and the camera-ray gate from the validated graph.
+// Other media must stay on the explicitly diagnosed fallback.
+fn camera_glow(graph: &Value) -> Option<Row> {
+    let [leaf] = graph["leaves"].as_array()?.as_slice() else {
+        return None;
+    };
+    if leaf[0] != 13 {
+        return None;
+    }
+    let ops = graph["ops"].as_array()?;
+    let node = |r: &Value| ops.get(r.as_u64()? as usize);
+    let constant = |r: &Value| -> Option<Row> {
+        let op = node(r)?;
+        if op[0] != "constant" {
+            return None;
+        }
+        serde_json::from_value(op[3][0].clone()).ok()
+    };
+    let args = &leaf[2];
+    if constant(&args[3])?[0] != 0. || constant(&args[0])?[0] != 1. {
+        return None;
+    }
+    let mut color = constant(&args[23])?;
+    let strength = node(&args[24])?;
+    let camera = |op: &Value| op[0] == "path" && op[1] == 0;
+    let scale = if camera(strength) {
+        1.
+    } else if strength[0] == "math" && strength[1] == 2 {
+        let a = &strength[2][0];
+        let b = &strength[2][1];
+        if camera(node(a)?) {
+            constant(b)?[0]
+        } else if camera(node(b)?) {
+            constant(a)?[0]
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    for v in &mut color[..3] {
+        *v *= scale;
+        if !v.is_finite() || *v < 0. {
+            return None;
+        }
+    }
+    color[3] = 0.;
+    Some(color)
+}
+
 // Keep diagnostics next to the interpreter's accepted subset. A node outside
 // it cannot silently turn into a zero-valued socket.
 fn material(
@@ -363,6 +417,7 @@ fn material(
     };
     let mut program = Program::read_instanced(dir, input, atlas)?;
     mark_dependencies(&mut program.rows);
+    let glow = camera_glow(graph);
     let mut emissive = false;
     for leaf in graph["leaves"].as_array().ok_or("missing surface closures")? {
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;
@@ -382,7 +437,8 @@ fn material(
             8 => "Sheen (diffuse)",
             9 => "Toon (diffuse)",
             10 => continue,
-            11..=13 => "volume boundary (no volume transport)",
+            13 if glow.is_some() => continue,
+            11..=13 => "volume boundary (no scattering, extinction or general emission)",
             14 => continue,
             15 => "Principled Hair (diffuse fiber)",
             _ => return Err(format!("unsupported closure {kind}")),
@@ -431,6 +487,7 @@ fn material(
             .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
             .transpose()?,
         power,
+        glow,
     })
 }
 
@@ -505,7 +562,7 @@ pub fn render_interruptible(
     }
     let device = super::super::gpu()?;
     let mut notes = BTreeSet::new();
-    notes.insert("OptiX preview: fixed samples, circular lens, approximate light sampling and shadow offsets. No volumetric transport, light tree or shadow terminator correction.".to_string());
+    notes.insert("OptiX preview: fixed samples, circular lens, approximate light sampling and shadow offsets. Volume support is limited to homogeneous camera-only glow. No light tree or shadow terminator correction.".to_string());
     let mut atlas = Atlas::default();
     let mut nodes = Vec::new();
     let mut materials = Vec::new();
@@ -540,13 +597,20 @@ pub fn render_interruptible(
     if placements.len() > 1 << 24 {
         return Err("invalid OptiX instance count".into());
     }
+    let mut volume = None;
+    let mut overlapping = false;
     let mut emitters = Vec::new();
     let mut total = 0_f64;
     for (i, a) in placements.iter().enumerate() {
         let id = index(a[12], meshes.len())?;
         index(a[13], 64)?;
         let b = &meshes[id];
-        let power = materials[spec.assets[id].mat].power;
+        let mat = &materials[spec.assets[id].mat];
+        if let Some(mut glow) = mat.glow {
+            glow[3] = u8::from(spec.camera_medium == Some(i)) as f32;
+            overlapping |= volume.replace((id, glow)).is_some();
+        }
+        let power = mat.power;
         if b.stride > 0 || power == 0. || (a[13] as u32) & 14 == 0 {
             continue;
         }
@@ -632,7 +696,23 @@ pub fn render_interruptible(
         3
     };
     let guides = u32::from(spec.project_guides || spec.project_denoise);
+    // A single closed domain needs one inside/outside bit per camera path.
+    // Do not guess ordering or add emission twice in overlapping domains.
+    let mut camera_glow = [0.; 4];
+    if let Some((id, glow)) = volume {
+        if overlapping || meshes[id].stride != 0 {
+            let reason = "OptiX preview: camera volume emission skipped, requires one closed mesh domain";
+            if strict {
+                return Err(reason.into());
+            }
+            notes.insert(reason.to_owned());
+        } else {
+            meshes[id].flags |= 16;
+            camera_glow = glow;
+        }
+    }
     let info = Info {
+        camera_glow,
         camera: spec.camera,
         width,
         height,

@@ -16,6 +16,7 @@ fn triangle() -> (Asset, Material) {
             channels: 2,
             strand_channels: None,
             power: 0.,
+            glow: None,
         },
     )
 }
@@ -194,4 +195,23 @@ fn normal_map_tag_is_local_to_the_principled_normal_socket() {
     rows[37][2] = 1.;
     mark_dependencies(&mut rows);
     assert_eq!([rows[20][2], rows[28][2], rows[36][2]], [1., 0., 0.]);
+}
+
+#[test]
+fn camera_emission_requires_a_spatially_constant_zero_density_volume() {
+    let mut args = vec![0; 28];
+    args[0] = 1;
+    args[23] = 2;
+    args[24] = 4;
+    let mut g = json!({"ops":[["constant",0,[],[[0,0,0,0]]],["constant",0,[],[[1,1,1,1]]],
+        ["constant",0,[],[[0.25,0.5,1,1]]],["path",0,[],[]],["math",2,[3,5,0],[]],
+        ["constant",0,[],[[2,2,2,2]]]],"leaves":[[13,0,args]]});
+    assert_eq!(camera_glow(&g), Some([0.5, 1., 2., 0.]));
+    g["ops"][4][2] = json!([5, 3, 0]);
+    assert_eq!(camera_glow(&g), Some([0.5, 1., 2., 0.]));
+    g["ops"][3][1] = json!(1);
+    assert_eq!(camera_glow(&g), None);
+    g["ops"][3][1] = json!(0);
+    g["leaves"][0][2][3] = json!(1);
+    assert_eq!(camera_glow(&g), None);
 }

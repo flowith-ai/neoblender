@@ -623,6 +623,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     float3 tp = f3(1.f), radiance = f3(0.f);
     unsigned depth = 0, mask = 1, ray = 1, transparent = 0, counts[3] = {};
     float previous = 0.f, coverage = 1.f;
+    bool in_volume = info.camera_glow[3] > 0.f;
     // Keep the residual of one stratified variate along a chain of
     // null and delta interfaces. Independent decisions at every pane
     // destroy stratification of rare paths (e.g. Fresnel reflection
@@ -639,6 +640,12 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         optixReorder(key, 8);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);
+        // Integrate only to the first visible surface or the far clip.
+        // Transparent surfaces retain the medium and update throughput.
+        if (mask == 1 && in_volume) {
+            float span = fmaxf(0.f, (hit.inst == ~0u ? end : hit.t) - start);
+            radiance += project_clamp(tp * v3(info.camera_glow) * span, cam[8][0]);
+        }
         if (hit.inst == ~0u) {
             float3 sky = project_clamp(tp * environment_radiance(d, mask == 1, window), cam[8][depth > 1 ? 1 : 0]);
             if (mask == 1 && extended) film[3] += f4(sky, 0);
@@ -651,6 +658,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         ProjectMesh m = project_mesh(hit.inst);
         SurfacePoint q = project_point(hit, o + d * hit.t, -d, m);
         Surface s = project_surface(hit, q, ray, depth, next1(rng), window);
+        if (mask == 1 && (m.flags & 16u)) in_volume = !q.back;
         bool provisional = false;
         if (mask == 1) {
             coverage -= avg3(tp) * sat(s.holdout);

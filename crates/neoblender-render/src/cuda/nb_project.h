@@ -18,6 +18,7 @@ struct ProjectInfo {
     float passes[4], alpha_cut;
     uint32_t mattes, normal, guides;
     uint32_t left, top, full_width, full_height;
+    float camera_glow[4];
 };
 struct ProjectEmitter {
     uint32_t placement, primitive;
@@ -38,5 +39,5 @@ struct ProjectLaunch {
     float *film;
     uint32_t first, rows, sample;
 };
-static_assert(sizeof(ProjectInfo) == 256 && sizeof(ProjectMesh) == 32, "project ABI");
+static_assert(sizeof(ProjectInfo) == 272 && sizeof(ProjectMesh) == 32, "project ABI");
 static_assert(sizeof(ProjectBuffers) == 12 * 8, "64-bit project pointers");
