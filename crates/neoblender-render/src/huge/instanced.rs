@@ -1210,6 +1210,10 @@ fn render_inner<'scope>(
     let mut shadows = Shadows::default();
     let mut features = features::Features {
         project: spec.project,
+        // On Metal, pruning even unreachable branches can perturb
+        // contraction and rounding in long visibility/volume loops. Keep
+        // the original program for these paths and for the film AO pass.
+        preserve_program: extended_film && ao_pass,
         ..Default::default()
     };
     // A fresh exporter may still be computing MikkTSpace and decoding
@@ -1232,6 +1236,7 @@ fn render_inner<'scope>(
         }
         .map_err(|e| material_error(m, &e))?;
         features.observe(m);
+        features.preserve_program |= program.medium;
         let n = code.len();
         offsets.push((
             n,
@@ -1317,6 +1322,7 @@ fn render_inner<'scope>(
         debug: &debug,
     };
     let inputs_separate = inputs.separate_channels;
+    features.preserve_program |= shadows.fallback;
     let mut plan = generator.build(inputs, max_regs, &features, &shadows, &layouts);
     // Studio R5 is a transport probe, isolated from the scoring build.
     // Never run two reconstructions over the same Combined pass.

@@ -189,7 +189,7 @@ impl Generator<'_> {
             debug
         };
         let debug = format!("{debug}#define NB_NODE_QUERIES {}\n", u8::from(features.queries));
-        let debug = if features.project && layouts.opcodes != 0 {
+        let debug = if features.prune() && layouts.opcodes != 0 {
             format!("{debug}#define NB_PROJECT_OPS 0x{:x}ULL\n", layouts.opcodes)
         } else {
             debug

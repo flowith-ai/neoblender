@@ -1618,7 +1618,7 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
             node_push(cl,aov,want,K_TOON,axis,w*base,w*base,angle,fade,n,0.f,0.f,float3(multi?1.f:0.f));
             continue;
         }
-#ifdef NB_INSTANCED
+#if defined(NB_INSTANCED) && !defined(NB_NO_FIBER)
         if(!NB_COMPACT && kind==15u){
             float randomFactor=1.f+2.f*(NODE_F(9)-.5f)*saturate(NODE_F(8));
             float beta=clamp(rough*randomFactor,.001f,1.f);
@@ -1707,6 +1707,7 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
 #else
         bool reflective=(caustics & 1u) != 0, refractive=(caustics & 2u) != 0;
 #endif
+#ifndef NB_NO_COAT
         if (reflective && coat > WEIGHT_CUTOFF) {
             float cr = saturate(NODE_F(9)), ca = cr * cr, ce = max(1.f, NODE_F(10)), mu = saturate(dot(cn, wi));
             float albedo = NB_RECIPROCAL_LAYER ? layer_reflection(tab,max(blur,ca),mu,ce) : mix(f0_from_ior(ce), 1.f, tab_s_ior(tab, ca, mu, ce));
@@ -1716,6 +1717,7 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
             float path = rsqrt(max(1.e-8f, 1.f - (1.f - mu * mu) / (ce * ce)));
             w *= max(0.f, 1.f - coat * albedo) * mix(float3(1), pow(max(NODE_RGB(11), 0.f), float3(path)), coat);
         }
+#endif
         cl.emission += w * NODE_RGB(23) * NODE_F(24);
         float3 sn = ensure_valid_specular_reflection(q.ng, wi, n);
 #ifdef NB_PROJECT_CAPTURE
@@ -1763,6 +1765,7 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
         float2 film = NB_COMPACT ? float2(0) : float2(NODE_F(21), NODE_F(22));
         float3 spec = max(NODE_RGB(17), 0.f);
         float3 cb = saturate(base);
+#ifndef NB_NO_METAL
         float metal = kind == 2u ? 1.f : saturate(NODE_F(5));
         if (metal > WEIGHT_CUTOFF) {
             float3 fss = kind == 2u ? cb : mix(cb, float3(1), 1.f / 21.f);
@@ -1772,6 +1775,8 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
                       axis, film, spec);
             w *= 1.f - metal;
         }
+#endif
+#ifndef NB_NO_TRANSMISSION
         float trans = kind == 3u || kind == 4u ? 1.f : saturate(NODE_F(6));
         if (thin && trans > WEIGHT_CUTOFF && maxc(w) > 0.f) {
             // Sum internal reflections in a parallel sheet. Only the transmitted
@@ -1803,6 +1808,7 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
             if(reflective||refractive) push_lobe(cl,glass,tw,ax,want,aov);
             w *= 1.f - trans;
         }
+#endif
         if (maxc(w) <= 0.f)
             continue;
         float f0 = saturate(2.f * max(NODE_F(16), 0.f) * f0_from_ior(ior));
