@@ -4,7 +4,10 @@ import unittest
 from types import SimpleNamespace as Stub
 
 import numpy as np
-from temporal import Recapture, animated_shader, deformed, first_source, identity, mirror_volume_action
+from temporal import (
+    Recapture, animated_shader, choose_instance, deformed, first_source,
+    identity, instance_choices, mirror_volume_action, pose_block,
+)
 
 
 class NodeTree:
@@ -133,6 +136,39 @@ class TemporalTests(unittest.TestCase):
             self.obj.data.loop_triangles["material_index"] = indices
             with self.assertRaises(Recapture):
                 self.sample()
+
+    def test_pose_block_keeps_affine_columns_and_duplicate_prototype_order(self):
+        transforms = np.arange(48, dtype=np.float32).reshape(3, 4, 4)
+
+        class Copies:
+            def __len__(self):
+                return 3
+
+            def foreach_get(self, field, out):
+                if field != "matrix_world":
+                    raise AssertionError(field)
+                out[:] = transforms.transpose(0, 2, 1).ravel()
+
+        order = [2, 0, 0, 1]
+        expected = [transforms[i, :3].T for i in order]
+        np.testing.assert_array_equal(pose_block(Copies())[order], expected)
+
+    def test_switch_only_known_unambiguous_meshes_of_the_same_owner(self):
+        a = ("original", ("first",), 77)
+        b = ("original", ("second",), 52)
+        records = [(a, [0], (0,)), (b, [1], (1,))]
+        capture = self.capture
+        capture["assets"][1]["count"] = 1
+        catalog = instance_choices(records, capture)
+        self.assertEqual(choose_instance(catalog, a, b, [0], capture), ([1], (1,)))
+        self.assertIsNone(choose_instance(catalog, a, ("other", b[1], 52), [0], capture))
+        self.assertIsNone(choose_instance(catalog, a, ("original", ("new",), 44), [0], capture))
+        ambiguous = instance_choices([*records, (b, [0], (0,))], capture)
+        self.assertIsNone(choose_instance(ambiguous, a, b, [0], capture))
+        capture["assets"][1]["count"] = 2
+        self.assertIsNone(choose_instance(catalog, a, b, [0], capture))
+        capture["materials"][0]["instance_fields"] = ["per_copy"]
+        self.assertIsNone(instance_choices(records, capture)[b[:2]])
 
     def test_instance_identity_includes_random_seed(self):
         self.obj.original = Stub(name_full="source")
