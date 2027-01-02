@@ -684,7 +684,9 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         // through silhouettes and repeated materials with different constants.
         // This scheduling hint never selects a shader or a random stream.
         unsigned key = hit.inst == ~0u ? 0u : 1u + ((project_mesh(hit.inst).flags >> 8) & 255u);
-        optixReorder(key, 8);
+        // A miss can still see a lamp. Without analytic lights there is
+        // no light loop or material to group on that lane, only the sky.
+        if (hit.inst != ~0u || !(info.features & PROJECT_NO_LAMPS)) optixReorder(key, 8);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);
         // Integrate only to the first visible surface or the far clip.

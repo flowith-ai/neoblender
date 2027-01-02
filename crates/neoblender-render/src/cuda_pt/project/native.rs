@@ -197,6 +197,7 @@ const ONE_DRAW: u32 = 1;
 const SIMPLE_FILM: u32 = 2;
 const NO_WALK: u32 = 4;
 const NO_GLOW: u32 = 8;
+const NO_LAMPS: u32 = 16;
 
 fn project_features(lamps: &[[Row; 6]], mesh_lights: bool, auxiliary: bool, scatter: bool, glow: bool) -> u32 {
     // Distant lights have no receiver-dependent distance falloff. For
@@ -207,6 +208,7 @@ fn project_features(lamps: &[[Row; 6]], mesh_lights: bool, auxiliary: bool, scat
         | (u32::from(!auxiliary) * SIMPLE_FILM)
         | (u32::from(!scatter) * NO_WALK)
         | (u32::from(!glow) * NO_GLOW)
+        | (u32::from(lamps.is_empty()) * NO_LAMPS)
 }
 
 // Project-only annotations on the validated program. Shadow rays consume

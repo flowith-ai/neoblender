@@ -6,7 +6,8 @@ fn project_specialization_keeps_mixed_local_lights_and_required_passes() {
     let mut sun = local;
     sun[0][3] = 2.;
     let single = |lamps: &[[Row; 6]], mesh| project_features(lamps, mesh, true, true, true);
-    assert_eq!(single(&[], true), ONE_DRAW);
+    assert_eq!(single(&[], true), ONE_DRAW | NO_LAMPS);
+    assert_eq!(single(&[], false), ONE_DRAW | NO_LAMPS);
     assert_eq!(single(&[local], false), ONE_DRAW);
     assert_eq!(single(&[sun, sun], true), ONE_DRAW);
     assert_eq!(single(&[sun, local], true), 0);
