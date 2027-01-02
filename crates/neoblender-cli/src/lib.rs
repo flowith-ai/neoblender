@@ -149,6 +149,16 @@ fn startup_crash_details(e: &str) -> Option<serde_json::Value> {
         "sandbox": field("Sandbox: ").and_then(|s| s.split_whitespace().next().map(str::to_string)),
     }))
 }
+// Preserve the I/O kind before flattening it into CLI diagnostics.
+// Missing files and missing directories have distinct localized OS messages.
+fn read_error(path: &std::path::Path, e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        format!("input not found: {}: {e}", path.display())
+    } else {
+        format!("read {}: {e}", path.display())
+    }
+}
+
 fn error_info(e: &str) -> (&'static str, &'static str) {
     if e.starts_with(".blend render:") {
         (
@@ -204,7 +214,7 @@ fn error_info(e: &str) -> (&'static str, &'static str) {
             "OBJECT",
             "Use an object id of the scene: neoblender eval <scene> --json lists them under summary.objects.",
         )
-    } else if e.contains("No such file or directory") {
+    } else if e.starts_with("input not found: ") || e.contains("No such file or directory") {
         ("INPUT_OR_OUTPUT_PATH", "Check the exact path in the message, current working directory and prior command status. Create the output parent directory if missing; do not run a dependent command until its input exists.")
     } else if e.contains("unknown")
         || e.contains("requires")
@@ -1338,7 +1348,7 @@ fn eval_with_sheet(
                     .map_err(|e| format!("read stdin: {}", e))?;
                 s
             }
-            Some(p) => std::fs::read_to_string(p).map_err(|e| format!("read {}: {}", p, e))?,
+            Some(p) => std::fs::read_to_string(p).map_err(|e| read_error(std::path::Path::new(p), e))?,
         };
 
         let r = session.eval_script(&src, true).map_err(|e| format!("DSL: {e}"))?;

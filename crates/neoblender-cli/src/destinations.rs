@@ -61,7 +61,27 @@ fn key(path: &Path, parents: &mut Vec<Key>) -> io::Result<Key> {
     }
     // Missing outputs may still share an existing ancestor via a symlink.
     // Resolve that ancestor first, then fold only the missing suffix.
+    // On Windows absolute() folds parent components even if the named
+    // directory is missing. Retain those directory requirements before
+    // normalization so a file cannot also be planned as "file/../other".
+    #[cfg(windows)]
+    for up in path.ancestors() {
+        if up.components().next_back() != Some(Component::ParentDir) {
+            continue;
+        }
+        let Some(dir) = up.parent().filter(|p| p.file_name().is_some()) else {
+            continue;
+        };
+        if !dir.is_dir() {
+            let required = resolve_file(&std::path::absolute(dir)?, parents)?;
+            parents.push(required);
+        }
+    }
     let absolute = std::path::absolute(path)?;
+    resolve_file(&absolute, parents)
+}
+
+fn resolve_file(absolute: &Path, parents: &mut Vec<Key>) -> io::Result<Key> {
     for ancestor in absolute.ancestors() {
         let Some(mut name) = existing(ancestor)? else { continue };
         let mut check_links = false;

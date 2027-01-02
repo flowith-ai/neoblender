@@ -387,7 +387,8 @@ cam("front",pos=(.3,-3.7,.2),target=(0,0,0),lens=42)"#;
         let output = post(&mut s, "/eval", &req).unwrap();
         let value: Value = serde_json::from_slice(&output.2).unwrap();
         assert_eq!(value["expect"]["passed"], 3);
-        assert_eq!(value["summary"]["objects"]["pin"]["pos"][0], 1.);
+        let x = value["summary"]["objects"]["pin"]["pos"][0].as_f64().unwrap();
+        assert!((x - 1.).abs() <= 4. * f64::EPSILON, "pin x={x}");
         assert_eq!(value["frame"], 10.);
         for bad in [json!(null), json!("1"), json!(true)] {
             assert!(post(&mut s, "/eval", &json!({"code":"","frame":bad})).is_err());

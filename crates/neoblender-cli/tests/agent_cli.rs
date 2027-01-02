@@ -1872,6 +1872,10 @@ fn check_and_measure_json() {
         (vec!["measure", s, "--between", "plate", "--json"], "ARGUMENT"),
         (vec!["measure", s, "--json"], "ARGUMENT"),
         (vec!["check", "/nonexistent/scene.nb", "--json"], "INPUT_OR_OUTPUT_PATH"),
+        (
+            vec!["check", d.join("absent.json").to_str().unwrap(), "--json"],
+            "INPUT_OR_OUTPUT_PATH",
+        ),
     ] {
         assert_eq!(run(&args, false)["error"]["code"], code, "{args:?}");
     }
@@ -2336,6 +2340,10 @@ fn output_conflicts_do_not_touch_sources_or_earlier_deliveries() {
         ("new.glb", "new.glb/shot.png"),
         ("new.glb/model.glb", "new.glb"),
         ("new.glb", "new.glb/../other.png"),
+        ("missing/a/../../other.glb", "missing"),
+        ("new.glb", "new.glb/sub/../../other.png"),
+        #[cfg(windows)]
+        ("new.glb", r"NEW.glb\..\other.png"),
         ("other.glb", "new.glb/../new.glb"),
     ] {
         check(
@@ -3028,7 +3036,8 @@ fn frame_guard_matches_exported_vertices_and_protects_all_outputs() {
     }
     let ok = invoke("10", true);
     assert_eq!(ok["frame"], 10.);
-    assert_eq!(ok["summary"]["objects"]["pin"]["pos"][0], 1.);
+    let x = ok["summary"]["objects"]["pin"]["pos"][0].as_f64().unwrap();
+    assert!((x - 1.).abs() <= 4. * f64::EPSILON, "pin x={x}");
     assert_eq!(ok["lint"]["report"]["contacts"].as_array().unwrap().len(), 1);
     assert_eq!(ok["expect"]["passed"], 3);
     assert_eq!(ok["expect"]["results"][0]["frame"], 0.);

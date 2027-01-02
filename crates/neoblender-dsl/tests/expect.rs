@@ -155,7 +155,7 @@ fn watertight_and_check() {
     .unwrap();
     let src = format!(
         "a = box(1,1,1) | ground()\ntube = load(\"{}\") | move(3,0,0)\n",
-        obj.display()
+        obj.to_string_lossy().replace('\\', "/")
     );
     assert!(one(&format!("{src}expect(\"watertight\", a)")).pass);
     let r = one(&format!("{src}expect(\"watertight\", tube)"));
@@ -336,7 +336,7 @@ fn flange_src() -> String {
 /// about 4.3 mm from the flange: lint was clean, a declared touch caught it.
 #[test]
 fn flange_bolts_touch_and_the_old_floating_ones_are_caught() {
-    let src = flange_src();
+    let src = flange_src().replace("\r\n", "\n");
     let shipped = eval(&src).verify_expectations(None).unwrap();
     assert!(shipped.all_passed(), "{}", shipped.to_full_text());
     let seated = &shipped.results[0];
