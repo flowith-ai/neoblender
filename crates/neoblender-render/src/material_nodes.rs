@@ -261,19 +261,24 @@ impl Program {
     // reads. The same source can therefore serve different animation frames.
     #[cfg(test)]
     pub(crate) fn specialize(&self, single_light: bool) -> Option<String> {
-        self.emit_graph(single_light, false)
+        self.emit_graph(single_light, false, 40)
     }
 
     #[cfg(feature = "huge-scenes")]
     pub(crate) fn specialize_compact(&self) -> Option<String> {
-        self.emit_graph(false, true)
+        self.emit_graph(false, true, 44)
+    }
+
+    #[cfg(feature = "huge-scenes")]
+    pub(crate) fn specialize_cutout(&self) -> Option<String> {
+        self.emit_graph(false, true, 128)
     }
 
     #[cfg(any(test, feature = "huge-scenes"))]
-    fn emit_graph(&self, single_light: bool, compact: bool) -> Option<String> {
+    fn emit_graph(&self, single_light: bool, compact: bool, limit: usize) -> Option<String> {
         use std::fmt::Write;
         let count = self.rows[11][0] as usize;
-        if count > if compact { 44 } else { 40 } {
+        if count > limit {
             return None;
         }
         // The unrolled evaluator is independent of the lighting estimator.

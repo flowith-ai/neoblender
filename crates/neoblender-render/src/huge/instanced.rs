@@ -69,8 +69,19 @@ struct Layouts {
 
 impl Layouts {
     fn observe(&mut self, p: &mut Program) {
+        self.observe_surface(p, false)
+    }
+
+    fn observe_surface(&mut self, p: &mut Program, project: bool) {
         p.rows[8][3] = 0.;
-        let Some(body) = p.specialize_compact() else {
+        // Cutouts can evaluate the same surface hundreds of times along
+        // one ray. Reuse the layout budget for larger transparent graphs.
+        let body = if project && p.transparent && !p.medium && !p.queries && p.rows[7][3] != 0. {
+            p.specialize_cutout()
+        } else {
+            p.specialize_compact()
+        };
+        let Some(body) = body else {
             self.fallback = true;
             return;
         };
@@ -595,6 +606,10 @@ struct Shadows {
 }
 impl Shadows {
     fn add(&mut self, m: &Value, program: &mut Program) -> u32 {
+        self.add_surface(m, program, false)
+    }
+
+    fn add_surface(&mut self, m: &Value, program: &mut Program, project: bool) -> u32 {
         if program.medium {
             let graph = &m["node_graph"];
             let clear = graph["leaves"].as_array().unwrap().iter().all(|leaf| {
@@ -618,7 +633,7 @@ impl Shadows {
         if !program.transparent || opaque_for_shadow(m) {
             return 4;
         }
-        if let Some((body, ray_dependent)) = Self::slice(m, &program.rows) {
+        if let Some((body, ray_dependent)) = Self::slice(m, &program.rows, project) {
             let id = self.bodies.iter().position(|x| x == &body).unwrap_or(self.bodies.len());
             if id < 24 {
                 if id == self.bodies.len() {
@@ -635,7 +650,7 @@ impl Shadows {
         0
     }
 
-    fn slice(m: &Value, rows: &[[f32; 4]]) -> Option<(String, bool)> {
+    fn slice(m: &Value, rows: &[[f32; 4]], project: bool) -> Option<(String, bool)> {
         use std::fmt::Write;
         let graph = &m["node_graph"];
         let ops = graph["ops"].as_array()?;
@@ -686,7 +701,7 @@ impl Shadows {
             .zip(&live)
             .any(|(op, used)| *used && op[0] == "path" && matches!(op[1].as_u64(), Some(1 | 2 | 5)));
         let n = live.iter().filter(|v| **v).count();
-        if n == 0 || n > 32 {
+        if n == 0 || n > if project { 64 } else { 32 } {
             return None;
         }
         let mut out = format!("float4 r[{n}];float3 t=0;\n");
@@ -1212,7 +1227,7 @@ fn render_inner<'scope>(
             u32::from(program.medium) * 2
                 + u32::from(program.transparent)
                 + 128 * u32::from(program.queries)
-                + shadows.add(m, &mut program)
+                + shadows.add_surface(m, &mut program, spec.project)
                 + 64 * u32::from(may_emit(m))
                 + 32 * u32::from(
                     m["node_graph"]["leaves"]
@@ -1231,7 +1246,7 @@ fn render_inner<'scope>(
             return Err(format!("{} exceeds 384 live node registers", m["name"]));
         }
         max_regs = max_regs.max(live);
-        layouts.observe(&mut program);
+        layouts.observe_surface(&mut program, spec.project);
         code.extend(program.rows);
         if pending {
             let id = m["node_attr"].as_u64().ok_or("missing attribute id")?;
@@ -3841,6 +3856,9 @@ mod tests {
         assert_eq!(shadows.add(&m, &mut program), 0);
         assert!(shadows.fallback);
         assert!(shadows.bodies.is_empty());
+        let mut project = Shadows::default();
+        assert_eq!(project.add_surface(&m, &mut program, true), 16);
+        assert!(!project.fallback);
     }
 
     #[test]
