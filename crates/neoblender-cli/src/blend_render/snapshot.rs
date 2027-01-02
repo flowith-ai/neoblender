@@ -202,6 +202,16 @@ struct Store {
     limit: u64,
 }
 
+// On Unix the lock belongs to the open file description. A concurrent
+// fork can retain a duplicate until exec, even with close-on-exec set.
+struct CacheLock(File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Store {
     fn configured() -> Option<Self> {
         let mib = match env::var_os("NEOBLENDER_EXPORT_CACHE_MB") {
@@ -233,7 +243,7 @@ impl Store {
         })
     }
 
-    fn lock(&self) -> io::Result<File> {
+    fn lock(&self) -> io::Result<CacheLock> {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -254,7 +264,7 @@ impl Store {
             .write(true)
             .open(self.root.join(".write.lock"))?;
         file.try_lock()?;
-        Ok(file)
+        Ok(CacheLock(file))
     }
 
     // The write lock covers restore, eviction and the atomic rename, never
@@ -716,8 +726,11 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
             let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-            let path = env::temp_dir().join(format!("nb-snapshot-{}-{id}", std::process::id()));
+            let path = env::temp_dir().join(format!("nb-snapshot-{}-{id}-{serial}", std::process::id()));
             fs::create_dir(&path).unwrap();
             let path = path.canonicalize().unwrap();
             for name in ["scene.blend", "lib.blend", "tex.png", "app"] {
@@ -825,6 +838,18 @@ mod tests {
             assert!(!t.hit);
         }
     }
+    #[test]
+    fn dropping_the_guard_releases_the_lock_even_with_a_duplicate_handle() {
+        let fx = Fixture::new();
+        let t = fx.ticket();
+        let held = t.store.lock().unwrap();
+        let duplicate = held.0.try_clone().unwrap();
+        assert!(t.store.lock().is_err());
+        drop(held);
+        let _next = t.store.lock().unwrap();
+        drop(duplicate);
+    }
+
     #[test]
     fn restores_only_data_and_requires_all_new_film_inputs_to_match() {
         let fx = Fixture::new();
