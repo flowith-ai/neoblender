@@ -25,6 +25,11 @@ pub(super) fn compact(p: &mut Program) -> usize {
     let leaves = rows[11][1] as usize;
     for j in 0..leaves {
         let start = ip + 8 * j;
+        // Tag a direct Normal Map producer in the spare header lane
+        // before register reuse erases its identity. A height derivative
+        // (including auto-bump on top of a map) needs the bump correction.
+        let normal = rows[start + 1][2] as usize;
+        rows[start][3] = if rows[offsets[normal]][0] == 14. { 1. } else { 0. };
         // Leaf header z references the automatic displacement normal.
         last[rows[start][2] as usize] = n;
         for &v in rows[start + 1..start + 8].iter().flatten() {
@@ -163,6 +168,12 @@ mod tests {
         let normal = 12 + 2 * 5;
         let bump = normal + 2 * 4;
         let leaf = bump + 3 * 4;
+        assert_eq!(p.rows[leaf][3], 1.);
+        let mut derivative = desc.clone();
+        derivative["node_graph"]["leaves"][0][2][2] = json!(4);
+        let mut bumped = read(&derivative).unwrap();
+        compact(&mut bumped);
+        assert_eq!(bumped.rows[leaf][3], 0.);
         assert_eq!(p.rows[leaf][2], p.rows[bump][3]);
         assert_eq!(p.rows[leaf + 1][2], p.rows[normal][3]);
         assert_ne!(p.rows[leaf][2], p.rows[leaf + 1][2]);
