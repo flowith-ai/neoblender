@@ -153,11 +153,13 @@ def ies_profile(n):
 
 
 class Compiler:
+    AUTO_BUMP_WIDTH = 0.1
+
     def __init__(self, out, images):
         self.out, self.images = out, images
         self.ops, self.leaves = [], []
         # Automatic displacement uses a tenth of a ray differential.
-        self.bump_width = 0.1
+        self.bump_width = self.AUTO_BUMP_WIDTH
         self.emitted = {}
         self.seen, self.const = {}, {}
         self.channels = []
@@ -1122,7 +1124,9 @@ class Compiler:
             )
             base = self.coord("Normal")
             previous = self.bump_width
-            self.bump_width = 1.0
+            # Cycles sets the implicit Bump node's distance to 1.0.
+            # Its filter keeps the default tenth of a ray differential.
+            self.bump_width = self.AUTO_BUMP_WIDTH
             try:
                 heights = [
                     self.emit("vector", [self.input(socket, shift), base, self.zero, self.zero], 8)

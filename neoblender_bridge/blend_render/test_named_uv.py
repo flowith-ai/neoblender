@@ -52,3 +52,30 @@ class NamedUV(unittest.TestCase):
         sub = c.ops[add[2][1]]
         self.assertEqual(sub[:2], ["vector", 1])
         self.assertEqual(sub[2][:2], [y, center])
+
+    def test_projected_displacement_filter_is_independent_of_linked_bump(self):
+        c = self.c
+        c.bump_width = 0.75
+        base = c.coord("Normal")
+        linked = c.emit("bump", [c.zero, c.one, c.one, base, c.one, c.one])
+        c.leaves.append([2, 0, [c.one, c.one, linked]])
+        root = Stub(type="BSDF_DIFFUSE")
+        displacement = Stub(type="MATH", name="Multiply")
+
+        class Sockets(list):
+            def __getitem__(self, key):
+                return super().__getitem__(2 if key == "Displacement" else key)
+
+        sockets = Sockets([Stub(is_linked=node is not None, links=[Stub(from_node=node)])
+                           for node in (root, None, displacement)])
+        out = Stub(type="OUTPUT_MATERIAL", is_active_output=True, target="ALL", inputs=sockets)
+        mat = Stub(node_tree=Stub(nodes=[out]), displacement_method="BUMP")
+        with patch.object(c, "shader_link"), patch.object(c, "input", lambda _, axis: c.coord("UV", axis)):
+            graph = c.compile(root, mat)["node_graph"]
+        reference = graph["bump_reference"]
+        bump = c.ops[c.leaves[0][2][2]]
+        self.assertEqual(c.ops[reference][3][0][0], 0.1)
+        self.assertEqual([op[3][0][0] for op in c.ops if op[0] == "coord" and op[1] >= 32], [0.1, 0.1])
+        self.assertEqual(bump[2][3], reference)
+        self.assertEqual(bump[3][0][0], 0.75)
+        self.assertEqual(c.bump_width, 0.75)
