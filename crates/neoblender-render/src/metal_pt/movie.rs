@@ -24,7 +24,41 @@ pub(super) struct Film {
     saved: Vec<u8>,
     cap: usize,
     row: usize,
+    primed: bool,
     pressure: crate::metal_budget::Pressure,
+}
+
+fn initial_rows(row: usize, cap: usize, align: usize) -> usize {
+    // Ramp up within the first strip. Keep the next strip at its usual
+    // global offset, including the 8-row wavefront alignment.
+    let quarter = (cap / (4 * align)) * align;
+    if quarter == 0 || row >= cap {
+        cap
+    } else if row < 2 * quarter {
+        quarter
+    } else {
+        cap - row
+    }
+}
+
+#[test]
+fn resident_movie_starts_with_aligned_subdivisions() {
+    for align in [1, 8] {
+        for cap in (align..=1080).step_by(align) {
+            let mut row = 0;
+            while row < cap {
+                let rows = initial_rows(row, cap, align);
+                assert!(rows > 0 && rows.is_multiple_of(align));
+                row += rows;
+            }
+            assert_eq!(row, cap);
+            assert_eq!(initial_rows(row, cap, align), cap);
+        }
+    }
+    assert_eq!(
+        [0, 136, 272, 544].map(|r| initial_rows(r, 544, 8)),
+        [136, 136, 272, 544]
+    );
 }
 
 impl Film {
@@ -43,7 +77,18 @@ impl Film {
         let limit = ((PATHS / per_row) / align).max(1) * align;
         let bands = height.div_ceil(limit);
         self.cap = self.cap.min(height.div_ceil(bands).div_ceil(align) * align);
-        (self.row, self.cap.min(height - self.row))
+        let rows = self.cap.min(height - self.row);
+        // Only subdivide the first full resident strip per session, not
+        // every frame, shutter sample, or the separate ETA probe.
+        let rows = if !self.primed
+            && params.env_solid & still_sampling::QUALITY != 0
+            && per_row.saturating_mul(self.cap) > (1 << 18)
+        {
+            initial_rows(self.row, self.cap, align).min(rows)
+        } else {
+            rows
+        };
+        (self.row, rows)
     }
 
     fn reduce(&mut self, rows: usize, alignment: usize) -> bool {
@@ -180,7 +225,7 @@ impl Film {
         }
         // Timing only influences future work. A valid film is not invalidated
         // by unavailable driver timestamps or a temporarily busy desktop.
-        if rows == self.cap
+        if (rows == self.cap || !self.primed)
             && self
                 .pressure
                 .observe([cb.GPUStartTime(), cb.GPUEndTime()], crate::metal_budget::LIMIT_MS)
@@ -190,6 +235,7 @@ impl Film {
         }
         commands.push(cb);
         self.row += rows;
+        self.primed |= self.row >= self.cap || self.row >= height;
         if self.row < height {
             return Ok(false);
         }
