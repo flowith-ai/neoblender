@@ -12,6 +12,7 @@ use std::{
 
 pub(super) type Pipes = BTreeMap<&'static str, Obj<dyn MTLComputePipelineState>>;
 type Archive = Obj<dyn MTLBinaryArchive>;
+type Entry = (&'static str, Obj<dyn MTLFunction>);
 
 fn directory() -> Option<PathBuf> {
     match std::env::var_os("NB_INSTANCED_ARCHIVES") {
@@ -94,9 +95,9 @@ pub(super) fn compile(
         desc.setComputeFunction(Some(f));
         desc
     };
-    let build = |archive: Option<&Archive>| -> Result<Pipes> {
+    let build = |entries: &[Entry], archive: Option<&Archive>| -> Result<Pipes> {
         let mut pipes = Pipes::new();
-        for (name, f) in &functions {
+        for (name, f) in entries {
             let desc = descriptor(f);
             let options = if let Some(a) = archive {
                 desc.setBinaryArchives(Some(&NSArray::from_slice(&[&**a])));
@@ -115,10 +116,26 @@ pub(super) fn compile(
     let mut reason = Vec::new();
     let mut pipes = None;
     let mut write_ms = 0.;
+    // Keep the device's non-Send archives on their creating threads.
+    // The small film and queue kernels can compile in parallel with the
+    // path tracer. Old, complete archives remain usable with the same key.
+    let split = project && functions.len() > 1;
+    let mut size = None;
     if let Some(path) = &path {
+        let support = path.with_extension("support.metalarc");
         status = "empty";
         if path.is_file() {
-            match open(device, Some(path)).and_then(|a| build(Some(&a))) {
+            let restore = || -> Result<Pipes> {
+                let main = open(device, Some(path))?;
+                if !split || !support.is_file() {
+                    return build(&functions, Some(&main));
+                }
+                let mut loaded = build(&functions[..1], Some(&main))?;
+                let rest = open(device, Some(&support))?;
+                loaded.extend(build(&functions[1..], Some(&rest))?);
+                Ok(loaded)
+            };
+            match restore() {
                 Ok(p) => {
                     pipes = Some(p);
                     status = "hit";
@@ -130,35 +147,57 @@ pub(super) fn compile(
             }
         }
         if pipes.is_none() {
-            // Harvest once, then instantiate from that same archive. On an
-            // unsupported driver or an unwritable cache rendering still works.
-            let harvest = || -> Result<Archive> {
-                let a = open(device, None)?;
-                for (_, f) in &functions {
-                    a.addComputePipelineFunctionsWithDescriptor_error(&descriptor(f))
+            let harvest = |entries: &[Entry], dst: &Path| -> Result<(Pipes, f64, Option<String>)> {
+                let archive = open(device, None)?;
+                for (_, f) in entries {
+                    archive
+                        .addComputePipelineFunctionsWithDescriptor_error(&descriptor(f))
                         .map_err(|e| e.localizedDescription().to_string())?;
                 }
-                Ok(a)
+                let built = build(entries, Some(&archive))?;
+                let before = ms();
+                let error = publish(&archive, dst).err();
+                Ok((built, ms() - before, error))
             };
-            match harvest().and_then(|a| Ok((build(Some(&a))?, a))) {
-                Ok((p, a)) => {
+            let compiled = if split {
+                std::thread::scope(|scope| {
+                    let helper = std::thread::Builder::new()
+                        .name("film-pipelines".into())
+                        .spawn_scoped(scope, || autoreleasepool(|_| harvest(&functions[1..], &support)))
+                        .map_err(|e| e.to_string())?;
+                    let main = harvest(&functions[..1], path);
+                    let (rest, duration, warning) = helper.join().map_err(|_| "film pipeline worker failed")??;
+                    let (mut main, time, message) = main?;
+                    main.extend(rest);
+                    reason.extend(warning);
+                    Ok((main, time.max(duration), message))
+                })
+            } else {
+                harvest(&functions, path)
+            };
+            match compiled {
+                Ok((p, elapsed, warning)) => {
                     pipes = Some(p);
-                    let before = ms();
-                    if let Err(e) = publish(&a, path) {
-                        reason.push(e);
-                    }
-                    write_ms = ms() - before;
+                    write_ms = elapsed;
+                    reason.extend(warning);
                 }
                 Err(e) => reason.push(e),
             }
         }
+        size = fs::metadata(path).ok().map(|m| {
+            let extra = if split {
+                fs::metadata(&support).map_or(0, |m| m.len())
+            } else {
+                0
+            };
+            m.len().saturating_add(extra)
+        });
     }
     let fallback = pipes.is_none();
     let pipes = match pipes {
         Some(p) => p,
-        None => build(None)?,
+        None => build(&functions, None)?,
     };
-    let size = path.as_ref().and_then(|p| fs::metadata(p).ok()).map(|m| m.len());
     Ok((
         pipes,
         json!({"status":status,"key":key,"entries":names,"bytes":size,"ir_ms":ir_ms,"write_ms":write_ms,"total_ms":ms(),"fallback":fallback,"errors":reason}),
