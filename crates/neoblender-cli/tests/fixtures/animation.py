@@ -27,3 +27,15 @@ bpy.ops.wm.save_as_mainfile(filepath=str(folder / "animation.blend"))
 scene.render.use_motion_blur = True
 scene.render.motion_blur_shutter = 0.7
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "exposure.blend"))
+# More than one curve acceleration-structure slice. A stationary
+# emitter must keep every slice while the camera moves.
+scene.render.use_motion_blur = False
+bpy.ops.object.particle_system_add()
+settings = bpy.context.object.particle_systems[-1].settings
+settings.type = "HAIR"
+settings.render_type = "PATH"
+settings.count = 9000
+settings.hair_length = 0.5
+settings.render_step = 3
+settings.radius_scale = 0.012
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "strands.blend"))

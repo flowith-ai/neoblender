@@ -1605,6 +1605,10 @@ fn render_inner<'scope>(
             }
         }
     }
+    // The snapshot uses logical, unsplit assets. Each new placement
+    // stream needs the same expansion into physical curve slices, even
+    // when all of the corresponding BLAS and buffers are reused.
+    let source_assets = (shared && c.strands != 0).then(|| spec.assets.clone());
     let parts = ribbons::partition(&mut spec.assets)?;
     let meshes = build_budget::Meshes::new(&spec.assets)?;
     let mut copies = Vec::new();
@@ -1620,7 +1624,9 @@ fn render_inner<'scope>(
             }
         })
         .collect::<Result<Vec<_>>>()?;
-    if !parts.is_empty() {
+    // Cluster mutates the shared control-point and root buffers in place.
+    // The retained acceleration structures refer to that first ordering.
+    if !parts.is_empty() && step == 0 {
         ribbons::cluster(
             &spec.assets,
             &parts,
@@ -3615,6 +3621,9 @@ fn render_inner<'scope>(
                     atlas,
                     buffer: program_buffer,
                 });
+            }
+            if let Some(assets) = source_assets {
+                spec.assets = assets;
             }
             film.capture = Some((dir.to_owned(), spec));
             film.step += 1;

@@ -787,6 +787,22 @@ fn animation_matches_stills_and_verifies_resume() {
     }
     assert_ne!(images[0], images[1]);
     assert_eq!(images[0], images[2]);
+    #[cfg(target_os = "macos")]
+    {
+        let hair = invoke(
+            &dir,
+            &["strands.blend", "--samples", "4", "--png-sequence", "hair"],
+            true,
+        );
+        let retained = &hair["artifacts"][0]["details"]["frames"][1]["sequence"];
+        assert!(retained["blas_reused"].as_u64().unwrap() >= 4);
+        invoke(
+            &dir,
+            &["strands.blend", "--samples", "4", "--frame", "4", "--out", "hair.png"],
+            true,
+        );
+        assert_eq!(read("hair/frame-000004.png"), read("hair.png"));
+    }
     let resume = [&args[..], &["--resume"]].concat();
     fs::remove_file(dir.join("frames/frame-000004.png")).unwrap();
     let done = invoke(&dir, &resume, true);
