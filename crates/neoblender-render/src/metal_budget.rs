@@ -414,8 +414,16 @@ mod tests {
         b.allow_serial_tail();
         assert_eq!(launch, (b.rate.next, b.rate.cap));
         assert!(b.rate.cap <= SERIAL_PATHS && b.target() < LIMIT_MS);
-        b.record(0, (launch.0 / 512) as u32, 90.);
-        assert!(b.rate.next < launch.0);
+        let first = b.next(0, 1024);
+        b.record(0, first, 90.);
+        // A trial halves the actual grant and keeps the nominal budget
+        // so that the next completed interval can restore it.
+        let reduced = b.next(first, 1024 - first);
+        assert!(b.trial_pending());
+        assert_eq!(reduced, first / 2);
+        b.record(first, reduced, 26.);
+        assert!(!b.trial_pending());
+        assert_eq!(b.next(first + reduced, 1024 - first - reduced), first);
     }
 
     #[test]
