@@ -757,6 +757,16 @@ fn wave_rows(w: u32, h: u32, lanes: u32, expensive: bool) -> u32 {
     (budget / w / lanes).clamp(1, h)
 }
 
+// A cone with half-angle a covers (1 - cos(a)) of a hemisphere.
+// An extra camera-segment proposal is worthwhile only for a small
+// solid angle. Broad spots should keep the ordinary free-flight draw.
+const BEAM_COS: f32 = 1. - 1. / 16.;
+fn needs_beam_sampling(lamps: &[[[f32; 4]; 6]]) -> bool {
+    lamps
+        .iter()
+        .any(|l| l[0][3] == 5. && l[1][0] >= BEAM_COS && l[4][3] as u32 & 32 != 0)
+}
+
 /// Specialize only properties shared by every emitter after live edits.
 /// A variable count avoids unrolling long lists or keying the pipeline
 /// archive by arbitrary scene sizes. Position, color and power stay dynamic.
@@ -1083,6 +1093,9 @@ fn render_inner<'scope>(
     };
     let light_code = lamp_defines(&spec.lamps);
     let mut debug = format!("{debug}{light_code}");
+    if spec.project && needs_beam_sampling(&spec.lamps) {
+        debug.push_str(&format!("#define NB_BEAM_COS {BEAM_COS}f\n"));
+    }
     if spec.project && spec.materials.iter().any(|m| m["integrate_emission"] == true) {
         debug.push_str("#define NB_RADIANT_MEDIA 1\n");
     }
@@ -3399,6 +3412,23 @@ mod tests {
         assert!(!lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
         lamp[0][3] = 5.;
         assert!(lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
+    }
+
+    #[test]
+    fn beam_sampling_requires_a_narrow_spot_affecting_volume() {
+        let mut wide = [[0.; 4]; 6];
+        wide[0][3] = 5.;
+        wide[1][0] = 0.7;
+        wide[4][3] = 62.;
+        let mut narrow = wide;
+        narrow[1][0] = BEAM_COS;
+        assert!(!needs_beam_sampling(&[wide]));
+        assert!(needs_beam_sampling(&[wide, narrow]));
+        narrow[4][3] = 30.;
+        assert!(!needs_beam_sampling(&[wide, narrow]));
+        narrow[4][3] = 62.;
+        narrow[0][3] = 1.;
+        assert!(!needs_beam_sampling(&[narrow]));
     }
 
     #[test]

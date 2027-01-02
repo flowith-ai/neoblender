@@ -419,7 +419,7 @@ __attribute__((always_inline)) inline device const float4 *medium_eval(
 }
 #endif
 #if NB_SCATTERING
-#if defined(NB_SPOT_CONES) && defined(NB_PROJECT_CAPTURE)
+#if defined(NB_BEAM_COS) && defined(NB_PROJECT_CAPTURE)
 #define NB_VOLUME_SPOTS 1
 #endif
 struct MediumSpan{
@@ -660,6 +660,11 @@ inline uint lamp_kind(constant LampData &l){
 #endif
 }
 #if NB_VOLUME_SPOTS
+// Selection and exclusion must use exactly the same predicate in a
+// mixture of ordinary spots and collimated beams.
+inline bool volume_beam(constant LampData &l){
+    return lamp_kind(l)==5u && l.x.x>=NB_BEAM_COS && (uint(l.power.w)&32u);
+}
 struct SpotDraw{float t,invPdf;int id;float2 disk;};
 // A narrow cone intersects only a small fraction of a long fog segment.
 // Pick a spot uniformly, then sample a truncated Cauchy distribution about
@@ -668,12 +673,12 @@ struct SpotDraw{float t,invPdf;int id;float2 disk;};
 inline SpotDraw volume_spot(thread const SceneBuffers &b,uint count,ray r,float dist,float4 u){
     SpotDraw v={};
     uint spots=0;
-    for(uint i=0;i<count;i++)spots+=uint(lamp_kind(b.lights[i])==5u);
+    for(uint i=0;i<count;i++)spots+=uint(volume_beam(b.lights[i]));
     if(!spots)return v;
     uint pick=min(uint(u.x*float(spots)),spots-1);
     for(uint i=0;i<count;i++){
         constant LampData &l=b.lights[i];
-        if(lamp_kind(l)!=5u || pick-- != 0u)continue;
+        if(!volume_beam(l) || pick-- != 0u)continue;
         float3 axis=l.z.xyz,delta=r.origin-l.center.xyz;
         float3 across=r.direction-axis*dot(r.direction,axis);
         float denom=max(dot(across,across),1.e-8f);
@@ -1112,9 +1117,8 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
         if(i!=last && lamp_next(mass,u.x,upper,budget))continue;
         uint kind=lamp_kind(l);
 #if NB_VOLUME_SPOTS
-        // Keep the original probabilities of non-spot lights. A spot on
-        // the camera segment has its own distance and light proposal.
-        if(spot==-2 && kind==5u)return v;
+        // Only the narrow beams receive a separate distance proposal.
+        if(spot==-2 && volume_beam(l))return v;
 #endif
 #ifdef NB_LAMP_POLICY
         // Cycles tests the bounce limit after the light draw. Rejecting
