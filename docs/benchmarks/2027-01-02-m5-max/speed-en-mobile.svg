@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 228" role="img" aria-labelledby="title" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif">
+  <title id="title">Up to 3.33× the speed of Cycles at matched quality on Apple M5 Max. Peak on 1080p Flange. Faster matches in 4/10 scenes at 1080p and 2/3 at 4K.</title>
+  <rect width="100%" height="100%" fill="#14233c"/>
+  <g transform="translate(24 19)" fill="none" stroke="#98d7ff" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="1" y="2" width="23" height="16" rx="2.5"/>
+    <path d="M9 23h7m-4-5v5M6 13l4-5 4 4 3-3 3 4"/>
+  </g>
+  <text x="60" y="39" font-size="27" font-weight="600" fill="#f8faff" text-anchor="start">Apple M5 Max</text>
+  <text x="24" y="77" font-size="23" font-weight="400" fill="#c8d6e9" text-anchor="start">Metal · Matched quality vs Cycles 5.3.0</text>
+  <path d="M0 16 16 0M2 0h14v14" transform="translate(509 22)" stroke="#98d7ff" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M187 99v107m186-107v107" stroke="#395377"/>
+  <text x="94" y="139" font-size="45" font-weight="700" fill="#98d7ff" text-anchor="middle" letter-spacing="-1">3.33×</text>
+  <text x="94" y="172" font-size="23" font-weight="600" fill="#f8faff" text-anchor="middle">Top median</text>
+  <text x="94" y="202" font-size="21" font-weight="400" fill="#c8d6e9" text-anchor="middle">1080p Flange</text>
+  <text x="280" y="139" font-size="45" font-weight="700" fill="#98d7ff" text-anchor="middle" letter-spacing="-1">1.06×</text>
+  <text x="280" y="172" font-size="23" font-weight="600" fill="#f8faff" text-anchor="middle">1080p mean</text>
+  <text x="280" y="202" font-size="21" font-weight="400" fill="#c8d6e9" text-anchor="middle">4/10 wins</text>
+  <text x="466" y="139" font-size="45" font-weight="700" fill="#98d7ff" text-anchor="middle" letter-spacing="-1">0.91×</text>
+  <text x="466" y="172" font-size="23" font-weight="600" fill="#f8faff" text-anchor="middle">4K mean</text>
+  <text x="466" y="202" font-size="21" font-weight="400" fill="#c8d6e9" text-anchor="middle">2/3 wins</text>
+</svg>
