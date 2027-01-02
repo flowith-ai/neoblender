@@ -10731,20 +10731,20 @@ impl GpuAnimSession {
             quality_flags,
             large_geometry,
             // Match the existing directional closure only when all slots
-            // are ordinary. Alpha, textured paths, fog and raster shading
-            // use the general shader. No change to the transport model.
+            // are ordinary. Keep the general shader for alpha, fog and
+            // raster passes. Opaque scenes opt in at dispatch only for
+            // dense movie strips, where the closure is invariant.
             movie_shade: (quality
                 && ctx.transport.directional != 0
                 && ids[1].is_empty()
                 && ordinary_lobes(&mats)
-                && has_transmission
                 && crate::pathtracer::reciprocal_bsdf())
             .then(|| {
                 let mut shade = ShadeSpec::for_still(true, 1, &lights, ls.sel_pdf.len() as u32);
-                // The packed directional variant and a fixed rectangle
-                // table have distinct shader layouts. Mixed lights may
-                // still use the material's proven bound on lobe count.
-                if shade.rect_entries == 0 {
+                // Opaque surfaces use the fixed slots with or without
+                // the rectangle table. Only pack a transmitting closure
+                // when its lobe bound is known and the table is absent.
+                if has_transmission && shade.rect_entries == 0 {
                     shade.lobe_limit = still_lobe_limit(mats.iter().map(|m| (m.p1, m.flags, m.proc_)));
                     shade.fixed_lobes = shade.lobe_limit == 0;
                 }
@@ -11469,32 +11469,6 @@ impl GpuAnimSession {
         );
         if use_wf || repair.is_some() {
             let wfc = g.wf_common()?;
-            let wfs = g.wf_spec(
-                self.has_transparent,
-                has_volume,
-                self.has_transmission,
-                raster,
-                false,
-                params.precise_hit != 0,
-                self.movie_shade
-                    .filter(|shade| {
-                        !has_volume
-                            && !raster
-                            && repair.is_none()
-                            && (shade.rect_entries == 0 || shade.rect_entries == params.n_sel)
-                    })
-                    .unwrap_or_else(|| ShadeSpec {
-                        animation_lights: if repair.is_some() || self.quality_flags != 0 {
-                            fixed_light_count(params.n_sel)
-                        } else {
-                            0
-                        },
-                        ..Default::default()
-                    }),
-                false,
-                params.medium.liquid_offset != 0,
-                params.single_fog_mode(),
-            )?;
             let full_batch = animation_batch_limit(paced, false, anim_wf_batch(npx, prefix, 0, 0.));
             let need_paths = (lanes * batch as usize).max(if prefix > 0 { npx * full_batch as usize } else { 0 });
             // The recoverable fixed-rate movie pass owns an unshared film
@@ -11514,11 +11488,38 @@ impl GpuAnimSession {
             } else {
                 batch
             };
+            let wfs = g.wf_spec(
+                self.has_transparent,
+                has_volume,
+                self.has_transmission,
+                raster,
+                false,
+                params.precise_hit != 0,
+                self.movie_shade
+                    .filter(|shade| {
+                        !has_volume
+                            && !raster
+                            && repair.is_none()
+                            && (self.has_transmission || strip_batch > batch)
+                            && (shade.rect_entries == 0 || shade.rect_entries == params.n_sel)
+                    })
+                    .unwrap_or_else(|| ShadeSpec {
+                        animation_lights: if repair.is_some() || self.quality_flags != 0 {
+                            fixed_light_count(params.n_sel)
+                        } else {
+                            0
+                        },
+                        ..Default::default()
+                    }),
+                false,
+                params.medium.liquid_offset != 0,
+                params.single_fog_mode(),
+            )?;
             // A grouped strip resolves into the full-size film before the next
             // strip starts. Only path scratch is local to a strip. Sparse and
             // temporal passes still need the original plane-sized allocation.
             let need_paths = if strip_batch > batch {
-                params.env_solid |= movie::continuation_flag(pass1_spp) | movie::light_tile(pass1_spp);
+                params.env_solid |= movie::strip_flags(pass1_spp, self.has_transmission);
                 need_paths.min(movie::PATHS)
             } else {
                 need_paths

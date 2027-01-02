@@ -26,10 +26,10 @@ pub(super) const PATHS: usize = 1 << 20;
 const ROUGH_CONTINUATION: u32 = 1 << 6;
 
 // The film sample count occupies the high bits above the sky, quality and
-// continuation flags. Use the same 21-bit limit as the wavefront queue's
-// receiver/sample word. Never truncate an unusually large request.
-pub(super) fn light_tile(samples: u32) -> u32 {
-    if (64..1 << 21).contains(&samples) {
+// continuation flags. Reserve four bits of the wavefront queue's 21-bit
+// sample field for the pixel within a tile. Fall back above 131072 spp.
+fn light_tile(samples: u32) -> u32 {
+    if (64..=1 << 17).contains(&samples) {
         samples << 7
     } else {
         0
@@ -38,10 +38,10 @@ pub(super) fn light_tile(samples: u32) -> u32 {
 
 #[test]
 fn tiled_lighting_leaves_the_existing_movie_and_still_flags_alone() {
-    for n in [0, 1, 16, 63, 1 << 21, u32::MAX] {
+    for n in [0, 1, 16, 63, (1 << 17) + 1, 1 << 21, u32::MAX] {
         assert_eq!(light_tile(n), 0);
     }
-    for n in [64, 65, 72, 96, 127, 128, (1 << 21) - 1] {
+    for n in [64, 65, 72, 96, 127, 128, 1 << 17] {
         let flags = light_tile(n);
         assert_eq!(flags >> 7, n);
         assert_eq!(flags & (ROUGH_CONTINUATION | still_sampling::ALL | 7), 0);
@@ -60,7 +60,8 @@ fn movie_lighting_tiles_cover_the_entire_sobol_interval() {
 kernel void tile_addresses(device const uint4 *input [[buffer(0)]],
                            device uint2 *output [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     uint4 row = input[i];
-    Sampler s = lighting_sampler(row.xy, 42u, row.z, row.w);
+    uint index = lighting_index(row.xy, row.z, row.w);
+    Sampler s = lighting_sampler(row.xy, 42u, index, row.w);
     output[i] = uint2(s.pixel_seed, s.sample_index);
 }
 "#,
@@ -75,9 +76,7 @@ kernel void tile_addresses(device const uint4 *input [[buffer(0)]],
         for n in counts {
             for y in 8..12 {
                 for x in 4..8 {
-                    inputs.extend(
-                        (0..n).map(|si| [x, y, si, light_tile(n) | continuation_flag(n) | still_sampling::ALL | 2]),
-                    );
+                    inputs.extend((0..n).map(|si| [x, y, si, strip_flags(n, true) | still_sampling::ALL | 2]));
                 }
             }
         }
@@ -124,19 +123,22 @@ kernel void tile_addresses(device const uint4 *input [[buffer(0)]],
     });
 }
 
-pub(super) fn continuation_flag(samples: u32) -> u32 {
-    if samples >= 64 {
-        ROUGH_CONTINUATION
-    } else {
-        0
-    }
+pub(super) fn strip_flags(samples: u32, has_transmission: bool) -> u32 {
+    // Only transmitting pipelines previously used the continuation lottery.
+    // Specializing opaque shading must not change which paths survive.
+    let lottery = has_transmission && samples >= 64;
+    light_tile(samples) | if lottery { ROUGH_CONTINUATION } else { 0 }
 }
 
 #[test]
 fn movie_continuation_never_selects_a_sky_or_still_sampler() {
-    assert_eq!(continuation_flag(63), 0);
-    assert_ne!(continuation_flag(64), 0);
-    assert_eq!(continuation_flag(96) & (still_sampling::ALL | 7), 0);
+    for spp in [63, 64, 72, 96, 1 << 21] {
+        let opaque = strip_flags(spp, false);
+        let glass = strip_flags(spp, true);
+        assert_eq!(opaque, light_tile(spp));
+        assert_eq!(opaque ^ glass, if spp >= 64 { ROUGH_CONTINUATION } else { 0 });
+        assert_eq!(glass & (still_sampling::ALL | 7), 0);
+    }
 }
 
 // A full-resolution film previously occupied one wavefront plane per

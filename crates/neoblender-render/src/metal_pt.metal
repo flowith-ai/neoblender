@@ -572,12 +572,12 @@ inline Sampler sampler_new(uint px, uint py, uint frame_seed, uint si) {
     return s;
 }
 // Disjoint Sobol intervals for neighbouring light and BSDF draws. Do not
-// change camera, lens or aperture samples. Each four-pixel square gets a
-// contiguous subinterval in its 4x4 tile (Morton order). Every pixel still
+// change camera, lens or aperture samples. Each pixel gets a contiguous
+// subinterval per block in its 4x4 tile (Morton order). Every pixel still
 // traces and resolves its own rays, with no mixing of colours or history.
-inline Sampler lighting_sampler(uint2 pixel, uint seed, uint si, uint flags) {
+inline uint lighting_index(uint2 pixel, uint si, uint flags) {
     uint samples = flags >> 7;
-    if (si >= samples) return sampler_new(pixel.x, pixel.y, seed, si);
+    if (si >= samples) return si;
 
     // Partition a non-power-of-two budget into aligned dyadic blocks.
     // For 72 samples each pixel gets 64 from the first 1024 draws, then
@@ -586,8 +586,11 @@ inline Sampler lighting_sampler(uint2 pixel, uint seed, uint si, uint flags) {
     uint count = 1u << (31u - clz(samples ^ si));
     uint prefix = si & ~(2u * count - 1u);
     uint lane = (pixel.x & 1u) | ((pixel.y & 1u) << 1u) | ((pixel.x & 2u) << 1u) | ((pixel.y & 2u) << 2u);
-    uint index = 16u * prefix + lane * count + (si - prefix);
-    return sampler_new(pixel.x & ~3u, pixel.y & ~3u, seed, index);
+    return 16u * prefix + lane * count + (si - prefix);
+}
+inline Sampler lighting_sampler(uint2 pixel, uint seed, uint index, uint flags) {
+    uint mask = (flags >> 7) ? ~3u : ~0u;
+    return sampler_new(pixel.x & mask, pixel.y & mask, seed, index);
 }
 inline uint sobol(constant uint *T, uint index, uint dim) {
     if (dim == 0u) return reverse_bits(index);
@@ -7166,7 +7169,10 @@ kernel void wf_raygen(constant Params &P [[buffer(0)]],
             states[pid].tp_mis = float4(1.0f, 1.0f, 1.0f, 0.0f);
             states[pid].aov_minpdf = float4(1.0f, 1.0f, 1.0f, FLT_MAX);
             // camera_ray=1 (bit 24), terminate_next=0 (bit 25), aov_open=1 (bit 26)
-            states[pid].meta = uint4(pixel_idx, si, s.group, (1u << 24) | (1u << 26) | (RV_CAMERA << 27));
+            // Only the subsequent lighting draws use the tile. Store the
+            // address once and carry it unchanged through every bounce.
+            uint light_index = lighting_index(film, si, P.env_solid);
+            states[pid].meta = uint4(pixel_idx, light_index, s.group, (1u << 24) | (1u << 26) | (RV_CAMERA << 27));
             outs[pid].L = float4(0.0f, 0.0f, 0.0f, (P.guide_mode & 0x10000u) ? 1.f+camera_weight : 1.f);
             outs[pid].alb = half4(0.0h);
             outs[pid].nrm = half4(0.0h, 0.0h, 0.0h, 65000.0h);
