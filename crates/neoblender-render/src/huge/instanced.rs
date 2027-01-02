@@ -908,6 +908,7 @@ pub fn render_during_export(dir: &Path, spp: u32, seed: u32, seal: &mut dyn FnMu
 enum Input<'a> {
     Ready,
     Exposure(&'a mut Exposure),
+    Sequence(&'a mut Exposure),
     Exporting(&'a mut dyn FnMut() -> Result<()>),
 }
 
@@ -920,9 +921,10 @@ fn render_inner<'scope>(
     tag: &str,
     input: Input<'_>,
 ) -> Result<Value> {
+    let sequence = matches!(&input, Input::Sequence(_));
     let (mut exposure, seal) = match input {
         Input::Ready => (None, None),
-        Input::Exposure(film) => (Some(film), None),
+        Input::Exposure(film) | Input::Sequence(film) => (Some(film), None),
         Input::Exporting(seal) => (None, Some(seal)),
     };
     let launch = Instant::now();
@@ -1603,6 +1605,10 @@ fn render_inner<'scope>(
             }
         }
     }
+    // The snapshot uses logical, unsplit assets. Each new placement
+    // stream needs the same expansion into physical curve slices, even
+    // when all of the corresponding BLAS and buffers are reused.
+    let source_assets = (shared && c.strands != 0).then(|| spec.assets.clone());
     let parts = ribbons::partition(&mut spec.assets)?;
     let meshes = build_budget::Meshes::new(&spec.assets)?;
     let mut copies = Vec::new();
@@ -1618,7 +1624,9 @@ fn render_inner<'scope>(
             }
         })
         .collect::<Result<Vec<_>>>()?;
-    if !parts.is_empty() {
+    // Cluster mutates the shared control-point and root buffers in place.
+    // The retained acceleration structures refer to that first ordering.
+    if !parts.is_empty() && step == 0 {
         ribbons::cluster(
             &spec.assets,
             &parts,
@@ -1976,6 +1984,7 @@ fn render_inner<'scope>(
         .filter(|(flag, set)| {
             shared && updates.is_none() && *flag == query_geometry && set.len() == meshes.shapes.len()
         });
+    let mut reused_blas = 0usize;
     for (id, s) in meshes.shapes.iter().enumerate() {
         if let Some((_, set)) = base_blas {
             let deformed = change.as_ref().is_some_and(|patch| {
@@ -1989,6 +1998,7 @@ fn render_inner<'scope>(
                     submit(&mut batch, load, &mut blas, &mut peak)?;
                     load = build_budget::Batch::default();
                 }
+                reused_blas += 1;
                 blas.push(set[id].clone());
                 continue;
             }
@@ -3338,7 +3348,7 @@ fn render_inner<'scope>(
                     );
                 }
             }
-        } else if let Some(acc) = exposure.as_deref_mut() {
+        } else if let Some(acc) = exposure.as_deref_mut().filter(|_| !sequence) {
             acc.add(w, h, spp, pixels, project_denoise, pass_guides)?;
         } else {
             File::create(dir.join(format!("{tag}-{i}.film")))
@@ -3365,14 +3375,14 @@ fn render_inner<'scope>(
             } else {
                 None
             };
-            if let Some(acc) = exposure.as_deref_mut() {
+            if let Some(acc) = exposure.as_deref_mut().filter(|_| !sequence) {
                 acc.add_guides(spp, aux.as_ref().ok_or("missing shutter guides")?)?;
             } else if pass_guides {
                 let (albedo, normal) = aux.as_ref().ok_or("missing project guides")?;
                 exposure::write_guides(dir, albedo, normal)?;
             }
             for (offset, buffer) in [(0, clean.as_ref()), (32, clean_ao.as_ref())] {
-                if exposure.is_some() {
+                if !sequence && exposure.is_some() {
                     break;
                 }
                 if buffer.is_none() && !(project_denoise && offset == 0) {
@@ -3590,6 +3600,12 @@ fn render_inner<'scope>(
         report["frame_updates"] = Value::Array(frame_updates);
     }
     report["cycles_directional"] = json!(!reference);
+    if sequence || (shared && dir.join("sequence-ready").is_file()) {
+        report["sequence"] = json!({
+            "step": step, "programs_reused":programs_reused,
+            "blas_reused":reused_blas, "blas_total":meshes.shapes.len()
+        });
+    }
     report["shutter_programs_reused"] = json!(programs_reused);
     report["shared_film"] = json!(mapped.is_some());
     if let Some(film) = exposure {
@@ -3605,6 +3621,9 @@ fn render_inner<'scope>(
                     atlas,
                     buffer: program_buffer,
                 });
+            }
+            if let Some(assets) = source_assets {
+                spec.assets = assets;
             }
             film.capture = Some((dir.to_owned(), spec));
             film.step += 1;

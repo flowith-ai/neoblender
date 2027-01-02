@@ -1,4 +1,4 @@
-//! Render one evaluated .blend frame. Blender runs only as the dependency
+//! Render evaluated .blend frames. Blender runs only as the dependency
 //! graph reader, optional UV field baker, compositor and color-managed PNG writer.
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -22,8 +22,18 @@ fn extension(path: &Path, expected: &str) -> bool {
     path.extension().is_some_and(|v| v.eq_ignore_ascii_case(expected))
 }
 
+fn frame(value: &str, flag: &str) -> Result<i32, String> {
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|n| (-1_048_574..=1_048_574).contains(n))
+        .ok_or_else(|| format!("invalid value for {flag}: {value}"))
+}
+
 fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
     let mut output = None;
+    let mut sequence = None;
+    let mut movie = None;
     let mut job = json!({
         "project": true, "samples": 96, "seed": 17431, "height": null, "frame": null, "layer": null
     });
@@ -34,8 +44,8 @@ fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
         if !seen.insert(flag) {
             return Err(format!("duplicate option {flag}"));
         }
-        if flag == "--strict" {
-            job["strict"] = json!(true);
+        if matches!(flag, "--strict" | "--resume" | "--mp4-pathtrace") {
+            job[&flag[2..]] = json!(true);
             continue;
         }
         if matches!(flag, "--no-denoise" | "--no-compositor" | "--no-export-cache") {
@@ -58,16 +68,52 @@ fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
                 }
                 job[&flag[2..]] = json!(n);
             }
-            "--frame" => {
-                let frame: i32 = value.parse().map_err(|_| invalid())?;
-                if !(-1_048_574..=1_048_574).contains(&frame) {
+            "--frame" => job["frame"] = json!(frame(value, flag)?),
+            "--mp4" => {
+                let path = PathBuf::from(value);
+                if !extension(&path, "mp4") {
+                    return Err("--mp4 requires a .mp4 path".into());
+                }
+                movie = Some(path);
+            }
+            "--png-sequence" => sequence = Some(PathBuf::from(value)),
+            "--mp4-range" => {
+                let (a, b) = value.split_once(':').ok_or_else(invalid)?;
+                let (a, b) = (frame(a, flag)?, frame(b, flag)?);
+                if b < a {
                     return Err(invalid());
                 }
-                job["frame"] = json!(frame);
+                job["range"] = json!([a, b]);
+            }
+            "--fps" => {
+                let fps = value.parse::<f64>().map_err(|_| invalid())?;
+                if !(0.001..=32767.).contains(&fps) {
+                    return Err(invalid());
+                }
+                job["fps"] = json!(fps);
             }
             "--layer" => job["layer"] = json!(value),
             _ => return Err(format!("unknown option for .blend render: {flag}")),
         }
+    }
+    if movie.is_some() || sequence.is_some() {
+        if output.is_some() || !job["frame"].is_null() {
+            return Err("use --mp4-range START:END for animation, without --out or --frame".into());
+        }
+        let dest = movie.as_ref().or(sequence.as_ref()).unwrap().clone();
+        if movie.as_ref() == sequence.as_ref() {
+            return Err("choose distinct movie and sequence paths".into());
+        }
+        job["animation"] = json!({"mp4":movie,"png":sequence});
+        // A sequence owns a private live capture, never a still cache entry.
+        job["export-cache"] = json!(false);
+        return Ok((dest, job));
+    }
+    if let Some(option) = ["--resume", "--mp4-range", "--mp4-pathtrace", "--fps"]
+        .into_iter()
+        .find(|flag| seen.contains(flag))
+    {
+        return Err(format!("{option} requires --mp4 or --png-sequence"));
     }
     let output = output.ok_or("usage: neoblender render scene.blend --out new.png")?;
     if !extension(&output, "png") {
@@ -81,9 +127,9 @@ pub(crate) fn run(input: &Path, args: &[String]) -> Result<(), String> {
     if !input.is_file() {
         return Err(format!("input file '{}' does not exist", input.display()));
     }
-    if output.symlink_metadata().is_ok() {
+    if (job["animation"].is_null() || job["animation"]["mp4"].is_string()) && output.symlink_metadata().is_ok() {
         return Err(format!(
-            "output '{}' already exists, choose a new PNG",
+            "output '{}' already exists, choose a new path",
             output.display()
         ));
     }
@@ -129,6 +175,7 @@ mod project {
         "bench/huge/instanced.py",
         "bench/first_frame/bulk_mesh.py",
         "neoblender_bridge/blend_render/recapture.py",
+        "neoblender_bridge/blend_render/animation.py",
         "neoblender_bridge/blend_render/export_dependencies.py",
         "bench/huge/atlas_surface.py",
         "bench/huge/export_cache.py",
@@ -164,6 +211,8 @@ mod project {
         "neoblender_bridge/blend_render/hosek_xyz.csv",
     ];
 
+    mod animation;
+    use animation::Session;
     struct Scratch(PathBuf, Option<std::process::Child>, Option<snapshot::Ticket>);
     impl Scratch {
         fn new(output: &Path) -> std::io::Result<Self> {
@@ -238,7 +287,7 @@ mod project {
                 .and_then(|p| fs::metadata(p).ok())
                 .is_some_and(|m| m.len() >= 128 << 20);
             cmd.args(["-b", "--factory-startup", "--disable-autoexec"]);
-            if large && script == "instanced.py" && job["strict"] != true {
+            if large && matches!(script, "instanced.py" | "animation.py") && job["strict"] != true {
                 cmd.arg("--disable-depsgraph-on-file-load");
             }
             // Extra workers help procedural evaluation. Keep the original
@@ -467,10 +516,11 @@ mod project {
         job: &mut Value,
         motion: &mut Option<String>,
         reader: Option<&mut Scratch>,
+        session: &mut Option<Session>,
     ) -> Result<(Scratch, Value), String> {
         let mut scratch =
             Scratch::new(output).map_err(|e| format!("cannot prepare output {}: {e}", output.display()))?;
-        if reader.is_none() {
+        if reader.is_none() && session.is_none() {
             let cmd = scratch.command("instanced.py", job);
             if let Some(mut ticket) = snapshot::Ticket::new(job, Path::new(cmd.get_program())) {
                 if ticket.restore(&scratch.0).is_err() {
@@ -483,14 +533,16 @@ mod project {
             }
         }
         job["out"] = json!(scratch.0);
-        let read = if scratch.2.as_ref().is_some_and(|t| t.hit) {
+        let read = if let Some(movie) = session {
+            movie.request("capture", job)
+        } else if scratch.2.as_ref().is_some_and(|t| t.hit) {
             Ok(())
         } else if let Some(worker) = reader {
             // A failed worker must not cost us motion blur. Retry once
             // in a clean process with a new, empty snapshot directory.
             if worker.recapture(job, &scratch.0).is_err() {
                 drop(scratch);
-                return capture(output, job, motion, None);
+                return capture(output, job, motion, None, session);
             }
             Ok(())
         } else {
@@ -511,7 +563,7 @@ mod project {
             if job.get("bake_fields").is_none() && fields.as_array().is_some_and(|a| !a.is_empty()) {
                 job["bake_fields"] = fields;
                 drop(scratch);
-                return capture(output, job, motion, None);
+                return capture(output, job, motion, None, session);
             }
         }
         if !scratch.preparing() {
@@ -521,6 +573,9 @@ mod project {
     }
 
     fn record(details: &mut Value, report: &Value, all: &mut Vec<String>) -> Result<(), String> {
+        if report["sequence"].is_object() {
+            details["sequence"] = report["sequence"].clone();
+        }
         let mut warnings = details
             .as_object_mut()
             .and_then(|d| d.remove("notes"))
@@ -600,11 +655,19 @@ mod project {
         output: &Path,
         job: &mut Value,
         motion: &mut Option<String>,
+        session: &mut Option<Session>,
     ) -> Result<(Scratch, Value, Vec<String>), String> {
         #[cfg(target_os = "macos")]
         use neoblender_render::huge::instanced;
         let start = std::time::Instant::now();
-        let (mut scratch, mut details) = capture(output, job, motion, None)?;
+        let cached = session.as_mut().and_then(|s| s.take(job));
+        let (mut scratch, mut details) = match cached {
+            Some(pair) => pair,
+            None => capture(output, job, motion, None, session)?,
+        };
+        if let Some(movie) = session {
+            movie.prepare(&details, job);
+        }
         let mut times = Times {
             capture: start.elapsed().as_secs_f64() * 1000.0,
             ..Default::default()
@@ -619,7 +682,7 @@ mod project {
             let capture_info = details["shutter_cache"].clone();
             let shared = capture_info["captures"] == 1;
             #[cfg(target_os = "macos")]
-            let mut film = instanced::Exposure::default();
+            let mut film = session.as_mut().map(|m| std::mem::take(&mut m.gpu)).unwrap_or_default();
             #[cfg(not(target_os = "macos"))]
             let mut film = neoblender_render::optix_project::Exposure::new(
                 shared,
@@ -631,11 +694,11 @@ mod project {
             );
             #[cfg(not(target_os = "macos"))]
             let mut strata = Vec::new();
-            if shared {
+            if shared && session.is_none() {
                 scratch.preload(job, &details);
             }
             let common = shared.then(|| details.clone());
-            let mut reader = if !shared && steps.len() > 2 && details["stroke_geometry"] == true {
+            let mut reader = if session.is_none() && !shared && steps.len() > 2 && details["stroke_geometry"] == true {
                 Scratch::new(output).ok()
             } else {
                 None
@@ -648,7 +711,7 @@ mod project {
                     job["shutter_index"] = json!(i);
                     let next;
                     let begin = std::time::Instant::now();
-                    (scratch, next) = capture(output, job, motion, reader.as_mut())?;
+                    (scratch, next) = capture(output, job, motion, reader.as_mut(), session)?;
                     times.capture += begin.elapsed().as_secs_f64() * 1000.0;
                     for field in [
                         "shutter",
@@ -705,13 +768,26 @@ mod project {
             if !capture_info.is_null() {
                 details["shutter_cache"] = capture_info;
             }
-            if let Some(denoiser) = film.finish(&scratch.0, samples).map_err(native_error)? {
+            #[cfg(target_os = "macos")]
+            let completed = if let Some(movie) = session.as_mut().filter(|_| details["sequence_cache"]["captures"] == 1)
+            {
+                let completed = film.finish_frame(&scratch.0, samples);
+                movie.gpu = film;
+                completed
+            } else {
+                film.finish(&scratch.0, samples)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let completed = film.finish(&scratch.0, samples);
+            if let Some(denoiser) = completed.map_err(native_error)? {
                 details["denoiser"] = json!(denoiser);
             }
         }
         if shutter.is_none() {
             #[cfg(not(target_os = "macos"))]
-            scratch.preload(job, &details);
+            if session.is_none() {
+                scratch.preload(job, &details);
+            }
             #[cfg(not(target_os = "macos"))]
             let report = neoblender_render::optix_project::render_interruptible(
                 &scratch.0,
@@ -737,7 +813,9 @@ mod project {
                 details["optix"] = report["optix"].clone();
             }
             #[cfg(target_os = "macos")]
-            let report = if scratch.preparing() {
+            let report = if let Some(movie) = session.as_mut().filter(|_| details["sequence_cache"]["captures"] == 1) {
+                movie.gpu.frame(&scratch.0, samples, seed)
+            } else if scratch.preparing() {
                 let dir = scratch.0.clone();
                 let begin = std::time::Instant::now();
                 instanced::render_during_export(&dir, samples, seed, &mut || {
@@ -768,9 +846,10 @@ mod project {
         output: &Path,
         job: &mut Value,
         motion: &mut Option<String>,
+        session: &mut Option<Session>,
     ) -> Result<(Scratch, Value, Vec<String>), String> {
         #[cfg(not(target_os = "macos"))]
-        return trace(output, job, motion);
+        return trace(output, job, motion, session);
         #[cfg(target_os = "macos")]
         {
             // A reset invalidates all GPU state, even for a late guide or
@@ -782,9 +861,12 @@ mod project {
                 if retry {
                     reset = true;
                     *job = original.clone();
+                    if let Some(movie) = session {
+                        movie.reset();
+                    }
                     *motion = None;
                 }
-                trace(output, job, motion)
+                trace(output, job, motion, session)
             });
             if reset {
                 *motion = None;
@@ -799,9 +881,30 @@ mod project {
         }
     }
 
-    fn trace_layer(output: &Path, job: &mut Value) -> Result<(Scratch, Value, Vec<String>), String> {
+    fn trace_layer(
+        output: &Path,
+        job: &mut Value,
+        session: &mut Option<Session>,
+    ) -> Result<(Scratch, Value, Vec<String>), String> {
         let mut motion = None;
-        Ok(match private_layer(output, job, &mut motion) {
+        let saved = session.as_ref().is_some_and(Session::has_deltas).then(|| job.clone());
+        let mut result = private_layer(output, job, &mut motion, session);
+        if let (Err(reason), Some(mut fresh), Some(movie)) = (&result, saved, session.as_mut()) {
+            // A change detected by the native loader may need the complete
+            // snapshot. Retry the same frame with all shutter samples intact.
+            #[cfg(windows)]
+            interrupt::check()?;
+            movie.reset();
+            fresh.as_object_mut().unwrap().remove("sequence_frames");
+            *job = fresh;
+            motion = None;
+            let why = reason.clone();
+            result = private_layer(output, job, &mut motion, session);
+            if let Ok((_, details, _)) = &mut result {
+                details["sequence_cache"] = json!({"captures":0,"reason":why});
+            }
+        }
+        Ok(match result {
             Ok(result) => result,
             Err(error) => {
                 #[cfg(windows)]
@@ -814,18 +917,25 @@ mod project {
                 // unsupported animated node may still have a valid still.
                 job["still"] = json!(true);
                 job["shutter_index"] = json!(0);
-                let (scratch, details, mut warnings) = private_layer(output, job, &mut None)?;
+                let (scratch, details, mut warnings) = private_layer(output, job, &mut None, session)?;
                 warnings.push(format!("{camera} / Motion Blur: {error}, rendered without motion blur"));
                 (scratch, details, warnings)
             }
         })
     }
 
-    pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+    pub(super) fn render(output: &Path, job: Value) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _interrupt = interrupt::watch().map_err(|e| e.to_string())?;
+        if job["animation"].is_object() {
+            return animation::run(output, job);
+        }
+        frame_output(output, job, &mut None).map(|_| ())
+    }
+
+    fn frame_output(output: &Path, mut job: Value, session: &mut Option<Session>) -> Result<Value, String> {
         let original = job.clone();
-        let (mut scratch, mut details, mut warnings) = trace_layer(output, &mut job)?;
+        let (mut scratch, mut details, mut warnings) = trace_layer(output, &mut job, session)?;
         // Hold all completed films until the compositor has consumed them.
         // No path is taken from the source project.
         let mut layers = Vec::new();
@@ -837,7 +947,8 @@ mod project {
                 }
                 let mut other = original.clone();
                 other["layer"] = json!(name);
-                match trace_layer(output, &mut other) {
+                other.as_object_mut().unwrap().remove("sequence_frames");
+                match trace_layer(output, &mut other, session) {
                     Ok((film, info, notes)) => {
                         if info["pass_plan"] != details["pass_plan"] || info["view_layer"] != *name {
                             return Err(format!("changed compositor inputs on layer {name}"));
@@ -881,7 +992,14 @@ mod project {
                 && scratch.2.as_ref().is_some_and(|t| t.post_matches(hash))
                 && fs::rename(scratch.0.join("previous.png"), scratch.0.join("result.png")).is_ok()
         });
-        let result = if reuse { Ok(()) } else { scratch.finish(&job) }.or_else(|error| {
+        let result = if let Some(movie) = session {
+            movie.request("finish", &job)
+        } else if reuse {
+            Ok(())
+        } else {
+            scratch.finish(&job)
+        }
+        .or_else(|error| {
             if details["retained_writer"] != true {
                 return Err(error);
             }
@@ -900,9 +1018,12 @@ mod project {
             // Re-open a clean scene after a compositor error. Never reuse a
             // partially rewritten node tree or re-trace an expensive layer.
             job["compositor"] = json!(false);
-            scratch
-                .blender("finish.py", &job)
-                .map_err(|retry| format!("{error}. Camera film: {retry}"))?;
+            if let Some(movie) = session {
+                movie.request("finish", &job)
+            } else {
+                scratch.blender("finish.py", &job)
+            }
+            .map_err(|retry| format!("{error}. Camera film: {retry}"))?;
             let layer = details["view_layer"].as_str().unwrap_or("View Layer");
             warnings.push(format!(
                 "{layer}: skipping compositor, could not finish the saved graph: {error}"
@@ -922,7 +1043,9 @@ mod project {
         details["export_cache"] = cache;
         details["timings"]["cache_write_ms"] = json!(publishing.elapsed().as_secs_f64() * 1000.);
         diagnostics::order(&mut warnings);
-        if crate::json_mode() {
+        if let Some(movie) = session {
+            movie.warnings(&warnings);
+        } else if crate::json_mode() {
             crate::report_field("warnings", json!(warnings));
         } else {
             for note in diagnostics::summary(&warnings) {
@@ -942,10 +1065,14 @@ mod project {
         } else {
             "neoblender-optix"
         });
+        if let Some(movie) = session {
+            movie.retain(scratch);
+            return Ok(details);
+        }
         crate::artifact(output, "png", details);
         if !crate::json_mode() {
             println!("Wrote {}", output.display());
         }
-        Ok(())
+        Ok(Value::Null)
     }
 }

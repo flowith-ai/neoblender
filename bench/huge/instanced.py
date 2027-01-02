@@ -29,7 +29,7 @@ if req.get("parallel_post"):
         clock.write(repr(start))
 if workers or req.get("staged"):
     (Path(req["out"]) / "begin").touch(exist_ok=False)
-if req.get("project"):
+if req.get("project") and not globals().get("loaded_project"):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from preflight import check_file
 
@@ -38,7 +38,7 @@ if req.get("project"):
     except Exception as error:
         (Path(req["out"]) / "error.txt").write_text(str(error))
         raise
-if (
+if not globals().get("loaded_project") and (
     bpy.ops.wm.open_mainfile(filepath=req["blend"], load_ui=False, use_scripts=False)
     != {"FINISHED"}
     or (bpy.app.autoexec_fail and not req.get("project"))
@@ -1278,7 +1278,7 @@ class Export(bpy.types.RenderEngine):
                         layout_at = manifest_at
                         (out / "graph").touch(exist_ok=False)
             batch = None
-            if project and project.post.get("shutter"):
+            if project and (project.post.get("shutter") or req.get("sequence_frames")):
                 from temporal import capture_shutter
 
                 capture_shutter(self, dg, scene, sys.modules[__name__])

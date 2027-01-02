@@ -150,6 +150,18 @@ impl Exposure {
         Ok(buffer)
     }
 
+    /// Reuse an immutable capture across independent output frames.
+    /// Each frame writes its own camera film and guides through the ordinary
+    /// still path. Nothing from the preceding frame enters its pixel sums.
+    pub fn frame(&mut self, dir: &Path, spp: u32, seed: u32) -> Result<Value> {
+        if !CAMERA_SPP.contains(&spp) || self.samples != 0 || !dir.join("shutter-cache").is_file() {
+            return Err("invalid project sequence".into());
+        }
+        std::thread::scope(|scope| {
+            autoreleasepool(|_| render_inner(scope, dir, spp, seed, 1, "combined", Input::Sequence(self)))
+        })
+    }
+
     pub fn sample(&mut self, dir: &Path, spp: u32, seed: u32) -> Result<Value> {
         if !CAMERA_SPP.contains(&spp) || !CAMERA_SPP.contains(&(self.samples + spp)) {
             return Err("invalid shutter sample budget".into());
@@ -223,6 +235,20 @@ impl Exposure {
             }
         }
         Ok(())
+    }
+
+    /// Complete one shutter without carrying film energy or guides into
+    /// the next frame. Keep only the validated immutable capture resources.
+    pub fn finish_frame(&mut self, dir: &Path, samples: u32) -> Result<Option<String>> {
+        let mut film = std::mem::take(self);
+        self.capture = film.capture.take();
+        self.step = film.step;
+        self.programs = film.programs.take();
+        self.geometry = film.geometry.take();
+        self.textures = film.textures.take();
+        self.pipelines = film.pipelines.take();
+        self.buffers = std::mem::take(&mut film.buffers);
+        film.finish(dir, samples)
     }
 
     pub fn finish(self, dir: &Path, samples: u32) -> Result<Option<String>> {

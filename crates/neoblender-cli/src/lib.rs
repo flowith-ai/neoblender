@@ -153,7 +153,7 @@ fn error_info(e: &str) -> (&'static str, &'static str) {
     if e.starts_with(".blend render:") {
         (
             "BLEND_RENDER",
-            "Use a new PNG path and an enabled view layer. Check the named object or node in Blender 5.3 and review docs/blend-render.md.",
+            "Use a new output or resume a matching animation. Select an enabled view layer. Check the named object or node in Blender 5.3 and review docs/blend-render.md.",
         )
     } else if e.starts_with("EXPECT:") || e.starts_with("EXPECT FAIL[") {
         (
@@ -2232,6 +2232,8 @@ USAGE:
   neoblender bpy <script.py> [--native-only|--blender-only] [--ir scene.json] [eval options]
   neoblender bpy --batch <new-directory> <script.py>... [--json]   Native GLBs, one per script
   neoblender render <scene.json|capture.json> [eval options]
+  neoblender render <file.blend> --mp4 <new.mp4> [--png-sequence <dir>] [--mp4-range START:END]
+    --png-sequence <dir> can also be used alone. Use --fps N to override, --resume to continue.
   neoblender render <file.blend> --out <new.png> [--height H] [--samples N] [--seed S]
                     [--frame F] [--layer NAME] [--strict] [--no-denoise] [--no-compositor] [--no-export-cache] [--json]
     Native Combined with project denoising and compatible multi-layer compositing.
