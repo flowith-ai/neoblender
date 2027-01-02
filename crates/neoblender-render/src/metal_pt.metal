@@ -571,6 +571,24 @@ inline Sampler sampler_new(uint px, uint py, uint frame_seed, uint si) {
     s.group = 0;
     return s;
 }
+// Disjoint Sobol intervals for neighbouring light and BSDF draws. Do not
+// change camera, lens or aperture samples. Each four-pixel square gets a
+// contiguous subinterval in its 4x4 tile (Morton order). Every pixel still
+// traces and resolves its own rays, with no mixing of colours or history.
+inline Sampler lighting_sampler(uint2 pixel, uint seed, uint si, uint flags) {
+    uint samples = flags >> 7;
+    if (si >= samples) return sampler_new(pixel.x, pixel.y, seed, si);
+
+    // Partition a non-power-of-two budget into aligned dyadic blocks.
+    // For 72 samples each pixel gets 64 from the first 1024 draws, then
+    // 8 from the next 128. The highest bit where si differs from the
+    // exclusive end identifies the current block, independent of strips.
+    uint count = 1u << (31u - clz(samples ^ si));
+    uint prefix = si & ~(2u * count - 1u);
+    uint lane = (pixel.x & 1u) | ((pixel.y & 1u) << 1u) | ((pixel.x & 2u) << 1u) | ((pixel.y & 2u) << 2u);
+    uint index = 16u * prefix + lane * count + (si - prefix);
+    return sampler_new(pixel.x & ~3u, pixel.y & ~3u, seed, index);
+}
 inline uint sobol(constant uint *T, uint index, uint dim) {
     if (dim == 0u) return reverse_bits(index);
     constant uint *t = T + dim * 1024u;
@@ -9134,7 +9152,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
         uint wbits = ws.meta.w;
 
         uint2 fp = film_px(P, uint2(pixel_idx % P.width, pixel_idx / P.width));
-        Sampler s = sampler_new(fp.x, fp.y, P.seed, sample_index);
+        Sampler s = lighting_sampler(fp, P.seed, sample_index, P.env_solid);
         s.group = z & 0x3ffu;
         uint guard = (z >> 10) & 0xffu;
         if(FC_HAS_TRANSPARENT && collect_flights(P) && guard==0u)

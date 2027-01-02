@@ -25,6 +25,105 @@ pub(super) const PATHS: usize = 1 << 20;
 // Keep at least sixteen expected continuations at the 1/4 probability floor.
 const ROUGH_CONTINUATION: u32 = 1 << 6;
 
+// The film sample count occupies the high bits above the sky, quality and
+// continuation flags. Use the same 21-bit limit as the wavefront queue's
+// receiver/sample word. Never truncate an unusually large request.
+pub(super) fn light_tile(samples: u32) -> u32 {
+    if (64..1 << 21).contains(&samples) {
+        samples << 7
+    } else {
+        0
+    }
+}
+
+#[test]
+fn tiled_lighting_leaves_the_existing_movie_and_still_flags_alone() {
+    for n in [0, 1, 16, 63, 1 << 21, u32::MAX] {
+        assert_eq!(light_tile(n), 0);
+    }
+    for n in [64, 65, 72, 96, 127, 128, (1 << 21) - 1] {
+        let flags = light_tile(n);
+        assert_eq!(flags >> 7, n);
+        assert_eq!(flags & (ROUGH_CONTINUATION | still_sampling::ALL | 7), 0);
+    }
+}
+
+#[test]
+fn movie_lighting_tiles_cover_the_entire_sobol_interval() {
+    // Exercise the actual shader, including odd tails. Test the random-number
+    // addresses rather than a denoised image where duplicate draws can hide.
+    let Ok(g) = gpu() else { return };
+    objc2::rc::autoreleasepool(|_| {
+        let mut source = generic_still_source(&g.shader_defines);
+        source.push_str(
+            r#"
+kernel void tile_addresses(device const uint4 *input [[buffer(0)]],
+                           device uint2 *output [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    uint4 row = input[i];
+    Sampler s = lighting_sampler(row.xy, 42u, row.z, row.w);
+    output[i] = uint2(s.pixel_seed, s.sample_index);
+}
+"#,
+        );
+        let library = compile_still_library(&g.dev, &source, g.safe_math).unwrap();
+        let function = library
+            .newFunctionWithName(&NSString::from_str("tile_addresses"))
+            .unwrap();
+        let pso = g.dev.newComputePipelineStateWithFunction_error(&function).unwrap();
+        let counts = [63, 64, 65, 72, 96, 127, 128];
+        let mut inputs = Vec::new();
+        for n in counts {
+            for y in 8..12 {
+                for x in 4..8 {
+                    inputs.extend(
+                        (0..n).map(|si| [x, y, si, light_tile(n) | continuation_flag(n) | still_sampling::ALL | 2]),
+                    );
+                }
+            }
+        }
+        let src = buf_with(&g.dev, &inputs).unwrap();
+        let dst = buf_with(&g.dev, &vec![[u32::MAX; 2]; inputs.len()]).unwrap();
+        let cb = g.queue.commandBuffer().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pso);
+        // SAFETY: the uint4 input and uint2 output have one entry per thread.
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&src), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&dst), 0, 1);
+        }
+        let line = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        enc.dispatchThreads_threadsPerThreadgroup(line(inputs.len()), line(32));
+        enc.endEncoding();
+        crate::metal_work::commit(&cb).unwrap();
+        wait_auxiliary(
+            &cb,
+            "movie light tile test",
+            &mut crate::metal_budget::Pressure::default(),
+        )
+        .unwrap();
+        // SAFETY: completed shared output with the same stride and length.
+        let mut rows = unsafe { std::slice::from_raw_parts(dst.contents().as_ptr() as *const [u32; 2], inputs.len()) };
+        let seed = rows[0][0];
+        for n in counts {
+            let (tile, rest) = rows.split_at(16 * n as usize);
+            rows = rest;
+            if n < 64 {
+                assert_ne!(tile[n as usize][0], seed);
+                assert!(tile.iter().enumerate().all(|(i, p)| p[1] == i as u32 % n));
+            } else {
+                assert!(tile.iter().all(|p| p[0] == seed));
+                let mut indices: Vec<_> = tile.iter().map(|p| p[1]).collect();
+                indices.sort_unstable();
+                assert!(indices.into_iter().eq(0..16 * n));
+            }
+        }
+    });
+}
+
 pub(super) fn continuation_flag(samples: u32) -> u32 {
     if samples >= 64 {
         ROUGH_CONTINUATION

@@ -11518,7 +11518,7 @@ impl GpuAnimSession {
             // strip starts. Only path scratch is local to a strip. Sparse and
             // temporal passes still need the original plane-sized allocation.
             let need_paths = if strip_batch > batch {
-                params.env_solid |= movie::continuation_flag(pass1_spp);
+                params.env_solid |= movie::continuation_flag(pass1_spp) | movie::light_tile(pass1_spp);
                 need_paths.min(movie::PATHS)
             } else {
                 need_paths
