@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1164 176" role="img" aria-labelledby="title" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif">
-  <title id="title">NVIDIA RTX 5090 Laptop GPU 与 Cycles 同等画质对比。4K 玻璃最高达 9.7 倍。1080p 九景赢八景，胜场几何平均 3.96 倍。4K 五景赢四景，胜场几何平均 5.35 倍。</title>
+  <title id="title">NVIDIA RTX 5090 Laptop GPU 与 Cycles 同等画质对比。4K 玻璃最高达 14.47 倍。1080p 九景赢八景，达标组几何平均 5.58 倍。4K 五景赢四景，达标组几何平均 7.18 倍。</title>
   <rect width="100%" height="100%" fill="#102a26"/>
   <g fill="none" stroke="#b0ee8a" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" transform="translate(30 24)">
     <rect x="3" y="3" width="18" height="18" rx="3"/>
@@ -9,10 +9,10 @@
   <text x="1094" y="44" font-size="21" text-anchor="end" fill="#d0e4db">OptiX · 与 Cycles 5.3.0 同等画质</text>
   <path d="M0 16 16 0M2 0h14v14" transform="translate(1113 27)" fill="none" stroke="#b0ee8a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M388 68v76m388-76v76" stroke="#36564b"/>
-  <text x="28" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">9.7×</text>
-  <text x="31" y="144" font-size="20" fill="#bed1cd">最高 · 4K 玻璃 0.61 秒 vs 5.93 秒</text>
-  <text x="416" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">3.96×</text>
+  <text x="28" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">14.47×</text>
+  <text x="31" y="144" font-size="20" fill="#bed1cd">最高 · 4K 玻璃 0.41 秒 vs 5.90 秒</text>
+  <text x="416" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">5.58×</text>
   <text x="419" y="144" font-size="20" fill="#bed1cd">1080p 平均 · 9 景赢 8 景</text>
-  <text x="804" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">5.35×</text>
+  <text x="804" y="106" font-size="55" font-weight="700" fill="#b0ee8a" letter-spacing="-1.2">7.18×</text>
   <text x="807" y="144" font-size="20" fill="#bed1cd">4K 平均 · 5 景赢 4 景</text>
 </svg>
