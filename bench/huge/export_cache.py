@@ -63,7 +63,10 @@ def rgba8(pixels, space, mode):
         if mode == "NONE":
             tile[:, 3] = 1
         elif premul and np.min(tile[:, 3]) < 1:
-            tile[:, :3] *= tile[:, 3:]
+            # One strided vector per channel avoids a temporary RGB
+            # tile for overlapping two-dimensional views.
+            for channel in range(3):
+                np.multiply(tile[:, channel], tile[:, 3], out=tile[:, channel])
         np.clip(tile, 0, 1, out=tile)
         tile *= 255
         np.rint(tile, out=tile)
