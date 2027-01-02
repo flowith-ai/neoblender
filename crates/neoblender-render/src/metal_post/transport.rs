@@ -861,7 +861,7 @@ pub(crate) fn render_with_display(
                     continue;
                 }
                 let (rgb, elapsed, _, _) =
-                    crate::metal_nn::submit(w as usize, h as usize, &inputs)?.wait_profiled(0.)?;
+                    crate::metal_nn::submit_video(w as usize, h as usize, &inputs)?.wait_profiled(0.)?;
                 nn_ms += elapsed;
                 if rgb.len() != pixels || rgb.iter().flatten().any(|v| !v.is_finite()) {
                     return Err("invalid path reconstruction".into());
