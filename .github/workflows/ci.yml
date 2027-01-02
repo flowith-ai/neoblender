@@ -2,6 +2,11 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      windows_bridge_base:
+        description: "Optional ref to compare with this build in the Windows Blender bridge smoke test"
+        required: false
+        type: string
   push:
     branches: [main, v0.2-dev]
   pull_request:
@@ -11,6 +16,32 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  windows-bridge:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_bridge_base != ''
+    name: Windows Blender bridge (base and current)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.windows_bridge_base }}
+          path: .integrate/base
+      - name: Check one-shot export and daemon refusal on the base
+        working-directory: .integrate/base
+        run: |
+          cargo build --locked -p neoblender-cli --bin neoblender
+          python -B ../../crates/neoblender-cli/tests/bridge_worker.py target/debug/neoblender.exe
+      - name: Run the same checks on the current CLI and worker
+        run: cargo test --locked -p neoblender-cli --test bridge_worker -- --nocapture
+
   lint:
     name: Format, Clippy & Rustdoc
     runs-on: ubuntu-latest
