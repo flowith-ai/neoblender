@@ -35,6 +35,9 @@ def apply(scene, req, notes, post):
     r = scene.render
     if req.get("still") or not r.use_motion_blur or r.motion_blur_shutter <= 0:
         return {}
+    # Even the single-sample fallback depends on this option. Record the
+    # decision at the requested frame, before evaluating any subframes.
+    req["_sample_dependent"] = True
     camera = scene.camera.name_full
     problem = None
     if req["samples"] == 1:

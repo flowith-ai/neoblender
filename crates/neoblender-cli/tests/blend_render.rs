@@ -614,7 +614,47 @@ fn linked_image_and_library_changes_invalidate_completed_exports() {
     };
     let red = render("first.png", "stored");
     assert_eq!(red, render("again.png", "hit"));
+    let vary = |samples: &str, seed: &str, disabled: bool| {
+        let mut args = vec![
+            "scene.blend",
+            "--height",
+            "64",
+            "--samples",
+            samples,
+            "--seed",
+            seed,
+            "--out",
+            "vary.png",
+        ];
+        if disabled {
+            args.push("--no-export-cache");
+        }
+        let result = invoke(&dir, &args, true);
+        let details = &result["artifacts"][0]["details"];
+        assert_eq!(details["export_cache"]["status"], if disabled { "off" } else { "hit" });
+        assert_eq!(details["seed"], seed.parse::<u32>().unwrap());
+        assert_eq!(details["samples"], samples.parse::<u32>().unwrap());
+        if samples != "2" {
+            assert_eq!(details["export_cache"]["post_reused"], false);
+        }
+        fs::read(dir.join("vary.png")).unwrap()
+    };
+    for (samples, seed) in [("2", "42"), ("8", "17431"), ("8", "42")] {
+        assert_eq!(vary(samples, seed, false), vary(samples, seed, true));
+    }
+    assert_eq!(
+        fs::read_dir(dir.join("cache/exports-v1"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count(),
+        1
+    );
     let assets = dir.join("assets");
+    fs::rename(assets.join("color.png"), assets.join("away.png")).unwrap();
+    let missing = render("missing.png", "stored");
+    assert_eq!(missing, render("still-missing.png", "hit"));
+    fs::rename(assets.join("away.png"), assets.join("color.png")).unwrap();
+    assert_eq!(red, render("reappeared.png", "stored"));
     fs::copy(assets.join("changed.png"), assets.join("color.png")).unwrap();
     let green = render("image.png", "stored");
     assert_ne!(red, green);

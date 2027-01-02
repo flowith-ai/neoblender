@@ -92,10 +92,11 @@ def observe(bpy):
         return {"reason": "cannot verify dependencies (" + type(exc).__name__ + ")"}
 
 
-def finish(bpy, start, folder):
+def finish(bpy, start, folder, sample_dependent):
     end = observe(bpy)
     if start != end:
         end = {"reason": "dependencies changed during evaluation"}
+    end["sample_dependent"] = sample_dependent
     try:
         (Path(folder) / "inputs.json").write_text(json.dumps(end), encoding="utf-8")
     except (OSError, ValueError, UnicodeError):

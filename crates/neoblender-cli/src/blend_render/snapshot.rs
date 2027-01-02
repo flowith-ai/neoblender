@@ -116,6 +116,8 @@ fn stamp(path: &Path, buf: &mut [u8]) -> io::Result<Stamp> {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     key: String,
+    // None only when Blender did not consult the sample count at export.
+    shutter_samples: Option<u64>,
     version: Vec<u32>,
     build: String,
     sources: BTreeMap<PathBuf, Stamp>,
@@ -297,6 +299,7 @@ impl Store {
 
 #[derive(Deserialize)]
 struct Inputs {
+    sample_dependent: bool,
     missing: Vec<PathBuf>,
     files: BTreeMap<PathBuf, (PathBuf, u64, u64, i64)>,
     binary: PathBuf,
@@ -309,7 +312,9 @@ fn key_for(job: &Value, exe: &Path, app: &Path) -> io::Result<String> {
     // Blender executable is also content-checked as a source on each hit.
     let mut args = job.clone();
     let options = args.as_object_mut().ok_or(io::ErrorKind::InvalidInput)?;
-    for key in ["out", "layer_paths", "track_inputs"] {
+    // Seeds select tracing streams only. A sample-dependent shutter
+    // is validated against the manifest before restoring any data.
+    for key in ["out", "layer_paths", "track_inputs", "seed", "samples"] {
         options.remove(key);
     }
     let environment = env::vars_os()
@@ -335,6 +340,7 @@ pub(super) struct Ticket {
     store: Store,
     key: String,
     input: PathBuf,
+    samples: u64,
     blender: PathBuf,
     start: SystemTime,
     pub(super) hit: bool,
@@ -369,6 +375,7 @@ impl Ticket {
             store,
             key,
             input,
+            samples: job["samples"].as_u64()?,
             blender: exe.to_owned(),
             start: SystemTime::now(),
             hit: false,
@@ -405,6 +412,10 @@ impl Ticket {
                 && manifest.sources.contains_key(&self.blender)
                 && manifest.sources.contains_key(&self.input),
         )?;
+        if manifest.shutter_samples.is_some_and(|n| n != self.samples) {
+            self.status = "shutter sample count changed".into();
+            return Ok(());
+        }
         let mut buf = vec![0; CHUNK];
         for (p, expected) in &manifest.sources {
             ensure(identity(p)? == expected.id && stamp(p, &mut buf)? == *expected)?;
@@ -453,11 +464,11 @@ impl Ticket {
         }
         let scratch = scratch.to_owned();
         let (key, input, blender) = (self.key.clone(), self.input.clone(), self.blender.clone());
-        let (start, limit) = (self.start, self.store.limit);
+        let (start, limit, samples) = (self.start, self.store.limit, self.samples);
         let root = self.store.root.clone();
         self.worker = std::thread::Builder::new()
             .name("export-check".into())
-            .spawn(move || Self::stage(&scratch, key, &input, &blender, start, limit, &root))
+            .spawn(move || Self::stage(&scratch, key, &input, &blender, start, limit, &root, samples))
             .ok();
     }
 
@@ -469,6 +480,7 @@ impl Ticket {
         started: SystemTime,
         limit: u64,
         root: &Path,
+        samples: u64,
     ) -> io::Result<Staged> {
         let inputs: Value = serde_json::from_slice(&fs::read(scratch.join("inputs.json"))?)?;
         if !space::can_stage(space::available(root)?, MAX_MANIFEST) {
@@ -544,6 +556,7 @@ impl Ticket {
         }
         Ok(Staged::Ready(Manifest {
             key,
+            shutter_samples: inputs.sample_dependent.then_some(samples),
             version: inputs.version,
             build: inputs.build,
             sources,
@@ -649,6 +662,8 @@ pub(super) fn film_key<'a>(layers: impl Iterator<Item = (&'a Ticket, &'a Path)>)
     let mut hasher = Sha256::new();
     for (ticket, folder) in layers {
         hasher.update(ticket.key.as_bytes());
+        // finish.py divides accumulated radiance by the current sample count.
+        hasher.update(&ticket.samples.to_le_bytes());
         for f in [
             "summary.json",
             "combined-0.film",
@@ -692,6 +707,7 @@ mod tests {
                     limit: 1 << 20,
                 },
                 input: self.0.join("scene.blend"),
+                samples: 8,
                 blender: exe,
                 key: "a".repeat(64),
                 start: SystemTime::now() + std::time::Duration::from_secs(1),
@@ -703,6 +719,9 @@ mod tests {
             }
         }
         fn save(&self) -> String {
+            self.save_with_shutter(false)
+        }
+        fn save_with_shutter(&self, motion: bool) -> String {
             let src = self.0.join("scratch");
             fs::create_dir(&src).unwrap();
             let files = ["scene.blend", "lib.blend", "tex.png"]
@@ -718,7 +737,7 @@ mod tests {
                 })
                 .collect::<BTreeMap<_, _>>();
             let mut t = self.ticket();
-            let info = json!({"files":files,"missing":[self.0.join("missing.png")],"version":[5,3,0],"build":"fixture","binary":t.blender});
+            let info = json!({"sample_dependent":motion,"files":files,"missing":[self.0.join("missing.png")],"version":[5,3,0],"build":"fixture","binary":t.blender});
             fs::write(src.join("inputs.json"), info.to_string()).unwrap();
             for name in [
                 "summary.json",
@@ -816,16 +835,34 @@ mod tests {
         let key = |args: Value| key_for(&args, &exe, &exe).unwrap();
         let base = key(json!({"height":20}));
         assert_eq!(base, key(json!({"height":20,"out":"elsewhere"})));
+        assert_eq!(base, key(json!({"height":20,"seed":3,"samples":256})));
         for changed in [
             json!({"height":21}),
             json!({"height":20,"frame":1}),
             json!({"height":20,"strict":true}),
             json!({"height":20,"layer":"foreground"}),
-            json!({"height":20,"seed":3}),
         ] {
             assert_ne!(base, key(changed));
         }
     }
+    #[test]
+    fn changing_samples_reuses_static_exports_but_never_shutter_plans_or_post() {
+        for motion in [false, true] {
+            let fx = Fixture::new();
+            let previous = fx.save_with_shutter(motion);
+            let mut t = fx.ticket();
+            t.samples = 64;
+            let dst = fx.0.join("new");
+            fs::create_dir(&dst).unwrap();
+            t.restore(&dst).unwrap();
+            assert_eq!(t.hit, !motion);
+            assert_eq!(dst.join("native.json").exists(), !motion);
+            let film = film_key([(&t, fx.0.join("scratch").as_path())].into_iter()).unwrap();
+            assert_ne!(film, previous);
+            assert!(!t.post_matches(&film));
+        }
+    }
+
     #[test]
     fn low_space_declines_staging_and_reclaims_only_old_owned_data() {
         let fx = Fixture::new();
