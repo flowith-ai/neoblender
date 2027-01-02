@@ -160,6 +160,7 @@ mod project {
         "neoblender_bridge/blend_render/directional_world.py",
         "neoblender_bridge/blend_render/hosek.py",
         "neoblender_bridge/blend_render/atmosphere.py",
+        "neoblender_bridge/blend_render/sky_field.py",
         "neoblender_bridge/blend_render/hosek_xyz.csv",
     ];
 

@@ -191,7 +191,10 @@ def configure(req):
     request_rest_positions(bpy.data.objects)
     from shutter import apply
 
+    import sky_field
     from displacement_field import prepare as displacement_fields
+
+    sky_field.prepare(scene, notes)
 
 
     global fixed, prepared_fields

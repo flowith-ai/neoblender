@@ -305,6 +305,8 @@ class WorldGraph:
                     if node.sky_type == "MULTIPLE_SCATTERING"
                     else "spectral single scattering"
                 )
+                if self.skies[node].tabulated:
+                    method = "interpolated sky field"
                 self.issues.add(f"{label}: {method} and filtered solar disc are approximate")
             return self.skies[node].radiance(direction)
         if t == "TEX_ENVIRONMENT" and output.name == "Color":
