@@ -16,10 +16,24 @@ pub struct Exposure {
     stride: usize,
     pub(super) capture: Option<(std::path::PathBuf, Spec)>,
     pub(super) step: usize,
+    pub(super) programs: Option<Prepared>,
     pub(super) geometry: Option<(bool, Vec<As>)>,
     pub(super) textures: Option<(Vec<NodeTexture>, Vec<Obj<dyn MTLTexture>>)>,
     pub(super) pipelines: Option<(String, Vec<&'static str>, archive::Pipes)>,
     buffers: std::collections::BTreeMap<&'static str, Buffer>,
+}
+
+/// Immutable within one capture until a patch changes a material.
+/// Keep the atlas plan to pin the exact texture binding order.
+pub(super) struct Prepared {
+    pub(super) offsets: Vec<(usize, u32, u32)>,
+    pub(super) layouts: Layouts,
+    pub(super) shadows: Shadows,
+    pub(super) features: features::Features,
+    pub(super) max_regs: usize,
+    pub(super) rows: usize,
+    pub(super) atlas: Atlas,
+    pub(super) buffer: Buffer,
 }
 
 pub(super) fn write_guides(dir: &Path, albedo: &Plane, normal: &Plane) -> Result<()> {
@@ -43,6 +57,8 @@ pub(super) struct Step {
     placements: Vec<u32>,
     pub(super) meshes: Vec<usize>,
     materials: std::collections::BTreeMap<String, Value>,
+    #[serde(skip)]
+    pub(super) edited: bool,
 }
 
 impl Step {
@@ -53,11 +69,17 @@ impl Step {
         spec.camera = patch.camera;
         spec.lamps = std::mem::take(&mut patch.lamps);
         spec.lamp_ranges = std::mem::take(&mut patch.lamp_ranges);
-        for material in &mut spec.materials {
+        patch.edited = Self::apply_materials(&patch.materials, &mut spec.materials)?;
+        Ok(patch)
+    }
+
+    fn apply_materials(changes: &std::collections::BTreeMap<String, Value>, materials: &mut [Value]) -> Result<bool> {
+        let mut edited = false;
+        for material in materials {
             let Some(name) = material["name"].as_str() else {
                 continue;
             };
-            if let Some(program) = patch.materials.get(name) {
+            if let Some(program) = changes.get(name) {
                 if program["channels"] != material["channels"]
                     || program["node_graph"]["attribute"] != material["node_graph"]["attribute"]
                 {
@@ -67,12 +89,13 @@ impl Step {
                 // The normal program validator still runs after the patch.
                 for (key, value) in program.as_object().ok_or("invalid time-varying shader")? {
                     if key != "channels" && material.get(key) != Some(value) {
+                        edited = true;
                         material[key] = value.clone();
                     }
                 }
             }
         }
-        Ok(patch)
+        Ok(edited)
     }
 
     pub(super) fn update(
@@ -245,6 +268,19 @@ impl Exposure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutter_reuses_only_unchanged_programs_and_still_validates_bindings() {
+        let mat = json!({"name":"A","channels":[],"node_graph":{"value":1}});
+        let mut slots = [mat.clone(), mat.clone()];
+        let patch = [(String::from("A"), mat)].into_iter().collect();
+        assert!(!Step::apply_materials(&patch, &mut slots).unwrap());
+        slots[1]["node_graph"]["value"] = json!(2);
+        assert!(Step::apply_materials(&patch, &mut slots).unwrap());
+        assert_eq!(slots[0], slots[1]);
+        slots[0]["channels"] = json!(["uv"]);
+        assert!(Step::apply_materials(&patch, &mut slots).is_err());
+    }
 
     #[test]
     fn extended_shutter_accumulates_coverage_but_keeps_unfiltered_depth() {
