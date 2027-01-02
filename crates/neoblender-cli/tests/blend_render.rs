@@ -353,6 +353,12 @@ fn native_combined_passes_through_the_saved_compositor() {
     assert!(details["denoiser"].as_str().unwrap().starts_with("oidn_"));
     assert_eq!(details["compositing"], true);
     assert_eq!(details["retained_writer"], true);
+    #[cfg(target_os = "macos")]
+    {
+        let t = &details["timings"];
+        let concurrent = t["reader_overlap_ms"].as_f64().unwrap();
+        assert!(concurrent > 0. && concurrent <= t["capture_ms"].as_f64().unwrap());
+    }
     assert!(details["timings"]["capture_ms"].as_f64().unwrap() > 0.);
     assert!(details["timings"]["finish_ms"].as_f64().unwrap() > 0.);
     assert!(details["timings"]["trace_gpu_ms"].is_number());

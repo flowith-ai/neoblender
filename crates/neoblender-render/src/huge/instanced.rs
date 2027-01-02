@@ -892,8 +892,25 @@ pub fn render(dir: &Path, spp: u32, seed: u32, runs: u32, tag: &str) -> Result<V
     {
         return Err("invalid render request".into());
     }
-    std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, runs, tag, None)))
+    std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, runs, tag, Input::Ready)))
 }
+/// Plan the exact project shader after its graph is immutable, but require
+/// a second fence before mapping geometry, textures or submitting GPU work.
+pub fn render_during_export(dir: &Path, spp: u32, seed: u32, seal: &mut dyn FnMut() -> Result<()>) -> Result<Value> {
+    if !CAMERA_SPP.contains(&spp) {
+        return Err("invalid project samples".into());
+    }
+    std::thread::scope(|scope| {
+        autoreleasepool(|_| render_inner(scope, dir, spp, seed, 1, "combined", Input::Exporting(seal)))
+    })
+}
+
+enum Input<'a> {
+    Ready,
+    Exposure(&'a mut Exposure),
+    Exporting(&'a mut dyn FnMut() -> Result<()>),
+}
+
 fn render_inner<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     dir: &Path,
@@ -901,8 +918,13 @@ fn render_inner<'scope>(
     seed: u32,
     runs: u32,
     tag: &str,
-    mut exposure: Option<&mut Exposure>,
+    input: Input<'_>,
 ) -> Result<Value> {
+    let (mut exposure, seal) = match input {
+        Input::Ready => (None, None),
+        Input::Exposure(film) => (Some(film), None),
+        Input::Exporting(seal) => (None, Some(seal)),
+    };
     let launch = Instant::now();
     let staged = std::env::var("NB_PROJECT_STAGED").as_deref() == Ok("1");
     let dev = system_default_device().ok_or("Metal required")?;
@@ -1428,6 +1450,9 @@ fn render_inner<'scope>(
     // The compiler only consumes source. Wait for Batch to finish writing
     // all streams before uploading buffers or starting any BLAS builds.
     let pending_geometry = Instant::now();
+    if let Some(seal) = seal {
+        seal()?;
+    }
     if early {
         wait_for("layout")?;
     }

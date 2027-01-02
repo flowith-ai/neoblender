@@ -1260,6 +1260,14 @@ class Export(bpy.types.RenderEngine):
                     json.dumps(controls, allow_nan=False)
                 )
                 (out / "native.json").write_text(json.dumps(scene, allow_nan=False))
+                # Shader planning can proceed once the material program,
+                # environment and graph inputs are immutable. Texture workers
+                # and Blender still own their output until writer-ready/exit.
+                if project and req.get("compile_ahead") and not project.post.get("shutter"):
+                    import fragments
+
+                    if not fragments.pending:
+                        (out / "program-ready").touch(exist_ok=False)
                 # Only graph layout and stream counts are stable here. Batch
                 # still owns borrowed mesh buffers until its context exits.
                 if req.get("early") and req.get("staged"):
