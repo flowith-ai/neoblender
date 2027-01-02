@@ -25,19 +25,177 @@ pub(super) const PATHS: usize = 1 << 20;
 // Keep at least sixteen expected continuations at the 1/4 probability floor.
 const ROUGH_CONTINUATION: u32 = 1 << 6;
 
-pub(super) fn continuation_flag(samples: u32) -> u32 {
-    if samples >= 64 {
-        ROUGH_CONTINUATION
+// The film sample count occupies the high bits above the sky, quality and
+// continuation flags. Reserve four bits of the wavefront queue's 21-bit
+// sample field for the pixel within a tile. Fall back above 131072 spp.
+fn light_tile(samples: u32) -> u32 {
+    if (64..=1 << 17).contains(&samples) {
+        samples << 7
     } else {
         0
     }
 }
 
 #[test]
+fn tiled_lighting_leaves_the_existing_movie_and_still_flags_alone() {
+    for n in [0, 1, 16, 63, (1 << 17) + 1, 1 << 21, u32::MAX] {
+        assert_eq!(light_tile(n), 0);
+    }
+    for n in [64, 65, 72, 96, 127, 128, 1 << 17] {
+        let flags = light_tile(n);
+        assert_eq!(flags >> 7, n);
+        assert_eq!(flags & (ROUGH_CONTINUATION | still_sampling::ALL | 7), 0);
+    }
+}
+
+#[cfg(test)]
+fn shader_probe(name: &str, kernel: &str, inputs: &[[u32; 4]]) -> Option<Vec<[u32; 2]>> {
+    let g = gpu().ok()?;
+    objc2::rc::autoreleasepool(|_| {
+        let mut source = generic_still_source(&g.shader_defines);
+        source.push_str(kernel);
+        let library = compile_still_library(&g.dev, &source, g.safe_math).unwrap();
+        let function = library.newFunctionWithName(&NSString::from_str(name)).unwrap();
+        let pso = g.dev.newComputePipelineStateWithFunction_error(&function).unwrap();
+        let src = buf_with(&g.dev, inputs).unwrap();
+        let dst = buf_with(&g.dev, &vec![[u32::MAX; 2]; inputs.len()]).unwrap();
+        let cb = g.queue.commandBuffer().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pso);
+        // SAFETY: the uint4 input and uint2 output have one entry per thread.
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&src), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&dst), 0, 1);
+        }
+        let line = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        enc.dispatchThreads_threadsPerThreadgroup(line(inputs.len()), line(32));
+        enc.endEncoding();
+        crate::metal_work::commit(&cb).unwrap();
+        wait_auxiliary(&cb, "movie shader probe", &mut crate::metal_budget::Pressure::default()).unwrap();
+        // SAFETY: completed shared output with the same stride and length.
+        Some(unsafe { std::slice::from_raw_parts(dst.contents().as_ptr() as *const [u32; 2], inputs.len()) }.to_vec())
+    })
+}
+
+#[test]
+fn movie_lighting_tiles_cover_the_entire_sobol_interval() {
+    // Check actual shader addresses. Duplicate samples can hide in a denoised image.
+    let kernel = r#"
+kernel void tile_addresses(device const uint4 *input [[buffer(0)]],
+                           device uint2 *output [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    uint4 row = input[i];
+    uint index = lighting_index(row.xy, row.z, row.w);
+    Sampler s = lighting_sampler(row.xy, 42u, index, row.w);
+    output[i] = uint2(s.pixel_seed, s.sample_index);
+}
+"#;
+    let counts = [63, 64, 65, 72, 96, 127, 128];
+    let mut inputs = Vec::new();
+    for n in counts {
+        for y in 8..12 {
+            for x in 4..8 {
+                inputs.extend((0..n).map(|si| [x, y, si, strip_flags(n, true) | still_sampling::ALL | 2]));
+            }
+        }
+    }
+
+    let Some(result) = shader_probe("tile_addresses", kernel, &inputs) else {
+        return;
+    };
+    let mut rows = result.as_slice();
+    let seed = rows[0][0];
+    for n in counts {
+        let (tile, rest) = rows.split_at(16 * n as usize);
+        rows = rest;
+        if n < 64 {
+            assert_ne!(tile[n as usize][0], seed);
+            assert!(tile.iter().enumerate().all(|(i, p)| p[1] == i as u32 % n));
+        } else {
+            assert!(tile.iter().all(|p| p[0] == seed));
+            let mut indices: Vec<_> = tile.iter().map(|p| p[1]).collect();
+            indices.sort_unstable();
+            assert!(indices.into_iter().eq(0..16 * n));
+        }
+    }
+}
+
+#[test]
+fn grazing_shadow_uses_a_local_convex_patch_only() {
+    // Same barycentrics on convex, concave, flat and sharply tilted patches.
+    // Translating a tiny face far from the origin must not change its height.
+    let kernel = r#"
+kernel void shadow_patch(device const uint4 *input [[buffer(0)]],
+                         device uint2 *output [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    float slope = as_type<float>(input[i].x);
+    float3 g = float3(0, 0, 1);
+    TriG tri = {};
+    tri.gn.xyz = g;
+    tri.n0 = half4(half3(g), 0.h);
+    tri.n1 = half4(half3(normalize(float3(slope, 0, 1))), 0.h);
+    tri.n2 = half4(half3(normalize(float3(0, slope, 1))), 0.h);
+    TriV face = {};
+    face.e1.x = 0.01f;
+    face.e2.y = 0.01f;
+    float3 bary = float3(0.5f, 0.25f, 0.25f);
+    MatG m = {};
+    m.p1.w = float(input[i].y != 0u); // clearcoat
+    m.flags = input[i].y; // procedural bump
+    m.p1.x = float(input[i].z);
+    m.p1.z = float(input[i].w == 1u);
+    m.p2.y = float(input[i].w == 2u);
+    if (!smooth_dielectric_receiver(m)) {
+        output[i] = uint2(0);
+        return;
+    }
+    float local_h = convex_shadow_height(tri, face, bary);
+    face.v0.xyz = float3(1.e6f);
+    output[i] = as_type<uint2>(float2(local_h, convex_shadow_height(tri, face, bary)));
+}
+"#;
+    let slope = 0.2_f32.to_bits();
+    let inputs = [
+        [slope, 0, 0, 0],
+        [slope, 1, 0, 0], // bare and painted with a bump
+        [(-0.2_f32).to_bits(), 0, 0, 0],
+        [0; 4],
+        [1.0_f32.to_bits(), 0, 0, 0],
+        [slope, 0, 1, 0],
+        [slope, 0, 0, 1],
+        [slope, 0, 0, 2], // metal, glass, alpha
+    ];
+    let Some(out) = shader_probe("shadow_patch", kernel, &inputs) else {
+        return;
+    };
+    for v in &out {
+        assert_eq!(v[0], v[1]);
+    }
+    let height = f32::from_bits(out[0][0]);
+    let expected = 0.25 * 0.0075 * 0.2 / 1.04_f32.sqrt();
+    assert!((height - expected).abs() < 1.0e-6_f32, "{height}");
+    assert_eq!(out[0], out[1]);
+    assert_eq!(out[2..], [[0; 2]; 6]);
+}
+
+pub(super) fn strip_flags(samples: u32, has_transmission: bool) -> u32 {
+    // Only transmitting pipelines previously used the continuation lottery.
+    // Specializing opaque shading must not change which paths survive.
+    let lottery = has_transmission && samples >= 64;
+    light_tile(samples) | if lottery { ROUGH_CONTINUATION } else { 0 }
+}
+
+#[test]
 fn movie_continuation_never_selects_a_sky_or_still_sampler() {
-    assert_eq!(continuation_flag(63), 0);
-    assert_ne!(continuation_flag(64), 0);
-    assert_eq!(continuation_flag(96) & (still_sampling::ALL | 7), 0);
+    for spp in [63, 64, 72, 96, 1 << 21] {
+        let opaque = strip_flags(spp, false);
+        let glass = strip_flags(spp, true);
+        assert_eq!(opaque, light_tile(spp));
+        assert_eq!(opaque ^ glass, if spp >= 64 { ROUGH_CONTINUATION } else { 0 });
+        assert_eq!(glass & (still_sampling::ALL | 7), 0);
+    }
 }
 
 // A full-resolution film previously occupied one wavefront plane per
