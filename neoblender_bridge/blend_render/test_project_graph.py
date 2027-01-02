@@ -32,6 +32,21 @@ class Graph(unittest.TestCase):
         self.assertEqual(c.ops[lookup[2][1]][3][0][0], 0.5)
         self.assertEqual([op[1] for op in c.ops if op[1] in (11, 12)], [11, 12])
 
+    def test_link_index_is_local_to_each_material_compiler(self):
+        tree = SimpleNamespace(as_pointer=lambda: 1)
+        sock = SimpleNamespace(id_data=tree, as_pointer=lambda: 3, is_multi_input=False)
+        first = SimpleNamespace(to_socket=sock, multi_input_sort_id=1)
+        primary = SimpleNamespace(to_socket=sock, multi_input_sort_id=4)
+        tree.links = [first, primary]
+        compiler = ProjectSurface(bench, {}, None, {}, None)
+        self.assertIs(compiler.input_link(sock), primary)
+        tree.links = [first]
+        self.assertIs(compiler.input_link(sock), primary)
+        self.assertIs(ProjectSurface(bench, {}, None, {}, None).input_link(sock), first)
+        sock.is_multi_input = True
+        sock.links = [first]
+        self.assertIs(compiler.input_link(sock), first)
+
     def test_long_chain_reuses_registers(self):
         c = ProjectSurface(bench, {}, None, {}, None)
         tail = c.one

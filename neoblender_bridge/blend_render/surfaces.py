@@ -138,10 +138,10 @@ class ProjectSurface(Surface):
         return result
 
     def input(self, socket, shift=0):
-        if socket.is_linked and socket.links[0].from_node.type == "SHADERTORGB":
+        if socket.is_linked and self.input_link(socket).from_node.type == "SHADERTORGB":
             # The EEVEE-only source is absent in Cycles. Different consumers
             # of one output can have different defaults, even two ramps.
-            node = socket.links[0].from_node
+            node = self.input_link(socket).from_node
             require(
                 hasattr(socket, "default_value"),
                 f"{node.name}: missing Cycles input default",
@@ -391,7 +391,7 @@ class ProjectSurface(Surface):
     def shader_link(self, socket, weight, depth):
         # Blender implicitly converts a color connected to a shader input
         # into unit-strength emission, including inside Add/Mix Shader.
-        if socket.is_linked and socket.links[0].from_socket.type in {"RGBA", "VECTOR", "VALUE"}:
+        if socket.is_linked and self.input_link(socket).from_socket.type in {"RGBA", "VECTOR", "VALUE"}:
             require(depth < 24 and len(self.leaves) < 8, "excess emission branches")
             args = [self.zero] * 28
             args[0], args[1] = weight, self.input(socket)

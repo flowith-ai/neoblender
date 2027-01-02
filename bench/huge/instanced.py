@@ -107,6 +107,14 @@ def timed(fn):
 
 
 def data(items, field, n=1, dtype=np.float32):
+    # Only the known dense mesh arrays. Keep owned copies even when
+    # Blender exposes a contiguous span, never a view across RNA calls.
+    if project and len(items) >= 2048 and field in {"co", "vertex_index", "loops", "uv", "vertices"}:
+        from bulk_mesh import borrowed
+
+        raw = borrowed(items, field, n, dtype)
+        if raw is not None:
+            return raw.copy()
     a = np.empty(len(items) * n, dtype=dtype)
     items.foreach_get(field, a)
     return a.reshape(-1, n)
@@ -247,11 +255,13 @@ def update_snapshot(dg, cam):
 
 
 def visibility(o):
-    return sum(
-        int(getattr(o, "visible_" + key)) << i
-        for i, key in enumerate(
-            ("camera", "diffuse", "glossy", "transmission", "shadow", "volume_scatter")
-        )
+    return (
+        o.visible_camera
+        | (o.visible_diffuse << 1)
+        | (o.visible_glossy << 2)
+        | (o.visible_transmission << 3)
+        | (o.visible_shadow << 4)
+        | (o.visible_volume_scatter << 5)
     )
 
 
@@ -472,8 +482,18 @@ def mesh_object(o, mesh):
         cn = data(mesh.loops, "vertex_index", 1, np.int32).ravel()
         normals = data(mesh.corner_normals, "vector", 3)
         tid = data(tris, "loops", 3, np.int32)
-        mids = data(tris, "material_index", 1, np.int32).ravel()
-        slots = [(int(slot), tid[mids == slot]) for slot in np.unique(mids)]
+        face = mesh.attributes.get("material_index") if project else None
+        if project and face is None:
+            slots = [(0, tid)]
+        else:
+            indices = None
+            if face and face.domain == "FACE" and face.data_type == "INT":
+                indices = data(face.data, "value", 1, np.int32).ravel()
+            if indices is not None and len(indices) and indices.min() == indices.max():
+                slots = [(int(indices[0]), tid)]
+            else:
+                mids = data(tris, "material_index", 1, np.int32).ravel()
+                slots = [(int(slot), tid[mids == slot]) for slot in np.unique(mids)]
     # Axis reductions on a strided view avoid the general 3-way ufunc loop.
     lo = np.array([row.min() for row in p.T])
     hi = np.array([row.max() for row in p.T])

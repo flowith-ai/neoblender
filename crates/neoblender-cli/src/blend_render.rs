@@ -109,6 +109,7 @@ mod metal {
 
     const MODULES: &[(&str, &str)] = &bridge![
         "bench/huge/instanced.py",
+        "bench/first_frame/bulk_mesh.py",
         "neoblender_bridge/blend_render/recapture.py",
         "bench/huge/atlas_surface.py",
         "bench/huge/export_cache.py",
