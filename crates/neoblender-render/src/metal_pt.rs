@@ -7686,7 +7686,7 @@ fn render_attempt(
         // queue and per-command path cap. Resolve still accumulates in
         // film_batch groups and stops at every adaptive boundary. This
         // saves repeated film checkpoint copies on dense glass paths.
-        batch = if quality
+        let group_transmission = quality
             && has_transmission
             && !has_volume
             && !compact
@@ -7699,16 +7699,15 @@ fn render_attempt(
             && film_batch == 1
             && npx >= crate::metal_still::TRACE_PATHS
             && w as usize <= crate::metal_still::TRACE_PATHS / 8
-            && neoblender_ir::envvar::var_os("WF_TILE_PATHS").is_none()
-        {
+            && neoblender_ir::envvar::var_os("WF_TILE_PATHS").is_none();
+        let planes = if group_transmission {
             ordinary_batch.max(8.min(spp))
         } else {
             ordinary_batch
         };
-        if compact || batch > film_batch {
-            params.sample_group = film_batch;
-        }
-        let need_paths = npx * batch as usize;
+        // Select the queue with the original group. Widen the strip only
+        // after the memory check confirms that the large queue fits.
+        let initial_paths = npx * planes as usize;
         // Plain wavefront stills have no cross-strip state. The whole film
         // retains its batch size, but each command reuses the same queue.
         // Volume history, compact passes and specialized eye programs have
@@ -7720,7 +7719,7 @@ fn render_attempt(
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or_else(|| {
-                    if need_paths <= 393_216 {
+                    if initial_paths <= 393_216 {
                         0
                     } else if quality
                         && !track_emitters
@@ -7747,6 +7746,20 @@ fn render_attempt(
         } else {
             queue_limit
         };
+        batch = if group_transmission && queue_limit == QUALITY_QUEUE_PATHS {
+            planes.max(crate::metal_still::transmission_planes(
+                w as usize,
+                npx,
+                spp,
+                queue_limit,
+            ))
+        } else {
+            planes
+        };
+        if compact || batch > film_batch {
+            params.sample_group = film_batch;
+        }
+        let need_paths = npx * batch as usize;
         let queue_paths = crate::metal_still::queue_capacity(w as usize, npx, batch as usize, queue_limit);
         let tiled = queue_paths < need_paths;
         if dbg {
