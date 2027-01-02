@@ -2105,8 +2105,15 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
 #ifdef NB_PROJECT_CAPTURE
     uint bounds=as_type<uint>(b.cam[15].w);
     float3 lo=-INFINITY,hi=INFINITY;
+    float3 slabAxis=0.f;
+    float low=-INFINITY,high=INFINITY;
     if(bounds){
-        device const float *bb=b.tables+bounds+6u*source.instance_id;
+        bool plane=(bounds&0x80000000u)!=0u;
+        device const float *bb=b.tables+(bounds&0x7fffffffu)+(plane?11u:6u)*source.instance_id;
+        if(plane){
+            slabAxis=float3(bb[6],bb[7],bb[8]);
+            low=bb[9];high=bb[10];
+        }
         lo=float3(bb[0],bb[1],bb[2]);
         hi=float3(bb[3],bb[4],bb[5]);
     }
@@ -2154,7 +2161,8 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
         // Only skip a query if the complete flight lies beyond one face
         // of the owner's conservative bounds. Still integrate the flight.
         float3 end=origin+dir*flight;
-        if(!(any(min(origin,end)>hi)||any(max(origin,end)<lo)))
+        float a0=dot(slabAxis,origin),a1=dot(slabAxis,end);
+        if(!(any(min(origin,end)>hi)||any(max(origin,end)<lo)||min(a0,a1)>high||max(a0,a1)<low))
 #endif
         {
             intersection_params params;

@@ -1488,9 +1488,13 @@ fn render_inner<'scope>(
         && c.corners <= 2_000_000
         && c.points == 0
     {
-        if let Some(bounds) = walk_bounds::build(&spec.assets, data, region(&mut corners, 0, c.corners, 32)?) {
-            walk_bounds = f32::from_bits(shading.len() as u32);
-            shading.extend(bounds);
+        let vertices = region(&mut corners, 0, c.corners, 32)?;
+        if let Some(bounds) = walk_bounds::build(&spec.assets, data, vertices) {
+            // The high bit of the table address signals five extra floats
+            // per placement. The program table itself is bounded below 2^31.
+            let slabs = walk_bounds::with_slabs(&spec.assets, data, vertices, &bounds);
+            walk_bounds = f32::from_bits(shading.len() as u32 | (u32::from(slabs.is_some()) << 31));
+            shading.extend(slabs.unwrap_or(bounds));
         }
     }
     if profile {

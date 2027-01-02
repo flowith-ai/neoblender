@@ -53,6 +53,89 @@ pub(super) fn build(assets: &[super::Shape], places: &[u8], corners: &[u8]) -> O
     Some(ids.into_iter().flat_map(|id| bounds[id]).collect())
 }
 
+// A thin, tilted sheet occupies little of its world AABB. Bound it
+// between two parallel planes too. The axis only affects tightness:
+// project *every* corner, including extrema away from the fitted plane.
+// Require one mesh per object here. Shared material slots still use
+// the union computed by build(). Never scan a large instanced forest.
+pub(super) fn with_slabs(assets: &[super::Shape], places: &[u8], corners: &[u8], boxes: &[f32]) -> Option<Vec<f32>> {
+    let read = |r: &[u8], i: usize| f32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
+    let mut remaining = 200_000usize;
+    let mut out = Vec::with_capacity(places.len() / 64 * 11);
+    let mut vertices = Vec::new();
+    for (index, p) in places.chunks_exact(64).enumerate() {
+        if read(p, 15) != (index + 1) as f64 {
+            return None;
+        }
+        let shape = assets.get(read(p, 12) as usize)?;
+        remaining = remaining.checked_sub(shape.count as usize)?;
+        vertices.clear();
+        let start = shape.base as usize * 32;
+        let mut scale = 1.;
+        for row in corners.get(start..start + shape.count as usize * 96)?.chunks_exact(32) {
+            vertices.push(std::array::from_fn(|i| {
+                let mut x = read(p, 9 + i);
+                let mut sum = x.abs();
+                for j in 0..3 {
+                    let y = read(p, j * 3 + i) * read(row, j);
+                    x += y;
+                    sum += y.abs();
+                }
+                scale = f64::max(scale, sum);
+                x
+            }));
+        }
+        // Account for rounding even when large terms in the transform cancel.
+        if !scale.is_finite() || scale >= f32::MAX as f64 / 4. {
+            return None;
+        }
+        out.extend_from_slice(&boxes[6 * index..6 * index + 6]);
+        out.extend_from_slice(&slab(&vertices, scale * 0.0004));
+    }
+    Some(out)
+}
+
+fn slab(points: &[[f64; 3]], pad: f64) -> [f32; 5] {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // Pick a long edge, then the point farthest from its line. For a
+    // degenerate triangle a zero axis gives a vacuous, conservative test.
+    let farthest = |axis: [f64; 3]| {
+        let mut m = 0.;
+        let mut best = [0.; 3];
+        for x in points {
+            let delta = std::array::from_fn(|i| x[i] - points[0][i]);
+            let d = dot(delta, delta) - dot(delta, axis).powi(2);
+            if d > m {
+                m = d;
+                best = delta;
+            }
+        }
+        let s = dot(best, best).sqrt().max(1e-20);
+        best.map(|x| x / s)
+    };
+    let a = farthest([0.; 3]);
+    let b = farthest(a);
+    let axis = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    let mut lo = f64::MAX;
+    let mut hi = -lo;
+    for &p in points {
+        let t = dot(axis, p);
+        lo = lo.min(t);
+        hi = hi.max(t);
+    }
+    [
+        axis[0] as f32,
+        axis[1] as f32,
+        axis[2] as f32,
+        (lo - pad) as f32,
+        (hi + pad) as f32,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::Shape;
@@ -60,6 +143,16 @@ mod tests {
 
     fn bytes<const N: usize>(rows: &[[f32; N]]) -> Vec<u8> {
         rows.iter().flatten().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn oblique_slab_includes_bowed_corners_but_rejects_empty_box_space() {
+        let pts = [[0., 0., 0.], [1., 0., 1.], [0., 1., 0.], [0.4, 0.5, 0.41]];
+        let [x, y, z, lo, hi] = super::slab(&pts, 0.001);
+        let inside = |p: [f64; 3]| (lo..=hi).contains(&(x * p[0] as f32 + y * p[1] as f32 + z * p[2] as f32));
+        assert!(pts.into_iter().all(inside));
+        assert!(!inside([0.2, 0.7, 0.8]));
+        assert!(super::slab(&[[0.; 3]; 3], 0.1).iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -88,6 +181,7 @@ mod tests {
         p[2][15] = 3.;
         let b = build(&assets, &bytes(&p), &points).unwrap();
         assert_eq!(&b[..6], &b[6..12]);
+        assert!(super::with_slabs(&assets, &bytes(&p), &points, &b).is_none());
         assert!(b[0] < 6. && b[3] > 18. && b[15] < 10.01);
         assert!(build(&assets, &bytes(&p), &points[..32]).is_none());
         p[2][15] = 0.;
