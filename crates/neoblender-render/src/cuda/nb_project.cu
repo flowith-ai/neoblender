@@ -684,14 +684,15 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         // through silhouettes and repeated materials with different constants.
         // This scheduling hint never selects a shader or a random stream.
         unsigned key = hit.inst == ~0u ? 0u : 1u + ((project_mesh(hit.inst).flags >> 8) & 255u);
-        // A miss can still see a lamp. Without analytic lights there is
-        // no light loop or material to group on that lane, only the sky.
-        if (hit.inst != ~0u || !(info.features & PROJECT_NO_LAMPS)) optixReorder(key, 8);
+        // The short light loop benefits from keeping the camera tile
+        // intact through null surfaces, especially on strands. For two
+        // light families the extra work still pays for early regrouping.
+        if (!(info.features & PROJECT_ONE_DRAW) || (depth && hit.inst != ~0u)) optixReorder(key, 8);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);
         // Integrate only to the first visible surface or the far clip.
         // Transparent surfaces retain the medium and update throughput.
-        if (!(info.features & PROJECT_NO_GLOW) && mask == 1 && in_volume) {
+        if (mask == 1 && in_volume) {
             float span = fmaxf(0.f, (hit.inst == ~0u ? end : hit.t) - start);
             radiance += project_clamp(tp * v3(info.camera_glow) * span, cam[8][0]);
         }
@@ -707,7 +708,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         ProjectMesh m = project_mesh(hit.inst);
         SurfacePoint q = project_point(hit, o + d * hit.t, -d, m);
         Surface s = project_surface(hit, q, ray, depth, next1(rng), window);
-        if (!(info.features & PROJECT_NO_GLOW) && mask == 1 && (m.flags & 16u)) in_volume = !q.back;
+        if (mask == 1 && (m.flags & 16u)) in_volume = !q.back;
         bool provisional = false;
         if (mask == 1) {
             coverage -= avg3(tp) * sat(s.holdout);
@@ -898,6 +899,15 @@ extern "C" __global__ void __raygen__project() {
     uint3 id = optixGetLaunchIndex();
     unsigned x = id.x, y = id.y + project.first;
     const auto &info = project.info;
+    // Swap two lane bits with two band-local row bits so groups of 32
+    // cover 8 x 4 pixels. Permute only complete 32 x 4 rectangles within
+    // this launch. Edge pixels stay put, even on the last cropped band.
+    // Film, lens and sampler all use the same remapped coordinates.
+    if ((info.features & PROJECT_ONE_DRAW) && (id.y | 3u) < project.rows && (id.x | 31u) < info.width) {
+        unsigned dx = id.x & 31u, dy = id.y & 3u;
+        x = x - dx + (dx & 7u) + 8u * dy;
+        y = y - dy + dx / 8u;
+    }
     unsigned pixel = y * info.width + x;
     float4 *buf = reinterpret_cast<float4 *>(project.film);
     float4 *film = buf + pixel * info.planes;

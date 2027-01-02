@@ -38,16 +38,18 @@ struct ProjectGpu {
     }
 
     static constexpr unsigned build_flags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
-    void compile(const char *ptx, size_t size, bool hair, const ProjectInfo &info) {
+    void compile(const char *ptx, size_t size, const ProjectInfo &info) {
         auto pco = pipeline_options();
         pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
         pco.pipelineLaunchParamsVariableName = "project";
-        if (hair) pco.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM;
+        // Share one pipeline between triangle-only and mixed scenes.
+        // Only strand instances build a curve GAS or select its SBT record.
+        pco.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM;
         OptixModuleCompileOptions mco = {};
         mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_LEVEL_3;
         mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
-        // As in the still renderer, let OptiX remove unreachable branches.
-        // This word is immutable across every launch, including hair setup.
+        // Bind only the light loop, auxiliary film and random walk.
+        // Lamp count and camera glow remain data, not compiler options.
         OptixModuleCompileBoundValueEntry bound = {};
         bound.pipelineParamOffsetInBytes = offsetof(ProjectLaunch, info) + offsetof(ProjectInfo, features);
         bound.sizeInBytes = sizeof(info.features);
@@ -59,7 +61,7 @@ struct ProjectGpu {
         size_t len = sizeof log;
         auto r = optixModuleCreate(g.optix, &mco, &pco, ptx, size, log, &len, &module);
         if (r != OPTIX_SUCCESS) fail("project module: %s: %s", optixGetErrorName(r), log);
-        if (hair) {
+        {
             OptixBuiltinISOptions opts = {};
             opts.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
             opts.buildFlags = build_flags;
@@ -77,14 +79,12 @@ struct ProjectGpu {
         d[2].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
         d[2].hitgroup.moduleCH = module;
         d[2].hitgroup.entryFunctionNameCH = "__closesthit__mesh";
-        if (hair) {
-            d[2].hitgroup.moduleAH = module;
-            d[2].hitgroup.entryFunctionNameAH = "__anyhit__fiber_shadow";
-        }
+        d[2].hitgroup.moduleAH = module;
+        d[2].hitgroup.entryFunctionNameAH = "__anyhit__fiber_shadow";
         d[3] = d[2];
         d[3].hitgroup.moduleIS = curves;
         d[3].hitgroup.entryFunctionNameCH = "__closesthit__strand";
-        unsigned n = hair ? 4 : 3;
+        constexpr unsigned n = 4;
         OptixProgramGroupOptions options = {};
         len = sizeof log;
         r = optixProgramGroupCreate(g.optix, d, n, &options, log, &len, group);
@@ -273,7 +273,7 @@ extern "C" int nbc_project(const char *ptx, size_t size, const ProjectInfo *info
         make_current();
         ProjectGpu gpu;
         auto start = ProjectClock::now();
-        gpu.compile(ptx, size, bytes[3] != 0, *info);
+        gpu.compile(ptx, size, *info);
         seconds[0] = project_seconds(start);
         gpu.run(*info, *src, bytes, film, seconds, setup, cancelled);
         return 0;
