@@ -143,7 +143,9 @@ def configure(req):
         f"select one enabled --layer from {[v.name for v in scene.view_layers if v.use]}",
     )
     layer = bpy.context.scene.view_layers[layers[0].name]
-    bpy.context.window.view_layer = layer
+    # Rendering explicitly requests this layer. Activating it in a
+    # window would also build the viewport depsgraph, including modifiers
+    # hidden from the render. Only pencil conversion needs that graph.
     if getattr(layer, "world_override", None):
         scene.world = layer.world_override
     post["compositing"] = bool(post["pass_plan"])
@@ -325,6 +327,19 @@ def check_object(obj):
         label = f"{obj.name_full}: unsupported {obj.type}"
         require(not strict, label)
         notes.add(f"{label} geometry, object omitted")
+
+
+def camera_matte(obj):
+    # Collection holdouts are per view layer. The evaluated object may
+    # also be an instance whose source is not present in this layer.
+    if obj.is_holdout or obj.original.holdout_get(view_layer=layer):
+        return "holdout"
+    if obj.is_shadow_catcher:
+        label = f"{obj.name_full} / Shadow Catcher"
+        require(not strict, f"{label}: full indirect shadow separation is unsupported")
+        notes.add(f"{label}: catching direct light and environment shadows, indirect color spill may differ")
+        return "catcher"
+    return None
 
 
 def material_slot(mat):

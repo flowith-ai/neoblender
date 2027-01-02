@@ -69,8 +69,19 @@ struct Layouts {
 
 impl Layouts {
     fn observe(&mut self, p: &mut Program) {
+        self.observe_surface(p, false)
+    }
+
+    fn observe_surface(&mut self, p: &mut Program, project: bool) {
         p.rows[8][3] = 0.;
-        let Some(body) = p.specialize_compact() else {
+        // Cutouts can evaluate the same surface hundreds of times along
+        // one ray. Reuse the layout budget for larger transparent graphs.
+        let body = if project && p.transparent && !p.medium && !p.queries && p.rows[7][3] != 0. {
+            p.specialize_cutout()
+        } else {
+            p.specialize_compact()
+        };
+        let Some(body) = body else {
             self.fallback = true;
             return;
         };
@@ -595,6 +606,10 @@ struct Shadows {
 }
 impl Shadows {
     fn add(&mut self, m: &Value, program: &mut Program) -> u32 {
+        self.add_surface(m, program, false)
+    }
+
+    fn add_surface(&mut self, m: &Value, program: &mut Program, project: bool) -> u32 {
         if program.medium {
             let graph = &m["node_graph"];
             let clear = graph["leaves"].as_array().unwrap().iter().all(|leaf| {
@@ -618,7 +633,7 @@ impl Shadows {
         if !program.transparent || opaque_for_shadow(m) {
             return 4;
         }
-        if let Some((body, ray_dependent)) = Self::slice(m, &program.rows) {
+        if let Some((body, ray_dependent)) = Self::slice(m, &program.rows, project) {
             let id = self.bodies.iter().position(|x| x == &body).unwrap_or(self.bodies.len());
             if id < 24 {
                 if id == self.bodies.len() {
@@ -635,7 +650,7 @@ impl Shadows {
         0
     }
 
-    fn slice(m: &Value, rows: &[[f32; 4]]) -> Option<(String, bool)> {
+    fn slice(m: &Value, rows: &[[f32; 4]], project: bool) -> Option<(String, bool)> {
         use std::fmt::Write;
         let graph = &m["node_graph"];
         let ops = graph["ops"].as_array()?;
@@ -686,7 +701,7 @@ impl Shadows {
             .zip(&live)
             .any(|(op, used)| *used && op[0] == "path" && matches!(op[1].as_u64(), Some(1 | 2 | 5)));
         let n = live.iter().filter(|v| **v).count();
-        if n == 0 || n > 32 {
+        if n == 0 || n > if project { 64 } else { 32 } {
             return None;
         }
         let mut out = format!("float4 r[{n}];float3 t=0;\n");
@@ -1160,7 +1175,13 @@ fn render_inner<'scope>(
         .filter_map(|m| m["node_graph"]["ops"].as_array().map(Vec::len))
         .max()
         .unwrap_or(0);
-    if !(1..=if spec.project { 1024 } else { 384 }).contains(&registers) {
+    if !(1..=if spec.project {
+        crate::material_nodes::INSTANCE_OP_LIMIT
+    } else {
+        384
+    })
+        .contains(&registers)
+    {
         return Err("node instruction count".into());
     }
     // Node images are also uploaded as Metal textures and filtered by the
@@ -1206,7 +1227,7 @@ fn render_inner<'scope>(
             u32::from(program.medium) * 2
                 + u32::from(program.transparent)
                 + 128 * u32::from(program.queries)
-                + shadows.add(m, &mut program)
+                + shadows.add_surface(m, &mut program, spec.project)
                 + 64 * u32::from(may_emit(m))
                 + 32 * u32::from(
                     m["node_graph"]["leaves"]
@@ -1225,7 +1246,7 @@ fn render_inner<'scope>(
             return Err(format!("{} exceeds 384 live node registers", m["name"]));
         }
         max_regs = max_regs.max(live);
-        layouts.observe(&mut program);
+        layouts.observe_surface(&mut program, spec.project);
         code.extend(program.rows);
         if pending {
             let id = m["node_attr"].as_u64().ok_or("missing attribute id")?;
@@ -1398,7 +1419,7 @@ fn render_inner<'scope>(
     }
     // Six visibility bits followed by 16 optional light-link exclusions.
     let mask_end = if linked { 4194304. } else { 64. };
-    for (index, item) in data.chunks_exact(64).enumerate() {
+    for (index, item) in data.chunks_exact_mut(64).enumerate() {
         let f = |i: usize| f32::from_le_bytes(item[i * 4..i * 4 + 4].try_into().unwrap());
         let v = |i| [f(i), f(i + 1), f(i + 2)];
         if !(0.0..spec.assets.len() as f32).contains(&f(12)) || f(12).fract() != 0. || !(0.0..mask_end).contains(&f(13))
@@ -1418,8 +1439,21 @@ fn render_inner<'scope>(
         }
         let mut inst = instance(f(12) as u32, v(9), [v(0), v(3), v(6)]);
         inst.mask = f(13) as u32 & 63;
+        if features.camera_mattes {
+            let mat = spec.assets[inst.accelerationStructureIndex as usize].mat;
+            let matte = match spec.materials[mat].get("camera_matte") {
+                None => 0,
+                Some(v) if v == "holdout" => 1,
+                Some(v) if v == "catcher" => 2,
+                _ => return Err("invalid project camera matte".into()),
+            };
+            // Private shader metadata above the six visibility bits and
+            // sixteen link bits. All 24 bits are exactly representable.
+            let value = (f(13) as u32 | (matte << 22)) as f32;
+            item[52..56].copy_from_slice(&value.to_le_bytes());
+        }
         if area_distribution && inst.mask & 46 != 0 {
-            let asset = &spec.assets[f(12) as usize];
+            let asset = &spec.assets[inst.accelerationStructureIndex as usize];
             let material = spec.materials.get(asset.mat).ok_or("material index")?;
             if asset.stride == 0 && mesh_emission(material) {
                 // Append large transparent emitters after the original table.
@@ -1454,9 +1488,13 @@ fn render_inner<'scope>(
         && c.corners <= 2_000_000
         && c.points == 0
     {
-        if let Some(bounds) = walk_bounds::build(&spec.assets, data, region(&mut corners, 0, c.corners, 32)?) {
-            walk_bounds = f32::from_bits(shading.len() as u32);
-            shading.extend(bounds);
+        let vertices = region(&mut corners, 0, c.corners, 32)?;
+        if let Some(bounds) = walk_bounds::build(&spec.assets, data, vertices) {
+            // The high bit of the table address signals five extra floats
+            // per placement. The program table itself is bounded below 2^31.
+            let slabs = walk_bounds::with_slabs(&spec.assets, data, vertices, &bounds);
+            walk_bounds = f32::from_bits(shading.len() as u32 | (u32::from(slabs.is_some()) << 31));
+            shading.extend(slabs.unwrap_or(bounds));
         }
     }
     if profile {
@@ -1516,12 +1554,13 @@ fn render_inner<'scope>(
     } else {
         u32::MAX
     };
-    // Project visibility, contact queries and optional camera guides add
-    // work per path even on small meshes. Preserve the single-row minimum
-    // on wide images and leave the existing hard limits above in effect.
+    // Amortize project stage fences over a full initial camera band.
+    // Dense builds retain their independent queue bound. A transparent
+    // shadow VM can evaluate a full graph per crossing, so keep those
+    // serial bands small. Preserve all per-stage accounting and retries.
     let row_limit = if spec.project {
-        let rays = if dense_scene { 4096 } else { 8192 };
-        row_limit.min((rays / w / dispatch_lanes).max(1))
+        let paths = bands::project_paths(wave, shadows.fallback, dense_scene);
+        row_limit.min((paths / w / dispatch_lanes).max(1))
     } else {
         row_limit
     };
@@ -3821,6 +3860,9 @@ mod tests {
         assert_eq!(shadows.add(&m, &mut program), 0);
         assert!(shadows.fallback);
         assert!(shadows.bodies.is_empty());
+        let mut project = Shadows::default();
+        assert_eq!(project.add_surface(&m, &mut program, true), 16);
+        assert!(!project.fallback);
     }
 
     #[test]

@@ -21,6 +21,7 @@ fn category(note: &str) -> (u8, &'static str) {
                 "camera fallback",
             ],
         ),
+        ("Shadow Catcher", &[" / Shadow Catcher"]),
         (
             "Visibility",
             &["object omitted", "missing linked library", "using saved value"],
@@ -47,7 +48,12 @@ fn category(note: &str) -> (u8, &'static str) {
         ),
         (
             "Surface",
-            &["using default surface", "approximating shader", "no Cycles closure"],
+            &[
+                "using default surface",
+                "approximating shader",
+                "no Cycles closure",
+                "skipping bump derivatives",
+            ],
         ),
         ("Engine", &["saved with EEVEE"]),
         ("Image", &["missing Image Texture", "image space"]),

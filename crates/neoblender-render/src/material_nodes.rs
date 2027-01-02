@@ -52,6 +52,9 @@ struct Streams {
 pub(crate) const TEXTURE_TABLE_ROWS: usize = 2048;
 /// Largest side of a hardware-sampled node image.
 pub(crate) const TEXTURE_MAX_SIDE: usize = 16384;
+// Imported projects compact the live ranges before upload. Keep a
+// separate ceiling on the amount of bytecode the interpreter can run.
+pub(crate) const INSTANCE_OP_LIMIT: usize = 4096;
 
 /// A node image that the instanced renderer samples through a Metal texture.
 /// It is read from its own file and takes no atlas rows.
@@ -258,19 +261,24 @@ impl Program {
     // reads. The same source can therefore serve different animation frames.
     #[cfg(test)]
     pub(crate) fn specialize(&self, single_light: bool) -> Option<String> {
-        self.emit_graph(single_light, false)
+        self.emit_graph(single_light, false, 40)
     }
 
     #[cfg(feature = "huge-scenes")]
     pub(crate) fn specialize_compact(&self) -> Option<String> {
-        self.emit_graph(false, true)
+        self.emit_graph(false, true, 44)
+    }
+
+    #[cfg(feature = "huge-scenes")]
+    pub(crate) fn specialize_cutout(&self) -> Option<String> {
+        self.emit_graph(false, true, 128)
     }
 
     #[cfg(any(test, feature = "huge-scenes"))]
-    fn emit_graph(&self, single_light: bool, compact: bool) -> Option<String> {
+    fn emit_graph(&self, single_light: bool, compact: bool, limit: usize) -> Option<String> {
         use std::fmt::Write;
         let count = self.rows[11][0] as usize;
-        if count > if compact { 44 } else { 40 } {
+        if count > limit {
             return None;
         }
         // The unrolled evaluator is independent of the lighting estimator.
@@ -352,7 +360,7 @@ impl Program {
         let ops = list(&graph["ops"])?;
         let leaves = list(&graph["leaves"])?;
         if (graph["version"] != 1 && graph["version"] != 2)
-            || !(1..=if instanced { 1024 } else { 64 }).contains(&ops.len())
+            || !(1..=if instanced { INSTANCE_OP_LIMIT } else { 64 }).contains(&ops.len())
             || !(1..=8).contains(&leaves.len())
         {
             return Err("invalid node program size or version".into());
@@ -425,6 +433,7 @@ impl Program {
                 Some("white4") if instanced => (51, 2),
                 Some("voronoi4") if instanced => (52, 4),
                 Some("raycast") if instanced => (53, 3),
+                Some("object_transform") if instanced => (54, 1),
                 _ => return Err("unknown node operation".into()),
             };
             let packed = op[0] == "image8";
@@ -461,6 +470,7 @@ impl Program {
                 44 | 49..=51 => mode <= 1 && payload == 0,
                 48 | 52 => mode <= 3 && payload == 0,
                 53 => (mode < 16 || matches!(mode, 16 | 20 | 24 | 28)) && payload == 0,
+                54 => mode < 6 && payload == 0,
                 45 => matches!(mode, 0..=2 | 4..=6) && payload == 0,
                 46 => mode <= 3 && payload == 0,
                 47 => mode == 0 && payload == 0,

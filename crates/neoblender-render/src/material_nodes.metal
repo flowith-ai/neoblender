@@ -626,6 +626,9 @@ struct NodePoint {
     float4 strand, strandColor;
     float random;
     float3x3 normalToWorld;
+#ifdef NB_OBJECT_TRANSFORM
+    float3x3 objectToWorld;
+#endif
     device const float4 *channels;
     uint channelStride;
 #if NB_GENERATED_SHIFT
@@ -1160,6 +1163,18 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             break;
         }
 #ifdef NB_PROJECT_CAPTURE
+#ifdef NB_OBJECT_TRANSFORM
+        case 54:
+            // Points translate, vectors do not, normals use the inverse
+            // transpose. Never embed a single instance's basis in the graph.
+            if(mode==0u)val=q.objectToWorld*a+q.emitter;
+            if(mode==1u)val=q.objectToWorld*a;
+            if(mode==2u)val=node_unit(q.normalToWorld*a);
+            if(mode==3u)val=transpose(q.normalToWorld)*(a-q.emitter);
+            if(mode==4u)val=transpose(q.normalToWorld)*a;
+            if(mode==5u)val=node_unit(transpose(q.objectToWorld)*a);
+            break;
+#endif
         case 52:
             val=node_cells4(float4(a,d.x),b.x,c.x,mode);
             break;

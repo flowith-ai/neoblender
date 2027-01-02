@@ -1,0 +1,69 @@
+"""Bound both instruction count and simultaneous storage in the project VM."""
+
+import sys
+import unittest
+from types import SimpleNamespace
+from pathlib import Path
+from unittest.mock import patch
+
+bench = Path(__file__).resolve().parents[2] / "bench"
+paths = [bench / "huge", bench / "huge/bridge", bench / "integrated/compat"]
+with patch.object(sys, "path", [*map(str, paths), *sys.path]):
+    from atlas_surface import Surface
+    from node_graph import Unsupported
+    from surfaces import ProjectSurface
+
+
+class Graph(unittest.TestCase):
+    def test_float_curve_keeps_domain_and_extrapolation(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        points = [SimpleNamespace(location=SimpleNamespace(x=x)) for x in (2, 6)]
+        mapping = SimpleNamespace(
+            initialize=lambda: None,
+            curves=[SimpleNamespace(points=points)],
+            evaluate=lambda _, x: x * x + x,
+            extend="EXTRAPOLATED",
+        )
+        node = SimpleNamespace(mapping=mapping, inputs=[c.one, c.literal(4)])
+        with patch.object(c, "input", side_effect=lambda index, _: index):
+            c._float_curve(node, None)
+        (lookup,) = [op for op in c.ops if op[0] == "curves"]
+        self.assertEqual([v[0] for v in lookup[3][::128]], [6, 20, 42])
+        self.assertEqual(c.ops[lookup[2][1]][3][0][0], 0.5)
+        self.assertEqual([op[1] for op in c.ops if op[1] in (11, 12)], [11, 12])
+
+    def test_link_index_is_local_to_each_material_compiler(self):
+        tree = SimpleNamespace(as_pointer=lambda: 1)
+        sock = SimpleNamespace(id_data=tree, as_pointer=lambda: 3, is_multi_input=False)
+        first = SimpleNamespace(to_socket=sock, multi_input_sort_id=1)
+        primary = SimpleNamespace(to_socket=sock, multi_input_sort_id=4)
+        tree.links = [first, primary]
+        compiler = ProjectSurface(bench, {}, None, {}, None)
+        self.assertIs(compiler.input_link(sock), primary)
+        tree.links = [first]
+        self.assertIs(compiler.input_link(sock), primary)
+        self.assertIs(ProjectSurface(bench, {}, None, {}, None).input_link(sock), first)
+        sock.is_multi_input = True
+        sock.links = [first]
+        self.assertIs(compiler.input_link(sock), first)
+
+    def test_long_chain_reuses_registers(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        tail = c.one
+        for _ in range(4094):
+            tail = c.emit("scalar", [tail])
+        c.leaves = [[1, 0, [tail] * 28]]
+        with patch.object(Surface, "compile", return_value={"node_graph": {}}):
+            c.compile(None, None)
+        with self.assertRaisesRegex(Unsupported, "4096"):
+            c.emit("scalar", [tail])
+
+    def test_wide_graph_rejected_before_gpu_upload(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        values = [c.literal(i) for i in range(2, 386)]
+        tail = c.one
+        for v in values:
+            tail = c.emit("math", [tail, v, c.zero], 5)
+        with patch.object(Surface, "compile", return_value={"node_graph": {}}):
+            with self.assertRaisesRegex(Unsupported, "live registers"):
+                c.compile(None, None)

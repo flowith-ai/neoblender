@@ -189,7 +189,9 @@ class Compiler:
         key = (op, mode, tuple(args), tuple(map(tuple, rows)))
         if key in self.emitted:
             return self.emitted[key]
-        limit = 1024 if self.project else 384 if self.instanced else 64
+        # The project VM reuses slots at last use. Bound the bytecode
+        # separately from its peak live register count.
+        limit = 4096 if self.project else 384 if self.instanced else 64
         require(len(self.ops) < limit, f"over {limit} node instructions")
         self.emitted[key] = len(self.ops)
         self.ops.append([op, mode, list(args), list(rows)])
@@ -201,10 +203,30 @@ class Compiler:
             self.const[v] = self.emit("constant", rows=[v])
         return self.const[v]
 
+    def input_link(self, socket):
+        if not self.project or getattr(socket, "is_multi_input", False) or not hasattr(socket, "id_data"):
+            return socket.links[0]
+        # Blender builds socket.links by scanning every link in the tree.
+        # Group sockets may belong to a different tree. One compiler is
+        # confined to a single evaluated graph and never crosses frame_set.
+        if not hasattr(self, "_input_links"):
+            self._input_links = {}
+        tree = socket.id_data
+        key = tree.as_pointer()
+        if key not in self._input_links:
+            links = {}
+            for link in tree.links:
+                target = link.to_socket.as_pointer()
+                if target not in links or link.multi_input_sort_id > links[target].multi_input_sort_id:
+                    links[target] = link
+            self._input_links[key] = links
+        link = self._input_links[key].get(socket.as_pointer())
+        return link if link is not None else socket.links[0]
+
     def input(self, socket, shift=0):
         if not socket.is_linked:
             return self.literal(socket.default_value)
-        out = socket.links[0].from_socket
+        out = self.input_link(socket).from_socket
         key = (out.as_pointer(), shift, self.bump_width if shift else None, tuple(x.as_pointer() for x in self.groups))
         if key not in self.seen:
             self.seen[key] = self.output(out, shift)
@@ -760,7 +782,7 @@ class Compiler:
 
     def shader_link(self, socket, weight, depth):
         require(depth < 24 and socket.is_linked, "missing shader link")
-        out = socket.links[0].from_socket
+        out = self.input_link(socket).from_socket
         n = out.node
         if n.type == "REROUTE":
             return self.shader_link(n.inputs[0], weight, depth + 1)

@@ -235,6 +235,10 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
     q.p=r.origin+h.distance*r.direction;
     q.wi=-r.direction;
     q.emitter=inst.offset;
+#ifdef NB_OBJECT_TRANSFORM
+    q.objectToWorld=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
+    q.normalToWorld=covectors(q.objectToWorld);
+#endif
     q.ray=info;q.ray.distance=h.distance;
     q.window=window;
     q.view=q.p-b.cam[0].xyz;
@@ -461,6 +465,11 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
         NodePoint q={};
         q.p=origin+dir*((float(i)+.5f)*step);
         q.localPosition=inv*(q.p-float3(place.offset));
+#ifdef NB_OBJECT_TRANSFORM
+        q.objectToWorld=float3x3(float3(place.x),float3(place.y),float3(place.z));
+        q.normalToWorld=transpose(inv);
+        q.emitter=place.offset;
+#endif
 #ifdef NB_PROJECT_CAPTURE
         q.ray.flags=flags;
         q.wi=-dir;
@@ -715,7 +724,7 @@ inline float cone_weight(constant LampData &l,float3 dir){
 #endif
 inline uint excluded_lights(thread const SceneBuffers &b,uint instance){
 #if NB_LIGHT_LINKS
-    return uint(b.places[instance].mask)>>6u;
+    return (uint(b.places[instance].mask)>>6u)&65535u;
 #else
     return 0u;
 #endif
@@ -1566,6 +1575,36 @@ inline float3 visibility(SceneAS as,thread const SceneBuffers &b,ProjectHit h,th
     ray shadow=direct_shadow(b,h,q,p,n,light,receiverHit);
     return transmit_scene(as,b,shadow,film,medium,transparent);
 }
+#ifdef NB_CAMERA_MATTES
+// Matched direct-light samples on a diffuse receiver. Compare irradiance
+// with and without blockers along the same rays. A cosine sky draw also
+// works for uniform worlds and environments excluded from the light CDF.
+inline float catcher_transmission(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
+        thread const NodePoint &q,float2 film,uint medium,uint transparent,uint count,
+        float3 lightSample,float2 skySample){
+    float3 x,y;
+    make_frame(q.n,x,y);
+    float3 dir=to_world(sample_cos_hemisphere(skySample.x,skySample.y),x,y,q.n);
+#if NB_WORLD
+    float3 env=world_lookup(b,dir).xyz;
+#else
+    float3 env=b.cam[5].xyz;
+#endif
+    float open=max(0.f,avg3(env)),lit=0.f;
+    if(open>0.f){
+        ray shadow(surface_offset(q.p,q.ng,dir),dir,0.f,INFINITY);
+        lit=avg3(env*transmit_scene(as,b,shadow,film,medium,transparent));
+    }
+    SampledLamp lamp=draw_lamp(b,count,q.p,lightSample,false,0u,false,-1.f,0u,false,excluded_lights(b,h.instance_id));
+    if((lamp.mask&2u) && maxc(lamp.le)>0.f){
+        float3 energy=lamp.le*(INV_PI_F*max(0.f,dot(q.n,lamp.dir)));
+        open+=avg3(energy);
+        if(maxc(energy)>0.f)
+            lit+=avg3(energy*visibility(as,b,h,q,q.p,q.ng,lamp,film,medium,transparent,false));
+    }
+    return open>0.f?saturate(lit/open):1.f;
+}
+#endif
 #if NB_CAMERA_GUIDES
 struct CameraFeatures { packed_float3 albedo, normal; };
 // Wavefront media have no deferred shadow tickets. During reconstruction,
@@ -2066,8 +2105,15 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
 #ifdef NB_PROJECT_CAPTURE
     uint bounds=as_type<uint>(b.cam[15].w);
     float3 lo=-INFINITY,hi=INFINITY;
+    float3 slabAxis=0.f;
+    float low=-INFINITY,high=INFINITY;
     if(bounds){
-        device const float *bb=b.tables+bounds+6u*source.instance_id;
+        bool plane=(bounds&0x80000000u)!=0u;
+        device const float *bb=b.tables+(bounds&0x7fffffffu)+(plane?11u:6u)*source.instance_id;
+        if(plane){
+            slabAxis=float3(bb[6],bb[7],bb[8]);
+            low=bb[9];high=bb[10];
+        }
         lo=float3(bb[0],bb[1],bb[2]);
         hi=float3(bb[3],bb[4],bb[5]);
     }
@@ -2115,7 +2161,8 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
         // Only skip a query if the complete flight lies beyond one face
         // of the owner's conservative bounds. Still integrate the flight.
         float3 end=origin+dir*flight;
-        if(!(any(min(origin,end)>hi)||any(max(origin,end)<lo)))
+        float a0=dot(slabAxis,origin),a1=dot(slabAxis,end);
+        if(!(any(min(origin,end)>hi)||any(max(origin,end)<lo)||min(a0,a1)>high||max(a0,a1)<low))
 #endif
         {
             intersection_params params;
@@ -2295,45 +2342,59 @@ inline float2 instance_ao(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
 // A shader raycast asks for the nearest matching surface, independent
 // of the camera path being shaded. Map partitioned triangles back to
 // their original IDs before local filtering and smooth interpolation.
-inline float3 material_raycast(SceneAS as, thread const SceneBuffers &b, ProjectHit h,
-        thread const NodePoint &q,float3 p,float3 direction,float limit,uint mode){
-    float3 d=node_unit(direction);
-    if(is_zero(d)||!(limit>0.f))return 0.f;
-    float3 start=(mode&8u)?p:surface_offset(q.p,q.ng,d);
+struct MaterialHit { float t; uint2 key; float2 uv; };
+
+inline MaterialHit cast_material_ray(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
+        float3 start,float3 d,float limit,uint mode){
+    MaterialHit result={INFINITY,uint2(0),float2(0)};
+    if(is_zero(d)||!(limit>0.f))return result;
     ray segment(start,d,0.f,limit);
+#if !NB_ROUND
+    // With a supplied origin and no local filter every triangle qualifies.
+    // Hardware nearest-hit traversal can prune the far subtree immediately.
+    if((mode&12u)==8u){
+        intersector<triangle_data,instancing,curve_data> tr;
+        tr.force_opacity(forced_opacity::opaque);
+        auto hit=source_hit(b,tr.intersect(segment,as,63u));
+        if(hit.type==intersection_type::triangle)
+            result={hit.distance,uint2(hit.instance_id,hit.primitive_id),hit.triangle_barycentric_coord};
+        return result;
+    }
+#endif
     intersection_params ip;
     ip.force_opacity(forced_opacity::non_opaque);
     intersection_query<triangle_data,instancing,curve_data> it;
     it.reset(segment,as,63u,ip);
-    float nearest=INFINITY;
-    bool self=false;
-    float3 normal=0.f;
     for(uint i=0;it.next();++i){
-        if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);return 0.f;}
+        if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);break;}
         if(it.get_candidate_intersection_type()!=intersection_type::triangle)continue;
         uint2 key=source_ids(b,it.get_candidate_instance_id(),it.get_candidate_primitive_id());
         if(!(mode&8u)&&key.x==h.instance_id&&key.y==h.primitive_id)continue;
         if((mode&4u)&&!same_placement(b,h.instance_id,key.x))continue;
         float t=it.get_candidate_triangle_distance();
-        if(t>=nearest)continue;
-        nearest=t;
-        if(mode&16u)self=same_placement(b,h.instance_id,key.x);
-        if((mode&3u)==2u){
-            ProjectPlacement inst=b.places[key.x];
-            uint k=b.mesh[uint(inst.mesh)].base+3u*key.y;
-            float2 uv=it.get_candidate_triangle_barycentric_coord();
-            float3 n=float3(b.corners[k].n)*(1.f-uv.x-uv.y)+float3(b.corners[k+1].n)*uv.x+float3(b.corners[k+2].n)*uv.y;
-            float3x3 model=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
-            normal=safe_normalize(covectors(model)*n);
-        }
+        if(t<result.t)result={t,key,it.get_candidate_triangle_barycentric_coord()};
     }
-    if(!isfinite(nearest))return 0.f;
-    if(mode&16u)return self?1.f:0.f;
+    return result;
+}
+inline float3 material_raycast(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
+        thread const NodePoint &q,float3 p,float3 direction,float limit,uint mode,thread MaterialHit &hit){
+    float3 d=node_unit(direction);
+    float3 start=(mode&8u)?p:surface_offset(q.p,q.ng,d);
+    if(!(mode&32u))hit=cast_material_ray(as,b,h,start,d,limit,mode);
+    if(!isfinite(hit.t))return 0.f;
+    if(mode&16u)return same_placement(b,h.instance_id,hit.key.x)?1.f:0.f;
     switch(mode&3u){
         case 0u:return 1.f;
-        case 1u:return nearest;
-        case 2u:return normal;
-        default:return start+nearest*d;
+        case 1u:return hit.t;
+        case 2u:{
+            ProjectPlacement inst=b.places[hit.key.x];
+            uint k=b.mesh[uint(inst.mesh)].base+3u*hit.key.y;
+            float2 uv=hit.uv;
+            float3 n=float3(b.corners[k].n)*(1.f-uv.x-uv.y)+float3(b.corners[k+1].n)*uv.x+float3(b.corners[k+2].n)*uv.y;
+            float3x3 model=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
+            return safe_normalize(covectors(model)*n);
+        }
+        default:return start+hit.t*d;
     }
 }
 
@@ -2343,12 +2404,13 @@ __attribute__((noinline)) device const float4 *eval_queries(SceneAS as,thread co
         thread const NodePoint &q,device const float4 *g,thread float4 *regs,
         Sampler stream,constant uint *net,float min_pdf){
     device const float4 *op=g+12;
+    MaterialHit recent={};
     float pairedAO=1.f;
     for(uint i=0;i<uint(g[11].x);i++){
         uint code=uint(op->x),mode=uint(op->y),len=uint(op->z),slot=uint(op->w);
         uint4 ids=uint4(op[1]);
         if(code==53u){
-            float3 value=material_raycast(as,b,h,q,regs[ids.x].xyz,regs[ids.y].xyz,regs[ids.z].x,mode);
+            float3 value=material_raycast(as,b,h,q,regs[ids.x].xyz,regs[ids.y].xyz,regs[ids.z].x,mode,recent);
             regs[slot]=float4(value,1);
         }else if(code==37u){
             float radius=regs[ids.x].x;
@@ -2934,6 +2996,37 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 tp/=1.f-prob;
             }
             tp*=span.T;
+        }
+#endif
+#ifdef NB_CAMERA_MATTES
+        // Do not alter the receiver's material for indirect paths. Null
+        // transmission can bring a camera path here after earlier hits.
+        if(camera){
+            uint matte=uint(b.places[h.instance_id].mask)>>22u;
+            if(matte==1u){
+                alpha-=avg3(tp);
+                break;
+            }
+            if(matte==2u){
+                float4 u=next4(stream,net);
+                float2 sky=pair_sample(seed);
+                float visibility=catcher_transmission(as,b,h,q,window,medium,info.transparent,batch.lights,u.xyz,sky);
+                if(cam[5].w>0.f)alpha-=avg3(tp)*visibility;
+                else{
+#if NB_CAMERA_WORLD
+                    float3 back=camera_background(b,r.direction,window).xyz;
+#elif NB_WORLD
+                    float3 back=world_lookup(b,r.direction).xyz;
+#else
+                    float3 back=cam[5].xyz;
+#endif
+                    L+=clipped(tp*back*visibility,hitLimit);
+#if NB_CAMERA_PASSES
+                    sum.skyMist.xyz+=tp*back;
+#endif
+                }
+                break;
+            }
         }
 #endif
         device const float4 *g=programs+mesh.program;

@@ -1,6 +1,15 @@
 //! Schedule wavefront work independently of sample selection and storage.
 //! Absolute pixel addresses and sample lanes are unchanged by partitioning.
 
+pub(super) fn project_paths(wave: bool, shadow_vm: bool, dense: bool) -> u32 {
+    match (wave, shadow_vm, dense) {
+        (true, false, _) => 1 << 15,
+        (false, false, _) => 1 << 14,
+        (_, true, true) => 1 << 12,
+        (_, true, false) => 1 << 13,
+    }
+}
+
 /// Count active lanes per scanline after the convergence filter. The
 /// CPU may inspect the shared mask only at a complete sample-group fence.
 pub(super) fn active_widths(width: u32, counts: &[u32]) -> Vec<u32> {
@@ -37,6 +46,16 @@ pub(super) fn tail_stages(primary: u32, alive: u32, remaining: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn costly_shadow_crossings_keep_the_smaller_budget() {
+        assert_eq!(project_paths(true, false, false), 32768);
+        assert_eq!(project_paths(false, false, true), 16384);
+        for wave in [true, false] {
+            assert_eq!(project_paths(wave, true, true), 4096);
+            assert_eq!(project_paths(wave, true, false), 8192);
+        }
+    }
 
     #[test]
     fn fenced_tail_never_adds_more_work_than_the_dense_head() {

@@ -42,10 +42,40 @@ class ProjectSurface(Surface):
 
     project = True
 
+    def compile(self, n, mat):
+        result = super().compile(n, mat)
+        graph = result["node_graph"]
+        if len(self.ops) > 384:
+            # The backend reuses a destination only *after* the previous
+            # value's last read. Check before handing off so that an unusually
+            # wide graph can fall back within this slot, not the whole film.
+            live = {0, graph.get("bump_reference", 0)}
+            for _, _, args in self.leaves:
+                live.update(args)
+            for i in reversed(range(len(self.ops))):
+                live.add(i)
+                live.update(self.ops[i][2])
+                require(len(live) <= 384, "node instructions exceed 384 live registers")
+                live.remove(i)
+        return result
+
     def material(self, mat):
         self.sources = {}
         self.material_name = mat.name_full
-        result = self._material(mat)
+        try:
+            result = self._material(mat)
+        except Unsupported as error:
+            if fragments.strict or "node instructions" not in str(error):
+                raise
+            # Duplicating the entire height graph at two shifted points can
+            # overflow even after register reuse. Retry this material only,
+            # preserving its base color, transparency and other closures.
+            super().__init__(self.out, self.images, self.atlas, self.bindings, self.previous)
+            self.sources = {}
+            self.material_name = mat.name_full
+            self.omit_bump = True
+            self.issues.append(f"{error}: skipping bump derivatives to preserve surface color")
+            result = self._material(mat)
         result["input_nodes"] = self.sources
         output = mat.node_tree.get_output_node("CYCLES")
         surface = output.inputs[0]
@@ -108,10 +138,10 @@ class ProjectSurface(Surface):
         return result
 
     def input(self, socket, shift=0):
-        if socket.is_linked and socket.links[0].from_node.type == "SHADERTORGB":
+        if socket.is_linked and self.input_link(socket).from_node.type == "SHADERTORGB":
             # The EEVEE-only source is absent in Cycles. Different consumers
             # of one output can have different defaults, even two ramps.
-            node = socket.links[0].from_node
+            node = self.input_link(socket).from_node
             require(
                 hasattr(socket, "default_value"),
                 f"{node.name}: missing Cycles input default",
@@ -183,6 +213,12 @@ class ProjectSurface(Surface):
 
     def output(self, out, shift):
         node = out.node
+        if not node.mute and node.type == "BUMP" and getattr(self, "omit_bump", False):
+            self.issues.append(f"{node.name}: skipping bump derivatives")
+            normal = node.inputs["Normal"]
+            return self.input(normal, shift) if normal.is_linked else self.coord("Normal", shift)
+        if not node.mute and node.type == "CURVE_FLOAT":
+            return self._visit(node, self._float_curve, node, shift)
         if not node.mute and node.type == "INPUT_SCENE_TIME":
             import bpy
 
@@ -222,6 +258,14 @@ class ProjectSurface(Surface):
             and {node.convert_from, node.convert_to} == {"CAMERA", "WORLD"}
         ):
             return self._visit(node, self._camera_space, node, shift)
+        if (
+            not node.mute
+            and node.type == "VECT_TRANSFORM"
+            and {node.convert_from, node.convert_to} == {"OBJECT", "WORLD"}
+        ):
+            # Instances and shutter samples can each use a different basis.
+            mode = enum(node.vector_type, "POINT VECTOR NORMAL") + 3 * int(node.convert_from == "WORLD")
+            return self.emit("object_transform", [self.input(node.inputs[0], shift)], mode)
         if not node.mute and node.type == "VECTOR_ROTATE":
             return self._visit(node, self._rotation, node, shift)
         if node.type == "TEX_WHITE_NOISE" and node.noise_dimensions == "2D" and not node.mute:
@@ -257,6 +301,39 @@ class ProjectSurface(Surface):
                     delta = self.emit("vector", [sample, center, self.zero, self.zero], 1)
                     result = self.emit("vector", [result, delta, self.zero, self.zero], 0)
         return result
+
+    def _float_curve(self, node, shift):
+        # The same 257-entry linear interpolation as RGB Curves, but
+        # retain the mapping's input range and endpoint extension.
+        mapping = node.mapping
+        mapping.initialize()
+        curve = mapping.curves[0]
+        lo, hi = curve.points[0].location.x, curve.points[-1].location.x
+        require(hi > lo, "empty Float Curve range")
+        rows = [
+            (mapping.evaluate(curve, lo + (hi - lo) * j / 256),) * 4
+            for j in range(257)
+        ]
+        value = self.input(node.inputs[1], shift)
+        fac = self.input(node.inputs[0], shift)
+
+        def op(code, x, y):
+            return self.emit("math", [x, y, self.zero], code)
+
+        x = value if lo == 0 else op(1, value, self.literal(lo))
+        if hi - lo != 1:
+            x = op(3, x, self.literal(hi - lo))
+        mapped = self.emit("curves", [self.one, x], rows=rows)
+        if mapping.extend == "EXTRAPOLATED":
+            for side, end, bound in ((-1, lo, 11), (1, hi, 12)):
+                delta = side * (hi - lo)
+                slope = (mapping.evaluate(curve, end + delta) - mapping.evaluate(curve, end)) / delta
+                if slope:
+                    distance = op(bound, op(1, value, self.literal(end)), self.zero)
+                    mapped = op(0, mapped, op(2, self.literal(slope), distance))
+        if fac == self.one:
+            return mapped
+        return op(0, value, op(2, fac, op(1, mapped, value)))
 
     def _object_coordinates(self, node, shift):
         require(not node.from_instancer, "external instancer texture space")
@@ -314,7 +391,7 @@ class ProjectSurface(Surface):
     def shader_link(self, socket, weight, depth):
         # Blender implicitly converts a color connected to a shader input
         # into unit-strength emission, including inside Add/Mix Shader.
-        if socket.is_linked and socket.links[0].from_socket.type in {"RGBA", "VECTOR", "VALUE"}:
+        if socket.is_linked and self.input_link(socket).from_socket.type in {"RGBA", "VECTOR", "VALUE"}:
             require(depth < 24 and len(self.leaves) < 8, "excess emission branches")
             args = [self.zero] * 28
             args[0], args[1] = weight, self.input(socket)

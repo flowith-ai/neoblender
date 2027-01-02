@@ -55,6 +55,76 @@ fn blend_validation_does_not_parse_binary_as_json() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn interrupted_render_removes_only_its_own_scratch_and_reader() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("nb-interrupt-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let sentinel = dir.join(".neoblender-unrelated");
+    fs::create_dir(&sentinel).unwrap();
+    fs::write(sentinel.join("keep"), "safe").unwrap();
+    fs::write(dir.join("input.blend"), b"test").unwrap();
+    let reader = dir.join("reader");
+    fs::write(&reader, "#!/bin/sh\necho $$ > ../pid\nexec /bin/sleep 12\n").unwrap();
+    fs::set_permissions(&reader, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_neoblender"))
+        .args(["render", "input.blend", "--out", "out.png"])
+        .current_dir(&dir)
+        .env("NEOBLENDER_DAEMON", "0")
+        .env("NEOBLENDER_BLENDER", &reader)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(dir.join("pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            break pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // SAFETY: signal only the spawned CLI. The reader must be reaped by it.
+    assert_eq!(unsafe { libc::kill(cmd.id() as i32, libc::SIGINT) }, 0);
+    assert_eq!(cmd.wait().unwrap().code(), Some(130));
+    // SAFETY: signal zero probes existence without delivering a signal.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    assert!(!dir.join("out.png").exists());
+    assert_eq!(fs::read_to_string(sentinel.join("keep")).unwrap(), "safe");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+fn shadow_catcher_receives_light_and_holdouts_cut_the_film() {
+    let dir = fixture("mattes");
+    let result = invoke(&dir, &["matte.blend", "--samples", "8", "--out", "film.png"], true);
+    assert!(result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap().contains("Receiver / Shadow Catcher")));
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("film.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut bytes).unwrap();
+    assert_eq!((info.width, info.height), (128, 128));
+    let alpha = |x: usize| bytes[4 * (128 * 64 + x) + 3];
+    assert_eq!(alpha(8), 0); // unoccluded catcher
+    assert_eq!(alpha(32), 255); // blocker
+    assert!(alpha(64) > 220); // its shadow
+    assert_eq!(alpha(96), 0); // object holdout
+    assert_eq!(alpha(86), 0); // collection holdout
+    assert_eq!(alpha(105), 255); // adjacent opaque surface
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn never_replace_an_existing_output() {
     let dir = std::env::temp_dir().join(format!("nb-blend-preserve-{}", std::process::id()));
@@ -85,6 +155,8 @@ fn fixture(case: &str) -> std::path::PathBuf {
         "optix_glass.py"
     } else if case == "shutter" {
         "shutter.py"
+    } else if case == "mattes" {
+        "mattes.py"
     } else {
         "blend_render.py"
     };
