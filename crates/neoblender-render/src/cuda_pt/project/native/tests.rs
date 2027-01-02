@@ -106,6 +106,38 @@ fn shadow_and_light_dependencies_are_distinct_and_transitive() {
 }
 
 #[test]
+fn disabled_light_sampling_preserves_the_emission_program() {
+    let mut m = json!({
+        "name": "Glow", "node_instance": vec![[0.;4];11],
+        "node_graph": {
+            "version": 2, "ops": [["constant", 0, [], [[1., 1., 1., 1.]]]],
+            "leaves": [[7, 0, vec![0;28]]]
+        }
+    });
+    let read = |input: &Value| {
+        let mut nodes = Vec::new();
+        let mat = material(
+            Path::new("."),
+            input,
+            &mut Atlas::default(),
+            &mut nodes,
+            &mut BTreeSet::new(),
+            false,
+        )
+        .unwrap();
+        (mat.power, nodes)
+    };
+    let (power, code) = read(&m);
+    assert!(power > 0.);
+    m["emission_sampling"] = json!("NONE");
+    let (disabled, unchanged) = read(&m);
+    assert_eq!(disabled, 0.);
+    assert_eq!(unchanged, code);
+    m["emission_sampling"] = json!("AUTO");
+    assert_eq!(read(&m).0, power);
+}
+
+#[test]
 fn unsupported_socket_reports_the_material_or_fails_in_strict_mode() {
     let m = json!({
         "name":"Procedural finish",

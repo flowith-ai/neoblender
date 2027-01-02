@@ -479,7 +479,10 @@ fn material(
     if nodes.len() >= 1 << 29 {
         return Err("OptiX program buffer too large".into());
     }
-    let power = if emissive {
+    // NONE removes the material from direct light sampling, not from
+    // visible emission. In particular it must not take a share of a
+    // clamped lamp draw or compete with BSDF hits in the light PDF.
+    let power = if emissive && m["emission_sampling"] != "NONE" {
         m["emission_strength"].as_f64().unwrap_or(1.).max(0.001) as f32
     } else {
         0.
