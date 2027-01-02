@@ -14,6 +14,60 @@ pub(super) fn project_paths(wave: bool, shadow_vm: bool, dense: bool) -> u32 {
     }
 }
 
+/// A short queue can spend most of its time walking transparent
+/// intersections in any one stage. Measure each separately until a prior
+/// sample group has demonstrated that the whole strip is inexpensive.
+pub(super) fn wave_head(short_curves: bool, measured_fast: bool) -> usize {
+    if measured_fast {
+        4
+    } else if short_curves {
+        1
+    } else {
+        2
+    }
+}
+
+/// The dense part of a transparent groom can remain expensive after
+/// cutting a neighbouring band in half. Probe unseen rows at 4K paths,
+/// shrink hot rows locally, and use only measured headroom to expand.
+/// A prefix without a complete measurement must fail the predicate.
+pub(super) fn short_wave_rows(stride: u32, remaining: u32, pressure: bool, below: impl Fn(u32, f64) -> bool) -> u32 {
+    let probe = (4096 / stride).max(1).min(remaining);
+    if pressure {
+        return probe.div_ceil(2);
+    }
+    if !below(probe, f64::INFINITY) {
+        return probe;
+    }
+    if !below(probe, 88.) {
+        return probe.div_ceil(2);
+    }
+    let mut lo = probe;
+    let mut hi = (12288 / stride).max(1).min(remaining);
+    while lo < hi {
+        let row = lo + (hi - lo).div_ceil(2);
+        if below(row, 70.) {
+            lo = row;
+        } else {
+            hi = row - 1;
+        }
+    }
+    lo
+}
+
+/// Long curve waves are split by hard fences. Charging the sum of
+/// every submitted command to a single launch makes the next strip
+/// unnecessarily narrow. Allow at most three command budgets per band
+/// and always charge the slowest command in full. Keep full accounting
+/// on incomplete measurements and under device pressure.
+pub(super) fn fenced_cost(total: f64, peak: f64) -> f64 {
+    if peak.is_finite() && peak > 0. && peak <= total && total.is_finite() {
+        peak.max(total / 3.)
+    } else {
+        total
+    }
+}
+
 /// Count active lanes per scanline after the convergence filter. The
 /// CPU may inspect the shared mask only at a complete sample-group fence.
 pub(super) fn active_widths(width: u32, counts: &[u32]) -> Vec<u32> {
@@ -61,6 +115,40 @@ mod tests {
         assert_eq!(project_paths(true, true, false), 8192);
         assert_eq!(project_paths(true, false, true), 16384);
         assert_eq!(project_paths(true, false, false), 32768);
+    }
+
+    #[test]
+    fn unseen_short_transparency_queues_fence_each_stage() {
+        assert_eq!(wave_head(true, false), 1);
+        assert_eq!(wave_head(false, false), 2);
+        assert_eq!(wave_head(true, true), 4);
+        assert_eq!(wave_head(false, true), 4);
+    }
+
+    #[test]
+    fn short_waves_do_not_expand_across_an_unseen_or_expensive_boundary() {
+        let rows =
+            |known, ms: f64| short_wave_rows(1024, 16, false, |n, limit| n <= known && ms * f64::from(n) < limit);
+        assert_eq!(rows(0, 0.), 4);
+        assert_eq!(rows(5, 0.5), 5);
+        assert_eq!(rows(16, 0.5), 12);
+        assert_eq!(rows(16, 8.), 8);
+        assert_eq!(rows(16, 20.), 4);
+        assert_eq!(rows(16, 24.), 2);
+        assert_eq!(short_wave_rows(1024, 16, true, |_, _| true), 2);
+        assert_eq!(short_wave_rows(8192, 1, false, |_, _| false), 1);
+        assert_eq!(short_wave_rows(1024, 0, false, |_, _| true), 0);
+    }
+
+    #[test]
+    fn measured_wave_cost_never_hides_a_slow_command() {
+        assert_eq!(fenced_cost(90., 22.), 30.);
+        assert_eq!(fenced_cost(90., 64.), 64.);
+        assert_eq!(fenced_cost(150., 112.), 112.);
+        for bad in [0., -1., f64::NAN, f64::INFINITY, 91.] {
+            assert_eq!(fenced_cost(90., bad), 90.);
+        }
+        assert!(fenced_cost(f64::NAN, 32.).is_nan());
     }
 
     #[test]

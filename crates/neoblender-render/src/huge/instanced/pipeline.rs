@@ -20,6 +20,9 @@ pub(super) struct Inputs {
     pub depth: f32,
     pub radius: f32,
     pub round: bool,
+    // A material-only precompile hint cannot establish curve density.
+    #[serde(skip)]
+    dense_curves: bool,
     #[serde(default)]
     pub separate_channels: bool,
     #[serde(default)]
@@ -35,6 +38,7 @@ impl Inputs {
             radius: spec.camera[7][3],
             pixel_filter: spec.pixel_filter,
             round: spec.stats.strands > 0,
+            dense_curves: spec.project && spec.stats.points >= 1_000_000,
             separate_channels: !spec.light_tree && spec.lamps.iter().any(|l| matches!(l[4][3] as u32 & 6, 2 | 4)),
         }
     }
@@ -55,6 +59,7 @@ pub(super) struct Plan {
     pub reconstruct: bool,
     pub deferred: bool,
     pub wave: bool,
+    pub short_curves: bool,
     pub query: bool,
 }
 
@@ -85,6 +90,7 @@ impl Generator<'_> {
             depth,
             radius,
             round,
+            dense_curves,
             separate_channels,
             pixel_filter,
         } = inputs;
@@ -114,16 +120,20 @@ impl Generator<'_> {
         // Wave continuations reuse two buffers at every depth. A scene
         // that cannot afford a full shadow queue can still fit here.
         // The 4096-byte counter block allows 16 counters plus 13 x 64 bins.
+        // Transparent strands can diverge even on short paths. Queue the
+        // surviving hits without enabling long-path proposal changes.
+        let shallow = dense_curves && round && !adaptive && (2.0..4.0).contains(&depth);
         let surface_wave = !profile
             && !features.portals
             && !shadows.scattering
             && within_budget
-            && depth >= 4.0
+            && (depth >= 4.0 || shallow)
             && depth.fract() == 0.
             && (!layouts.fallback || !deferred)
             && !layouts.bodies.is_empty()
             && !shadows.fallback
             && !(separate_channels && shadows.ray_dependent != 0);
+        let short_curves = surface_wave && shallow;
         let deferred = deferred && !surface_wave;
         let wave = surface_wave
             || (!profile
@@ -160,7 +170,10 @@ impl Generator<'_> {
             u8::from(round)
         );
         let query = !profile && !shadows.scattering && !shadows.fallback;
-        let debug = format!("{debug}#define NB_QUERY {}\n", u8::from(query));
+        let mut debug = format!("{debug}#define NB_QUERY {}\n", u8::from(query));
+        if short_curves {
+            debug.push_str("#define NB_SHORT_CURVE_WAVE 1\n");
+        }
         let group = sample_group(w * h, spp, deferred.then_some(pending_size), wave);
         // Convergence decisions cannot fall in the middle of a group.
         let group = if adaptive && crate::adaptive::STEP % group != 0 {
@@ -286,6 +299,7 @@ impl Generator<'_> {
             reconstruct,
             deferred,
             wave,
+            short_curves,
             query,
         }
     }
@@ -363,6 +377,7 @@ mod tests {
                     depth,
                     radius: 1.5,
                     round: false,
+                    dense_curves: false,
                     separate_channels: split,
                     pixel_filter: Default::default(),
                 },
@@ -424,6 +439,7 @@ mod tests {
             depth: 4.,
             radius: 1.5,
             round: false,
+            dense_curves: false,
             separate_channels: false,
             pixel_filter: Default::default(),
         };
@@ -455,6 +471,61 @@ mod tests {
     }
 
     #[test]
+    fn short_curve_queues_keep_serial_transport_and_exclude_unproven_inputs() {
+        let build = |dense_curves, depth, adaptive, portals, vm| {
+            Generator {
+                layer_offset: 0,
+                spp: 16,
+                profile: false,
+                adaptive,
+                debug: "",
+            }
+            .build(
+                Inputs {
+                    w: 640,
+                    h: 360,
+                    depth,
+                    radius: 1.5,
+                    round: true,
+                    dense_curves,
+                    separate_channels: false,
+                    pixel_filter: Default::default(),
+                },
+                8,
+                &features::Features {
+                    project: true,
+                    portals,
+                    ..Default::default()
+                },
+                &Shadows {
+                    fallback: vm,
+                    ..Default::default()
+                },
+                &Layouts {
+                    bodies: vec![String::new()],
+                    ..Default::default()
+                },
+            )
+        };
+        for depth in [2., 3.] {
+            let groom = build(true, depth, false, false, false);
+            assert!(groom.wave && groom.short_curves && groom.group == 4);
+            assert!(groom.source.contains("#define NB_SHORT_CURVE_WAVE 1"));
+            for other in [
+                build(false, depth, false, false, false),
+                build(true, depth, true, false, false),
+                build(true, depth, false, true, false),
+                build(true, depth, false, false, true),
+            ] {
+                assert!(!other.wave && !other.short_curves);
+                assert!(!other.source.contains("#define NB_SHORT_CURVE_WAVE 1"));
+            }
+        }
+        let deep = build(true, 4., false, false, false);
+        assert!(deep.wave && !deep.short_curves);
+    }
+
+    #[test]
     fn preview_requires_both_source_and_pipeline_family() {
         let build = |strands, registers, separate_channels, emitter| {
             let generator = Generator {
@@ -471,6 +542,7 @@ mod tests {
                     depth: 4.,
                     radius: 1.5,
                     round: strands,
+                    dense_curves: false,
                     separate_channels,
                     pixel_filter: Default::default(),
                 },

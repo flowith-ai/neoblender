@@ -1424,6 +1424,7 @@ fn render_inner<'scope>(
         reconstruct,
         deferred,
         wave,
+        short_curves,
         query,
         source,
         entries,
@@ -1483,7 +1484,7 @@ fn render_inner<'scope>(
         change.update(dir, step, &spec, &mut placements, &mut corners)?;
     }
     let area_distribution = non_tree_clamp || mesh_only;
-    let draw_mesh = (mesh_only || (non_tree_clamp && wave)) && !shadows.scattering && !optical_tree;
+    let draw_mesh = (mesh_only || (non_tree_clamp && wave && !short_curves)) && !shadows.scattering && !optical_tree;
     let mut area_lights = motion::AreaLights::new(draw_mesh, shading.len());
     if mesh_only {
         area_lights.strength = spec.materials.iter().map(emitter_strength).collect();
@@ -1885,6 +1886,12 @@ fn render_inner<'scope>(
         None
     };
     let stages = wave_stages(wave && !optical_tree, shadows.scattering, depth as usize);
+    let split = std::env::var_os("NB_INSTANCED_TIMESTAMPS").is_some();
+    // Only a long, fixed-sample surface wave with at least three
+    // separately fenced pairs of stages is eligible for peak feedback.
+    // Keep the original full-band policy for the local groom scheduler.
+    let deep_groom =
+        dense_curves && !local_groom && !shadows.scattering && stages >= 7 && noise_target.is_none() && !split;
     // A shared footprint can spread one outlier to adjacent pixels.
     // The adaptive inverse-CDF path has independent footprints instead.
     let scattered_guides = with_guides && reconstruct && wave && shadows.scattering;
@@ -2503,7 +2510,6 @@ fn render_inner<'scope>(
     // Optional diagnostic. Force independent GPU timestamps around the
     // queue scan / permutation, each path stage and the final film filter.
     // Separate command buffers add overhead; never mix these with timings.
-    let split = std::env::var_os("NB_INSTANCED_TIMESTAMPS").is_some();
     // In a standalone project NB_FOOTPRINT gives every camera lane a
     // fresh weight, film and guide slot. Only reconstruction updates the
     // accumulated frame. As in adaptive mode we can discard an interrupted
@@ -2736,6 +2742,7 @@ fn render_inner<'scope>(
                 }
                 // (first row, height, phase, pixels, counter slot, GPU ms)
                 let mut finished = None;
+                let peak_ms = std::cell::Cell::new(0.0_f64);
                 let mut retired = None;
                 if more && (overlap || inflight.is_none()) {
                     let phase = usize::from(next_row == dispatch_rows);
@@ -2748,6 +2755,10 @@ fn render_inner<'scope>(
                         let first_row = *cursor;
                         let wanted = if profile {
                             end
+                        } else if short_curves && phase == 0 {
+                            bands::short_wave_rows(w * group, end - first_row, throttle.get().active(), |n, ms| {
+                                scheduler.measured_below(first_row, n, ms)
+                            })
                         } else if local_groom && phase == 0 {
                             scheduler.groom_rows(first_row, end - first_row, throttle.get().active())
                         } else {
@@ -2789,16 +2800,13 @@ fn render_inner<'scope>(
                     }
                     // Only join stages after an earlier sample group measured
                     // this same strip. Unseen or slow regions keep both fences.
-                    let head = if dense_curves
+                    let join_stages = !deep_groom
+                        && dense_curves
                         && phase == 0
                         && wave
                         && !throttle.get().active()
-                        && camera.measured_below(first_row, height, camera.target())
-                    {
-                        4
-                    } else {
-                        2
-                    };
+                        && camera.measured_below(first_row, height, camera.target());
+                    let head = bands::wave_head(short_curves, join_stages);
                     let walk = walks.as_ref().filter(|_| phase == 0);
                     let desktop = std::cell::Cell::new(false);
                     let encoded = std::cell::Cell::new(0usize);
@@ -2821,6 +2829,9 @@ fn render_inner<'scope>(
                                 |cb: &mut Obj<dyn MTLCommandBuffer>, name: &str, stage: usize| -> Result<()> {
                                     label(cb, name, stage);
                                     let span = finish(cb)?;
+                                    if deep_groom {
+                                        peak_ms.set(peak_ms.get().max((span[1] - span[0]) * 1000.));
+                                    }
                                     encoded.set(0);
                                     let ms = (span[1] - span[0]) * 1000.;
                                     if split {
@@ -3036,7 +3047,9 @@ fn render_inner<'scope>(
                                         let alive =
                                             unsafe { active.contents().as_ptr().cast::<u32>().add(stage + 1).read() };
                                         batch_steps = bands::tail_stages(pixels * group, alive, steps - stage - 1);
-                                        if batch_steps != 0 && head > 2 {
+                                        if head == 1 {
+                                            batch_steps = batch_steps.min(1);
+                                        } else if batch_steps != 0 && head > 2 {
                                             batch_steps = batch_steps.max(head).min(steps - stage - 1);
                                         }
                                         if batch_steps == 0 {
@@ -3170,6 +3183,9 @@ fn render_inner<'scope>(
                                 return Ok((Some(cb), subtotal));
                             }
                             let span = finish(&cb)?;
+                            if deep_groom {
+                                peak_ms.set(peak_ms.get().max((span[1] - span[0]) * 1000.));
+                            }
                             let ms = (span[1] - span[0]) * 1000.;
                             if split {
                                 timestamps.push(json!([i, pass, phase, steps, end_name, ms]));
@@ -3283,7 +3299,14 @@ fn render_inner<'scope>(
                 busy += measured;
                 if !profile {
                     if phase == 0 {
-                        camera.record_completed(first_row, height, measured, queued);
+                        // This only sizes the next band. Busy time, throttling and replay
+                        // still observe every command and the full elapsed interval.
+                        let cost = if deep_groom && !queued && !throttle.get().active() {
+                            bands::fenced_cost(measured, peak_ms.get())
+                        } else {
+                            measured
+                        };
+                        camera.record_completed(first_row, height, cost, queued);
                     } else {
                         visibility.record(first_row, height, measured);
                     }

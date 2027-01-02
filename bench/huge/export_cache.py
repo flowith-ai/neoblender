@@ -74,7 +74,7 @@ def rgba8(pixels, space, mode):
     return out
 
 
-def png_layout(data):
+def png_layout(data, *, native=False):
     # Non-interlaced byte images and binary grayscale masks. For 1-bit
     # masks the only possible intensity values are exactly 0 and 255.
     # Leave the HDR, 16-bit, indexed, grayscale-alpha and file paths to RNA.
@@ -86,6 +86,13 @@ def png_layout(data):
     ):
         return None
     w, h = struct.unpack(">II", data[16:24])
+    if native:
+        # The CLI expands only non-interlaced bytes with explicit alpha or
+        # opaque RGB/gray. Transparency keys and animations stay on RNA.
+        if (data[24] != 8 or not (0 < w <= 8192 and 0 < h <= 8192)
+                or b"tRNS" in data or b"acTL" in data):
+            return None
+        return w, h, False
     if not (0 < w <= 4096 and 0 < h <= 4096) or (w * h) % 4:
         return None
     return w, h, False
@@ -125,6 +132,7 @@ def pack_and_write(dest, values, space, mode):
 
 
 class AtlasWriter:
+    native_png = False
     async_raw = False
     async_pack = False
 
@@ -148,12 +156,16 @@ class AtlasWriter:
         if k not in self.headers:
             layout = None
             if im.source == "FILE" and not im.is_dirty and len(im.packed_files) == 1:
-                try:
-                    import PIL.Image  # noqa: F401 - verify the extension loads in Blender
-                except ImportError:
-                    pass
+                if self.native_png:
+                    if im.alpha_mode in ("NONE", "STRAIGHT", "CHANNEL_PACKED"):
+                        layout = png_layout(im.packed_file.data, native=True)
                 else:
-                    layout = png_layout(im.packed_file.data)
+                    try:
+                        import PIL.Image  # noqa: F401 - verify the extension loads in Blender
+                    except ImportError:
+                        pass
+                    else:
+                        layout = png_layout(im.packed_file.data)
             self.headers[k] = (layout or (*im.size, im.is_float), layout is not None)
         return self.headers[k][0]
 
@@ -195,7 +207,22 @@ class AtlasWriter:
                     self.hits += 1
                     self.saved += 16 * count
                     return
-        if png:
+        if png and self.native_png and packed:
+            # The CLI drains requests during evaluation, then joins both workers
+            # before it seals the snapshot. Never expose a partial input.
+            op = 2 if im.alpha_mode == "NONE" else int(
+                im.alpha_mode == "STRAIGHT" and space not in ("Non-Color", "Raw")
+            )
+            job = self.path / f"embedded-{self.pngs}.png-job"
+            tmp = job.with_suffix(".pending")
+            with tmp.open("xb") as stream:
+                stream.write(struct.pack("<IB", index, op))
+                stream.write(data)
+            tmp.rename(job)
+            self.pngs += 1
+            self.written += 16 * count
+            return
+        if png and not self.native_png:
             if self.pool is None:
                 self.pool = ThreadPoolExecutor(max_workers=4)
             if len(self.tasks) >= 6:

@@ -759,7 +759,14 @@ inline uint encode_receiver(float3 n){
 inline float3 receiver_dir(uint k){
     return (float3(uint3(k,k>>8,k>>16)&255u)-128.f)*(1.f/127.f);
 }
-#define NB_SURFACE_PROPOSAL (NB_DEFER || (NB_WAVE && !NB_SCATTERING))
+// A short groom only changes dispatch and continuation storage. Keep
+// its serial light proposal, emission draws and roulette thresholds.
+#ifdef NB_SHORT_CURVE_WAVE
+#define NB_WAVE_PROPOSAL 0
+#else
+#define NB_WAVE_PROPOSAL NB_WAVE
+#endif
+#define NB_SURFACE_PROPOSAL (NB_DEFER || (NB_WAVE_PROPOSAL && !NB_SCATTERING))
 inline uint lamp_kind(constant LampData &l){
 #ifdef NB_FIXED_LAMP_KIND
     return NB_FIXED_LAMP_KIND;
@@ -1016,7 +1023,7 @@ struct SampledLamp{float3 dir,le;float dist,misPdf,total,referencePdf;uint mask;
 #ifndef NB_MESH_LIGHTS
 #define NB_MESH_LIGHTS 0
 #endif
-#define NB_EMISSION_DRAW ((NB_WAVE || NB_MESH_LIGHTS) && !NB_SCATTERING && !NB_OPTICAL_TREE)
+#define NB_EMISSION_DRAW ((NB_WAVE_PROPOSAL || NB_MESH_LIGHTS) && !NB_SCATTERING && !NB_OPTICAL_TREE)
 // Triangle selection is by transformed area in the non-tree distribution.
 // Return the reference density in solid angle, even if the actual point
 // proposal on this triangle uses uniform area instead.
@@ -1817,17 +1824,24 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
 #else
     constexpr int extent=1;
 #endif
+#ifdef NB_SHORT_CURVE_WAVE
+    // Serial reconstruction visited all filter taps of sample k before
+    // sample k+1. Retain that floating-point addition order when batching.
+    for(uint lane=0;lane<NB_GROUP;++lane){
+#endif
     for(int y=-extent;y<=extent;y++){
         uint sy=xy.y+uint(y);
         if(sy>=batch.h)continue;
         for(int x=-extent;x<=extent;x++){
             uint sx=xy.x+uint(x);
             if(sx>=batch.w)continue;
+#ifndef NB_SHORT_CURVE_WAVE
             uint samples_here=NB_GROUP;
 #if NB_ADAPTIVE
             if(!active)samples_here=0;
 #endif
             for(uint lane=0;lane<samples_here;lane++){
+#endif
                 uint a=(lane*batch.h+sy)*batch.w+sx;
 #if NB_ADAPTIVE
                 if(camera_class_a(prefix + lane)) halfSum += paths[a].rgb.xyz;
@@ -3742,7 +3756,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             tp/=chance;
             rouletteScale/=chance;
         }
-#elif NB_WAVE && !NB_SCATTERING && !NB_OPTICAL_TREE
+#elif NB_WAVE_PROPOSAL && !NB_SCATTERING && !NB_OPTICAL_TREE
         // A sole weak glossy lobe can spend most of the work on
         // continuations carrying very little energy. Sample only after
         // evaluating emission, the direct estimator and the full BSDF.
