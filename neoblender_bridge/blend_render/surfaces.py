@@ -2,9 +2,10 @@
 
 from types import SimpleNamespace
 
+import fragments
 from atlas_surface import Surface
 from compat_math import pair_coefficients
-from node_graph import Unsupported, require
+from node_graph import Unsupported, enum, require
 
 
 def output_view(mat, output, part):
@@ -22,7 +23,10 @@ def output_view(mat, output, part):
         node_tree = SimpleNamespace(
             nodes=[
                 SimpleNamespace(
-                    type=output.type, target=output.target, is_active_output=True, inputs=Inputs()
+                    type=output.type,
+                    target=output.target,
+                    is_active_output=True,
+                    inputs=Inputs(),
                 )
             ]
         )
@@ -40,6 +44,7 @@ class ProjectSurface(Surface):
 
     def material(self, mat):
         self.sources = {}
+        self.material_name = mat.name_full
         result = self._material(mat)
         result["input_nodes"] = self.sources
         output = mat.node_tree.get_output_node("CYCLES")
@@ -51,7 +56,10 @@ class ProjectSurface(Surface):
         output = mat.node_tree.get_output_node("CYCLES")
         require(output, "Material Output: no active Cycles output")
         surface, volume = output.inputs[:2]
-        require(surface.is_linked or volume.is_linked, f"{output.name}: empty Material Output")
+        require(
+            surface.is_linked or volume.is_linked,
+            f"{output.name}: empty Material Output",
+        )
         # Two programs on one geometric boundary. Duplicating the mesh here
         # would change intersections on thin, nested or open surfaces.
         if not surface.is_linked or not volume.is_linked:
@@ -73,6 +81,7 @@ class ProjectSurface(Surface):
             return result
         inside = ProjectSurface(self.out, self.images, self.atlas, self.bindings)
         inside.sources = {}
+        inside.material_name = mat.name_full
         medium = inside.compile(volume.links[0].from_node, output_view(mat, output, 1))
         inside._check_medium(output)
         medium.update(channels=[], name=mat.name_full + " (volume)")
@@ -103,15 +112,89 @@ class ProjectSurface(Surface):
             # The EEVEE-only source is absent in Cycles. Different consumers
             # of one output can have different defaults, even two ramps.
             node = socket.links[0].from_node
-            require(hasattr(socket, "default_value"), f"{node.name}: missing Cycles input default")
+            require(
+                hasattr(socket, "default_value"),
+                f"{node.name}: missing Cycles input default",
+            )
             self.issues.append(
                 f"{node.name} (Shader to RGB): EEVEE only, using {socket.node.name}.{socket.name} default as in Cycles"
             )
             return self.literal(socket.default_value)
-        return super().input(socket, shift)
+        try:
+            return super().input(socket, shift)
+        except Unsupported as error:
+            if (
+                fragments.strict
+                or not socket.is_linked
+                or not hasattr(socket, "default_value")
+                or socket.type not in {"RGBA", "VECTOR", "VALUE"}
+                or "node instructions" in str(error)
+            ):
+                raise
+            return fragments.substitute(self, socket, shift, error)
+
+    def _repeat(self, out, shift):
+        # Unroll a bounded, statically sized zone into the ordinary
+        # forward-only VM. Each iteration reads the whole previous tuple.
+        # The VM has no jump instruction or runtime loop counter.
+        end = out.node
+        # Complex charts reused by bump offsets can overflow the register
+        # budget. A UV-only field can take the isolated chart bake instead.
+        if not fragments.strict and not self.groups and fragments.uv_field(out):
+            raise Unsupported("UV repeat field")
+        start = next((n for n in end.id_data.nodes if getattr(n, "paired_output", None) == end), None)
+        require(start is not None, "missing Repeat Input")
+        count = self.ops[self.input(start.inputs["Iterations"], shift)]
+        require(count[0] == "constant", "varying repeat count")
+        n = int(count[3][0][0])
+        budget = getattr(self, "repeat_budget", 256)
+        require(0 <= n <= min(64, budget), "repeat count outside unroll budget")
+        fields = {s.identifier: s for s in end.inputs if s.identifier.startswith("Item_")}
+        inputs = {s.identifier: s for s in start.inputs}
+        require(
+            fields and all(k in inputs and s.type in {"VALUE", "RGBA", "VECTOR"} for k, s in fields.items()),
+            "unsupported repeat state",
+        )
+        if not hasattr(self, "repeat_stack"):
+            self.repeat_stack = {}
+        require(start not in self.repeat_stack and len(self.repeat_stack) < 4, "nested repeat depth")
+        outer = self.seen
+        state = {k: self.input(inputs[k], shift) for k in fields}
+        try:
+            for iteration in range(n):
+                self.repeat_budget = getattr(self, "repeat_budget", 256) - 1
+                require(self.repeat_budget >= 0, "nested repeat budget")
+                self.seen = {}
+                self.repeat_stack[start] = dict(state, Iteration=self.literal(iteration))
+                state = {k: self.input(s, shift) for k, s in fields.items()}
+        finally:
+            self.seen = outer
+            self.repeat_stack.pop(start, None)
+        for pin in end.outputs:
+            if pin.identifier in state:
+                key = (
+                    pin.as_pointer(),
+                    shift,
+                    self.bump_width if shift else None,
+                    tuple(g.as_pointer() for g in self.groups),
+                )
+                outer[key] = state[pin.identifier]
+        return state[out.identifier]
 
     def output(self, out, shift):
         node = out.node
+        if not node.mute and node.type == "INPUT_SCENE_TIME":
+            import bpy
+
+            scene = bpy.context.scene
+            t = scene.frame_current_final
+            if out.name == "Seconds":
+                t *= scene.render.fps_base / scene.render.fps
+            return self.literal(t)
+        if not node.mute and node.type == "REPEAT_INPUT" and node in getattr(self, "repeat_stack", {}):
+            return self.repeat_stack[node][out.identifier]
+        if not node.mute and node.type == "REPEAT_OUTPUT":
+            return self._visit(node, self._repeat, out, shift)
         if not node.mute:
             name = ""
             if node.type in {"NORMAL_MAP", "TANGENT", "UVMAP"}:
@@ -122,8 +205,20 @@ class ProjectSurface(Surface):
                 name = node.layer_name or "__ACTIVE_COLOR__"
             if name:
                 self.sources[name] = f"{node.name} ({node.type})"
+        if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "OBJECT":
+            return self.channel(
+                "object",
+                node.attribute_name,
+                enum(out.name, "Color Vector Fac Alpha Factor"),
+            )
         if not node.mute and node.type == "TEX_COORD" and node.object and out.name == "Object":
             return self._visit(node, self._object_coordinates, node, shift)
+        if (
+            not node.mute
+            and node.type == "VECT_TRANSFORM"
+            and {node.convert_from, node.convert_to} == {"CAMERA", "WORLD"}
+        ):
+            return self._visit(node, self._camera_space, node, shift)
         if not node.mute and node.type == "VECTOR_ROTATE":
             return self._visit(node, self._rotation, node, shift)
         if node.type == "TEX_WHITE_NOISE" and node.noise_dimensions == "2D" and not node.mute:
@@ -142,6 +237,31 @@ class ProjectSurface(Surface):
         local = self.emit("combine", axes)
         return self.emit("vector", [local, self.literal(inv.translation), self.zero, self.zero], 0)
 
+    def _camera_space(self, node, shift):
+        from mathutils import Matrix
+        from project_capture import render_camera
+
+        # Blender camera space has +Z pointing into the scene.
+        matrix = render_camera.matrix_world.normalized() @ Matrix.Diagonal((1, 1, -1, 1))
+        if node.convert_from == "WORLD":
+            matrix = matrix.inverted_safe()
+        normal = node.vector_type == "NORMAL"
+        if normal:
+            matrix = matrix.to_3x3().inverted_safe().transposed()
+        src = self.input(node.inputs[0], shift)
+        result = self.emit(
+            "combine",
+            [
+                self.emit("vector", [src, self.literal(row[:3]), self.zero, self.zero], 8)
+                for row in matrix[:3]
+            ],
+        )
+        if normal:
+            return self.emit("vector", [result, self.zero, self.zero, self.zero], 12)
+        if node.vector_type == "POINT":
+            return self.emit("vector", [result, self.literal(matrix.translation), self.zero, self.zero], 0)
+        return result
+
     def _rotation(self, node, shift):
         def get(key):
             return self.input(node.inputs[key], shift)
@@ -149,7 +269,11 @@ class ProjectSurface(Surface):
         source, center = get("Vector"), get("Center")
         axis = node.rotation_type
         if axis == "EULER_XYZ":
-            return self.emit("rotate", [source, center, get("Rotation"), self.zero], 2 + int(node.invert))
+            return self.emit(
+                "rotate",
+                [source, center, get("Rotation"), self.zero],
+                2 + int(node.invert),
+            )
         if axis == "AXIS_ANGLE":
             vector = get("Axis")
         else:
@@ -159,7 +283,7 @@ class ProjectSurface(Surface):
     def shader_link(self, socket, weight, depth):
         # Blender implicitly converts a color connected to a shader input
         # into unit-strength emission, including inside Add/Mix Shader.
-        if socket.is_linked and socket.links[0].from_socket.type == "RGBA":
+        if socket.is_linked and socket.links[0].from_socket.type in {"RGBA", "VECTOR", "VALUE"}:
             require(depth < 24 and len(self.leaves) < 8, "excess emission branches")
             args = [self.zero] * 28
             args[0], args[1] = weight, self.input(socket)
@@ -170,7 +294,32 @@ class ProjectSurface(Surface):
         return super().shader_link(socket, weight, depth)
 
     def shader(self, node, weight, depth=0):
-        return self._visit(node, self._shader, node, weight, depth)
+        before = len(self.leaves)
+        try:
+            return self._visit(node, self._shader, node, weight, depth)
+        except Unsupported as error:
+            if (
+                fragments.strict
+                or len(self.leaves) != before
+                or before >= 8
+                or "node instructions" in str(error)
+                or node.type.startswith("VOLUME_")
+            ):
+                raise
+            # Keep the mix weight and any color texture. An EEVEE lighting
+            # shader has coverage but no Cycles closure.
+            color = node.inputs.get("Base Color") or node.inputs.get("Color")
+            args = [self.zero] * 28
+            args[0] = weight
+            args[4], args[7] = self.literal(1.5), self.one
+            if node.type == "LIGHT_ACCUMULATION":
+                message = "EEVEE lighting, no Cycles closure"
+            else:
+                args[1] = self.input(color) if color else self.literal(0.8)
+                message = "approximating shader by diffuse, reflections may differ"
+            self.leaves.append([1, 0, args])
+            self.lobes += 1
+            self.issues.append(f"{error}: {message}")
 
     def _shader(self, n, weight, depth):
         # Preserve the active branch of a partially connected mix. No
@@ -184,7 +333,10 @@ class ProjectSurface(Surface):
                 return self.shader_link(sockets[k], weight, depth + 1)
             if n.type == "MIX_SHADER" and not depth and all(s.is_linked for s in sockets):
                 first, second = (s.links[0].from_node for s in sockets)
-                if {first.type, second.type} == {"PRINCIPLED_VOLUME", "VOLUME_ABSORPTION"}:
+                if {first.type, second.type} == {
+                    "PRINCIPLED_VOLUME",
+                    "VOLUME_ABSORPTION",
+                }:
                     return self._mix_medium(n, first, second, weight)
             if n.type == "ADD_SHADER" and not depth and all(s.is_linked for s in sockets):
                 parts = {s.links[0].from_node.type: s.links[0].from_node for s in sockets}
@@ -212,9 +364,17 @@ class ProjectSurface(Surface):
             args[4] = self.input(n.inputs["IOR"])
             mode = 1 if n.falloff == "RANDOM_WALK_LEGACY" else 2
             args[26] = self.emit(
-                "scatter", [self.input(n.inputs["Radius"]), self.input(n.inputs["Scale"]), self.one]
+                "scatter",
+                [
+                    self.input(n.inputs["Radius"]),
+                    self.input(n.inputs["Scale"]),
+                    self.one,
+                ],
             )
-            args[27] = self.emit("combine", [self.literal(mode), self.input(n.inputs["Anisotropy"]), args[4]])
+            args[27] = self.emit(
+                "combine",
+                [self.literal(mode), self.input(n.inputs["Anisotropy"]), args[4]],
+            )
             self.leaves.append([1, 0, args])
             self.lobes += 1
             self.meta.update(subsurface_weight=1.0, refract_entry=True)
@@ -283,7 +443,11 @@ class ProjectSurface(Surface):
         density = op(0, da, dv)
         args[1] = op(3, scattering, density)
         args[3] = density
-        root = op(15, self.zero, op(1, self.one, op(3, absorption, op(1, density, scattering))))
+        root = op(
+            15,
+            self.zero,
+            op(1, self.one, op(3, absorption, op(1, density, scattering))),
+        )
         args[5] = op(2, root, root)
         args[24] = op(2, v, args[24])
 

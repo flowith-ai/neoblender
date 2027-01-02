@@ -1,7 +1,10 @@
 //! Render one evaluated .blend frame. Blender runs only as the dependency
-//! graph reader, optional compositor and color-managed PNG writer.
+//! graph reader, optional UV field baker, compositor and color-managed PNG writer.
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+
+#[cfg(any(target_os = "macos", feature = "cuda", test))]
+mod diagnostics;
 
 pub(crate) fn is_blend(name: &str) -> bool {
     extension(Path::new(name), "blend")
@@ -22,6 +25,10 @@ fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
         let flag = option.as_str();
         if !seen.insert(flag) {
             return Err(format!("duplicate option {flag}"));
+        }
+        if flag == "--strict" {
+            job["strict"] = json!(true);
+            continue;
         }
         if matches!(flag, "--no-denoise" | "--no-compositor") {
             job[&flag[5..]] = json!(false);
@@ -123,10 +130,14 @@ mod project {
         "neoblender_bridge/blend_render/preflight.py",
         "neoblender_bridge/blend_render/light_links.py",
         "neoblender_bridge/blend_render/shutter.py",
+        "neoblender_bridge/blend_render/temporal.py",
         "neoblender_bridge/blend_render/finish.py",
         "neoblender_bridge/blend_render/compositor.py",
         "neoblender_bridge/blend_render/displacement_values.py",
         "neoblender_bridge/blend_render/surfaces.py",
+        "neoblender_bridge/blend_render/fragments.py",
+        "neoblender_bridge/blend_render/pencil.py",
+        "neoblender_bridge/blend_render/fallback_camera.py",
         "neoblender_bridge/blend_render/generated_coords.py",
         "neoblender_bridge/blend_render/light_range.py",
         "neoblender_bridge/blend_render/lamp_texture.py",
@@ -137,7 +148,7 @@ mod project {
         "neoblender_bridge/blend_render/hosek_xyz.csv",
     ];
 
-    struct Scratch(PathBuf);
+    struct Scratch(PathBuf, Option<std::process::Child>);
     impl Scratch {
         fn new(output: &Path) -> std::io::Result<Self> {
             let parent = output
@@ -154,7 +165,7 @@ mod project {
                 builder.mode(0o700);
                 match builder.create(&dir) {
                     Ok(()) => {
-                        let scratch = Self(dir);
+                        let scratch = Self(dir, None);
                         for (file, source) in MODULES {
                             fs::write(scratch.0.join(Path::new(file).file_name().unwrap()), source)?;
                         }
@@ -167,7 +178,7 @@ mod project {
             Err(std::io::ErrorKind::AlreadyExists.into())
         }
 
-        fn blender(&self, script: &str, job: &Value) -> Result<(), String> {
+        fn command(&self, script: &str, job: &Value) -> Command {
             let exe = env::var_os("NEOBLENDER_BLENDER")
                 .or_else(|| env::var_os("HYPERBLEND_BLENDER"))
                 .unwrap_or_else(|| {
@@ -182,24 +193,76 @@ mod project {
                         "blender".into()
                     }
                 });
-            let result = Command::new(&exe)
-                .args([
-                    "-b",
-                    "--factory-startup",
-                    "--disable-autoexec",
-                    "-t",
-                    "3",
-                    "--python-exit-code",
-                    "1",
-                    "-P",
-                ])
-                .arg(self.0.join(script))
-                .arg("--")
-                .arg(job.to_string())
-                .env("NB_PACK_IMAGES", "1")
-                .current_dir(&self.0)
-                .output()
-                .map_err(|e| format!("could not start Blender {exe:?}: {e}. Set NEOBLENDER_BLENDER to Blender 5.3"))?;
+            let mut cmd = Command::new(exe);
+            cmd.args([
+                "-b",
+                "--factory-startup",
+                "--disable-autoexec",
+                "-t",
+                "3",
+                "--python-exit-code",
+                "1",
+                "-P",
+            ])
+            .arg(self.0.join(script))
+            .arg("--")
+            .arg(job.to_string())
+            .env("NB_PACK_IMAGES", "1")
+            .current_dir(&self.0);
+            cmd
+        }
+
+        fn blender(&self, script: &str, job: &Value) -> Result<(), String> {
+            let mut cmd = self.command(script, job);
+            let result = cmd.output().map_err(|e| {
+                format!(
+                    "could not start Blender {:?}: {e}. Set NEOBLENDER_BLENDER to Blender 5.3",
+                    cmd.get_program()
+                )
+            })?;
+            self.check(script, result)
+        }
+
+        // Overlap import of the display settings with a long exposure. The
+        // child has no access to the film until we send the success byte.
+        // Limit this to small, single-layer projects to bound peak memory.
+        fn preload(&mut self, job: &Value, details: &Value) {
+            use std::process::Stdio;
+            if details["pass_plan"].as_object().is_some_and(|p| p.len() > 1)
+                || !job["blend"]
+                    .as_str()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .is_some_and(|m| m.len() <= 32 << 20)
+            {
+                return;
+            }
+            let mut preload = job.clone();
+            preload["layer_paths"] = json!({});
+            preload["wait_for_film"] = json!(true);
+            self.1 = self
+                .command("finish.py", &preload)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok();
+        }
+
+        fn finish(&mut self, job: &Value) -> Result<(), String> {
+            use std::io::Write;
+            let Some(mut child) = self.1.take() else {
+                return self.blender("finish.py", job);
+            };
+            if let Some(mut input) = child.stdin.take() {
+                // A load failure closes stdin early. Always reap the child
+                // and report the actual Blender diagnostic in that case.
+                let _ = input.write_all(b"1");
+            }
+            let result = child.wait_with_output().map_err(|e| e.to_string())?;
+            self.check("finish.py", result)
+        }
+
+        fn check(&self, script: &str, result: std::process::Output) -> Result<(), String> {
             if !result.status.success() {
                 let message = fs::read_to_string(self.0.join("error.txt")).unwrap_or_else(|_| {
                     let mut log = result.stdout;
@@ -214,6 +277,11 @@ mod project {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
+            if let Some(child) = self.1.take() {
+                // wait_with_output closes stdin, cancelling a pending finish
+                // and draining both logs before removing the scratch folder.
+                let _ = child.wait_with_output();
+            }
             // On Windows a child can finish with its working directory
             // still held open briefly (notably after a Python exception).
             let mut attempts = 0;
@@ -247,6 +315,16 @@ mod project {
         }
         let bytes = fs::read(scratch.0.join("summary.json")).map_err(|e| format!("missing project summary: {e}"))?;
         let details = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        // Only retry when an unsupported field is UV-local. A fresh snapshot
+        // keeps partial atlas writes out of the result, including on failure.
+        let mut details: Value = details;
+        if let Some(fields) = details.as_object_mut().and_then(|d| d.remove("bake_fields")) {
+            if job.get("bake_fields").is_none() && fields.as_array().is_some_and(|a| !a.is_empty()) {
+                job["bake_fields"] = fields;
+                drop(scratch);
+                return capture(output, job, motion);
+            }
+        }
         Ok((scratch, details))
     }
 
@@ -287,7 +365,6 @@ mod project {
     ) -> Result<(Scratch, Value, Vec<String>), String> {
         #[cfg(target_os = "macos")]
         use neoblender_render::huge::instanced;
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let (mut scratch, mut details) = capture(output, job, motion)?;
         let samples = job["samples"].as_u64().unwrap() as u32;
         let seed = job["seed"].as_u64().unwrap() as u32;
@@ -304,8 +381,16 @@ mod project {
         if let Some(steps) = &shutter {
             *motion = details["camera"].as_str().map(str::to_owned);
             let mut film = instanced::Exposure::default();
+            let capture_info = details["shutter_cache"].clone();
+            let shared = capture_info["captures"] == 1;
+            if shared {
+                scratch.preload(job, &details);
+            }
+            let common = shared.then(|| details.clone());
             for (i, step) in steps.iter().enumerate() {
-                if i != 0 {
+                if let Some(snapshot) = &common {
+                    details = snapshot.clone();
+                } else if i != 0 {
                     drop(scratch);
                     job["shutter_index"] = json!(i);
                     let next;
@@ -331,6 +416,9 @@ mod project {
                 record(&mut details, &report, &mut warnings)?;
                 details["shared_filter"] = report["shared_filter"].clone();
             }
+            if !capture_info.is_null() {
+                details["shutter_cache"] = capture_info;
+            }
             if let Some(denoiser) = film.finish(&scratch.0, samples).map_err(native_error)? {
                 details["denoiser"] = json!(denoiser);
             }
@@ -340,6 +428,8 @@ mod project {
         #[cfg(target_os = "macos")]
         let still = shutter.is_none();
         if still {
+            #[cfg(not(target_os = "macos"))]
+            scratch.preload(job, &details);
             #[cfg(not(target_os = "macos"))]
             let report = neoblender_render::optix_project::render(&scratch.0, samples, seed).map_err(native_error)?;
             #[cfg(not(target_os = "macos"))]
@@ -367,29 +457,83 @@ mod project {
         Ok((scratch, details, warnings))
     }
 
-    pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+    fn trace_layer(output: &Path, job: &mut Value) -> Result<(Scratch, Value, Vec<String>), String> {
         let mut motion = None;
-        let (scratch, mut details, warnings) = match trace(output, &mut job, &mut motion) {
+        Ok(match trace(output, job, &mut motion) {
             Ok(result) => result,
             Err(error) => {
+                if job["strict"] == true {
+                    return Err(error);
+                }
                 let Some(camera) = motion else { return Err(error) };
                 // Never publish a partial exposure. A discontinuity or an
                 // unsupported animated node may still have a valid still.
                 job["still"] = json!(true);
                 job["shutter_index"] = json!(0);
-                let (scratch, details, mut warnings) = trace(output, &mut job, &mut None)?;
+                let (scratch, details, mut warnings) = trace(output, job, &mut None)?;
                 warnings.push(format!("{camera} / Motion Blur: {error}, rendered without motion blur"));
                 (scratch, details, warnings)
             }
-        };
+        })
+    }
+
+    pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+        let original = job.clone();
+        let (mut scratch, mut details, mut warnings) = trace_layer(output, &mut job)?;
+        // Hold all completed films until the compositor has consumed them.
+        // No path is taken from the source project.
+        let mut layers = Vec::new();
+        job["layer_paths"] = json!({});
+        if let Some(plan) = details["pass_plan"].as_object().cloned() {
+            for name in plan.keys() {
+                if details["view_layer"] == *name {
+                    continue;
+                }
+                let mut other = original.clone();
+                other["layer"] = json!(name);
+                match trace_layer(output, &mut other) {
+                    Ok((film, info, notes)) => {
+                        if info["pass_plan"] != details["pass_plan"] || info["view_layer"] != *name {
+                            return Err(format!("changed compositor inputs on layer {name}"));
+                        }
+                        warnings.extend(notes);
+                        job["layer_paths"][name] = json!(film.0);
+                        layers.push(film);
+                    }
+                    Err(error) if job["strict"] != true => {
+                        warnings.push(format!("{name}: skipping compositor, layer failed: {error}"));
+                        details["compositing"] = json!(false);
+                        job["compositor"] = json!(false);
+                        break;
+                    }
+                    Err(error) => return Err(format!("layer {name}: {error}")),
+                }
+            }
+        }
+        if let Err(error) = scratch.finish(&job) {
+            if job["strict"] == true || details["compositing"] != true {
+                return Err(error);
+            }
+            // Re-open a clean scene after a compositor error. Never reuse a
+            // partially rewritten node tree or re-trace an expensive layer.
+            job["compositor"] = json!(false);
+            scratch
+                .blender("finish.py", &job)
+                .map_err(|retry| format!("{error}. Camera film: {retry}"))?;
+            let layer = details["view_layer"].as_str().unwrap_or("View Layer");
+            warnings.push(format!(
+                "{layer}: skipping compositor, could not finish the saved graph: {error}"
+            ));
+            details["compositing"] = json!(false);
+        }
+        diagnostics::order(&mut warnings);
         if crate::json_mode() {
             crate::report_field("warnings", json!(warnings));
         } else {
-            for note in warnings {
+            for note in diagnostics::summary(&warnings) {
                 eprintln!("render: {note}");
             }
         }
-        scratch.blender("finish.py", &job)?;
         // Publish atomically on the same filesystem without overwriting a
         // concurrent writer, an existing symlink, or the input via an alias.
         fs::hard_link(scratch.0.join("result.png"), output)

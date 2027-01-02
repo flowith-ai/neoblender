@@ -9,6 +9,7 @@ pub(super) struct Features {
     pub(super) extended: bool,
     pub(super) emitter: bool,
     pub(super) queries: bool,
+    pub(super) holdout: bool,
     pub(super) mixed: bool,
     pub(super) generated_shift: bool,
     pub(super) bump: bool,
@@ -33,7 +34,7 @@ impl Features {
             .any(|op| op[0] == "channel_data" && op[1].as_u64().is_some_and(|mode| matches!(mode % 8, 5 | 6)));
         self.hosek |= ops.iter().any(|op| op[0] == "hosek_sky");
         self.bump |= ops.iter().any(|op| op[0] == "bump");
-        self.queries |= ops.iter().any(|op| op[0] == "occlusion");
+        self.queries |= ops.iter().any(|op| op[0] == "occlusion" || op[0] == "raycast");
         let literal = |i: &Value| -> Option<f32> {
             let op = &ops[i.as_u64()? as usize];
             (op[0] == "constant")
@@ -51,6 +52,7 @@ impl Features {
                 // if the next leaf can replace normal, roughness or IOR.
                 self.mixed_profiles |= leaves.len() > 1;
             }
+            self.holdout |= self.project && kind == 10;
             self.beckmann |= kind == 2 && leaf[1] == 2;
             // This is a proposal hint. A linked color may be black at some
             // samples, but that must never cull a light or change its power.

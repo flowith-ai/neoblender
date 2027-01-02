@@ -33,6 +33,7 @@ fn blend_validation_does_not_parse_binary_as_json() {
         (vec!["--out", "p.png", "--frame", "3.2"], "--frame"),
         (vec!["--out", "p.png", "--cycles", "x.png"], "--cycles"),
         (vec!["--out", "p.png", "--out", "p.png"], "duplicate"),
+        (vec!["--strict", "--strict"], "duplicate"),
         (vec!["--no-denoise", "--no-denoise"], "duplicate"),
         (
             vec!["--out", "p.png", "--no-compositor", "--no-compositor"],
@@ -172,11 +173,64 @@ fn check_geometry(dir: &Path) {
         assert!(n > 350. && n < 650., "{n} pixels");
         assert!((x / n - 128. - sign * 41.57).abs() < 1. && (y / n - 96. - sign * 24.).abs() < 1.);
     }
-    let error = invoke(dir, &["unsupported.blend", "--out", "bad.png"], false);
-    for part in ["Green nodes", "Green nodes material", "Unsupported 4D", "TEX_NOISE"] {
+    let repeat = invoke(
+        dir,
+        &[
+            "repeat.blend",
+            "--samples",
+            "2",
+            "--no-denoise",
+            "--strict",
+            "--out",
+            "repeat.png",
+        ],
+        true,
+    );
+    assert!(!repeat["warnings"].to_string().contains("approximating"));
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("repeat.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut bytes).unwrap();
+    // 3 additions of 0.25 in linear green encode to 225 in Standard.
+    let green = bytes
+        .chunks_exact(4)
+        .filter(|p| p[0] == 0 && (223..=227).contains(&p[1]) && p[2] == 0)
+        .count();
+    assert!(green > 300, "repeat result covered {green} pixels");
+    assert_eq!(bytes[4 * (120 * 256 + 169) + 3], 0, "holdout");
+    assert_eq!(bytes[3], 255, "opaque background");
+
+    let error = invoke(dir, &["unsupported.blend", "--strict", "--out", "bad.png"], false);
+    for part in ["Green nodes", "Green nodes material", "Hybrid field", "TEX_NOISE"] {
         assert!(error["error"]["message"].as_str().unwrap().contains(part), "{error}");
     }
     assert!(!dir.join("bad.png").exists());
+    let baked = invoke(
+        dir,
+        &["unsupported.blend", "--out", "baked.png", "--samples", "2"],
+        true,
+    );
+    assert!(
+        baked["warnings"].as_array().unwrap().iter().any(|v| {
+            let s = v.as_str().unwrap();
+            s.contains("Green nodes") && s.contains("Hybrid field") && s.contains("UV field baked")
+        }),
+        "{baked}"
+    );
+    let empty = invoke(
+        dir,
+        &["empty.blend", "--out", "sky.png", "--samples", "2", "--no-denoise"],
+        true,
+    );
+    assert_eq!(empty["artifacts"][0]["details"]["stats"]["placements"], 0);
+    assert!(empty["warnings"].to_string().contains("background only"));
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("sky.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut pixels).unwrap();
+    assert!(pixels.chunks_exact(4).all(|p| p[2] > 225 && p[0] < 5 && p[1] < 5));
     assert!(fs::read_dir(dir)
         .unwrap()
         .all(|p| !p.unwrap().file_name().to_string_lossy().starts_with(".neoblender-")));
@@ -217,12 +271,80 @@ fn native_combined_passes_through_the_saved_compositor() {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+fn material_mask_gates_a_second_native_layer() {
+    let dir = fixture("masks");
+    let result = invoke(
+        &dir,
+        &["layers.blend", "--samples", "4", "--no-denoise", "--out", "mask.png"],
+        true,
+    );
+    let info = &result["artifacts"][0]["details"];
+    assert_eq!(info["compositing"], true, "{result}");
+    assert_eq!(info["pass_plan"]["Markers"]["mattes"][0]["kind"], "CryptoMaterial");
+    assert_eq!(info["pass_plan"]["Paint"]["passes"][0], "Image");
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("mask.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut bytes).unwrap();
+    let pixel = |x: usize, y: usize| &bytes[4 * (256 * y + x)..][..3];
+    assert_eq!(pixel(170, 120), &[0, 255, 0]);
+    assert_eq!(pixel(86, 72), &[255, 0, 255]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
 fn extra_pass_is_named_and_the_compositor_is_skipped() {
     let dir = fixture("pass");
-    let result = invoke(
+    let passes = invoke(
+        &dir,
+        &[
+            "channels.blend",
+            "--samples",
+            "4",
+            "--strict",
+            "--no-denoise",
+            "--out",
+            "channels.png",
+        ],
+        true,
+    );
+    let meta = &passes["artifacts"][0]["details"];
+    assert_eq!(
+        meta["pass_plan"]["Markers"]["passes"],
+        serde_json::json!(["Depth", "Mist", "Normal"])
+    );
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("channels.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut bytes).unwrap();
+    assert_eq!(&bytes[..3], &[255, 255, 0]);
+    let marked = bytes
+        .chunks_exact(4)
+        .filter(|p| p[0] == 255 && (170..=210).contains(&p[1]) && p[2] > 20)
+        .count();
+    assert!(marked > 600, "camera passes covered {marked} pixels");
+
+    let alpha = invoke(
         &dir,
         &[
             "extra-pass.blend",
+            "--samples",
+            "2",
+            "--no-denoise",
+            "--out",
+            "alpha.png",
+        ],
+        true,
+    );
+    assert_eq!(alpha["artifacts"][0]["details"]["compositing"], true);
+    let result = invoke(
+        &dir,
+        &[
+            "vector-pass.blend",
             "--samples",
             "2",
             "--no-denoise",
@@ -238,7 +360,7 @@ fn extra_pass_is_named_and_the_compositor_is_skipped() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|n| n.as_str().unwrap().contains("Render Layers.Alpha")));
+        .any(|n| n.as_str().unwrap().contains("Render Layers.Vector")));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -251,6 +373,8 @@ fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
     let details = &output["artifacts"][0]["details"];
     assert_eq!(details["frame"], 7);
     assert_eq!(details["shutter"].as_array().unwrap().len(), 8);
+    assert_eq!(details["shutter_cache"]["captures"], 1, "{details}");
+    assert_eq!(details["shutter_cache"]["deltas"], 7);
     assert!(output["warnings"]
         .as_array()
         .unwrap()
