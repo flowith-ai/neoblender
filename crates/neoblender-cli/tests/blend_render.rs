@@ -8,6 +8,8 @@ fn invoke(cwd: &Path, args: &[&str], ok: bool) -> Value {
         .args(args)
         .current_dir(cwd)
         .env("NEOBLENDER_DAEMON", "0")
+        .env("NEOBLENDER_EXPORT_CACHE_DIR", cwd.join("cache"))
+        .env("NEOBLENDER_EXPORT_CACHE_MB", "64")
         .output()
         .unwrap();
     let result: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e} {output:?}"));
@@ -35,6 +37,7 @@ fn blend_validation_does_not_parse_binary_as_json() {
         (vec!["--out", "p.png", "--out", "p.png"], "duplicate"),
         (vec!["--strict", "--strict"], "duplicate"),
         (vec!["--no-denoise", "--no-denoise"], "duplicate"),
+        (vec!["--no-export-cache", "--no-export-cache"], "duplicate"),
         (
             vec!["--out", "p.png", "--no-compositor", "--no-compositor"],
             "duplicate",
@@ -153,6 +156,8 @@ fn fixture(case: &str) -> std::path::PathBuf {
     let blender = std::env::var_os("NEOBLENDER_BLENDER").unwrap_or_else(|| "blender".into());
     let name = if case == "optix-glass" {
         "optix_glass.py"
+    } else if case == "linked" {
+        "linked_input.py"
     } else if case == "shutter" {
         "shutter.py"
     } else if case == "mattes" {
@@ -588,5 +593,34 @@ fn matched_indices_and_stratified_glass_reflections() {
         }
     }
     drop(reader);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+#[test]
+#[ignore = "requires Blender 5.3 and a supported Metal or OptiX device"]
+fn linked_image_and_library_changes_invalidate_completed_exports() {
+    let dir = fixture("linked");
+    let render = |out: &str, expected: &str| {
+        let mut args = vec!["scene.blend", "--height", "64", "--samples", "2", "--out", out];
+        if expected == "off" {
+            args.push("--no-export-cache");
+        }
+        let result = invoke(&dir, &args, true);
+        let cache = &result["artifacts"][0]["details"]["export_cache"];
+        assert_eq!(cache["status"], expected, "{result}");
+        assert_eq!(cache["post_reused"], expected == "hit");
+        fs::read(dir.join(out)).unwrap()
+    };
+    let red = render("first.png", "stored");
+    assert_eq!(red, render("again.png", "hit"));
+    let assets = dir.join("assets");
+    fs::copy(assets.join("changed.png"), assets.join("color.png")).unwrap();
+    let green = render("image.png", "stored");
+    assert_ne!(red, green);
+    fs::copy(assets.join("larger.blend"), assets.join("mesh.blend")).unwrap();
+    let larger = render("geometry.png", "stored");
+    assert_ne!(green, larger);
+    assert_eq!(larger, render("uncached.png", "off"));
     fs::remove_dir_all(dir).unwrap();
 }
