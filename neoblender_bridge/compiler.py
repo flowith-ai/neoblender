@@ -19,7 +19,8 @@ import math
 import os
 import time
 import warnings
-from typing import Any, Dict, List, Optional, Tuple
+from functools import cache
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 import bpy
@@ -351,6 +352,10 @@ def _flat_array(values: Any, dtype: Any, width: int) -> "np.ndarray":
     return np.asarray(values, dtype=dtype).reshape(-1, width)
 
 
+def _smooth_angle(spec: Dict[str, Any]) -> float:
+    return float(spec.get("smooth_angle_deg", 35.0))
+
+
 def _build_mesh(mesh_id: str, spec: Dict[str, Any]) -> bpy.types.Mesh:
     """Triangle mesh from the IR via bulk foreach_set (same result as from_pydata + a bmesh pass,
     without per-vertex / per-edge Python loops, which made large CSG meshes take seconds)."""
@@ -370,7 +375,7 @@ def _build_mesh(mesh_id: str, spec: Dict[str, Any]) -> bpy.types.Mesh:
 
     # Smooth shading + angle-based sharp edges (Blender 4.1+/5.x sharp_edge attribute): manifold edges
     # whose face angle exceeds the threshold are sharp, everything else smooth.
-    smooth_angle = float(spec.get("smooth_angle_deg", 35.0))
+    smooth_angle = _smooth_angle(spec)
     # Authored per-vertex normals (imported glTF / OBJ): smooth, no angle rule; set as custom normals below.
     source_normals = bool(spec.get("source_normals"))
     if n_tris:
@@ -444,14 +449,48 @@ def _verify_boolean_mesh(reference: bpy.types.Mesh, result: bpy.types.Mesh) -> N
                 raise ValueError("evaluated surface differs from native mesh at a face")
 
 
-def _install_boolean_stack(obj: bpy.types.Object, recipe: Dict[str, Any]) -> int:
+def _boolean_smooth_group(smooth_angle: float) -> bpy.types.GeometryNodeTree:
+    """The edge rule from _build_mesh, evaluated on the live Boolean result."""
+    group = bpy.data.node_groups.new("NeoBlender Smooth by Angle", "GeometryNodeTree")
+    group.is_modifier = True
+    group.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    group.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    angle = group.interface.new_socket(name="Angle", in_out="INPUT", socket_type="NodeSocketFloat")
+    angle.subtype = "ANGLE"
+    angle.default_value = math.radians(smooth_angle)
+    angle.min_value, angle.max_value = 0.0, math.pi
+    angle.force_non_field = True
+
+    source = group.nodes.new("NodeGroupInput")
+    edge = group.nodes.new("GeometryNodeInputMeshEdgeAngle")
+    compare = group.nodes.new("FunctionNodeCompare")
+    compare.data_type = "FLOAT"
+    compare.operation = "LESS_EQUAL"
+    shade = group.nodes.new("GeometryNodeSetShadeSmooth")
+    shade.domain = "EDGE"
+    output = group.nodes.new("NodeGroupOutput")
+    source.location, edge.location = (-460, 100), (-460, -100)
+    compare.location, shade.location, output.location = (-240, -100), (0, 100), (220, 100)
+    group.links.new(source.outputs["Geometry"], shade.inputs["Mesh"])
+    group.links.new(edge.outputs["Unsigned Angle"], compare.inputs["A"])
+    group.links.new(source.outputs["Angle"], compare.inputs["B"])
+    group.links.new(compare.outputs["Result"], shade.inputs["Shade Smooth"])
+    group.links.new(shade.outputs["Mesh"], output.inputs["Geometry"])
+    return group
+
+
+def _install_boolean_stack(
+    obj: bpy.types.Object, recipe: Dict[str, Any], smooth_angle: float,
+    smooth_group: Callable[[float], bpy.types.GeometryNodeTree],
+) -> int:
     """Replace one baked mesh only if the complete live stack reproduces it."""
     baked = obj.data
     if obj.hide_viewport or obj.modifiers or baked.users != 1 or len(baked.polygons) > 32768:
         raise ValueError("requires a visible, unshared mesh without other modifiers (up to 32768 faces)")
     if not 0 < sum(len(s["offsets"]) for s in recipe["steps"]) <= 64:
         raise ValueError("expected 1 to 64 operations")
-    base = _build_mesh(baked.name + ".Base", recipe["base"])
+    # Face shading is inherited from both operands, including the walls of a hole.
+    base = _build_mesh(baked.name + ".Base", dict(recipe["base"], smooth_angle_deg=smooth_angle))
     tools = []
     try:
         if obj.active_material:
@@ -463,7 +502,7 @@ def _install_boolean_stack(obj: bpy.types.Object, recipe: Dict[str, Any]) -> int
             center = (points.min(axis=0) + points.max(axis=0)) * 0.5
             # Center each tool at its own pivot so scaling X/Y changes a hole's
             # radius without changing its location. Parenting keeps animation local.
-            local = dict(shape, positions=(points - center).tolist())
+            local = dict(shape, positions=(points - center).tolist(), smooth_angle_deg=smooth_angle)
             for offset in step["offsets"]:
                 name = f"{obj.name}.Tool.{len(tools) + 1:02d}"
                 tool = bpy.data.objects.new(name, _build_mesh(name, local))
@@ -485,6 +524,11 @@ def _install_boolean_stack(obj: bpy.types.Object, recipe: Dict[str, Any]) -> int
         depsgraph = bpy.context.evaluated_depsgraph_get()
         evaluated = obj.evaluated_get(depsgraph)
         _verify_boolean_mesh(baked, evaluated.data)
+        # New intersections have no inherited sharp_edge. Recompute once after
+        # the last cut, including on later cutter edits and animation subframes.
+        if 0.0 < smooth_angle < 179.9:
+            shade = obj.modifiers.new("Smooth by Angle", "NODES")
+            shade.node_group = smooth_group(smooth_angle)
     except Exception:
         obj.modifiers.clear()
         obj.data = baked
@@ -2431,12 +2475,17 @@ def compile_scene(
     if out_blend:
         # Render-only bridge requests keep the evaluated native meshes. Save
         # editable stacks only after camera framing and depsgraph initialization.
+        # Share groups by angle within this file, never across scene resets.
+        smooth_group = cache(_boolean_smooth_group)
         for obj_id, recipe in scene_dict.get("editable_booleans", {}).items():
             try:
                 mat_id = objs_spec[obj_id].get("material_id", "")
                 if mats_spec.get(mat_id, {}).get("maps"):
                     raise ValueError("image textures require baked UVs")
-                editable_booleans[obj_id] = _install_boolean_stack(bpy_objects[obj_id], recipe)
+                mesh = meshes_spec[objs_spec[obj_id]["mesh_id"]]
+                editable_booleans[obj_id] = _install_boolean_stack(
+                    bpy_objects[obj_id], recipe, _smooth_angle(mesh), smooth_group
+                )
             except (ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
                 boolean_fallbacks[obj_id] = str(exc)
         if editable_booleans or boolean_fallbacks:

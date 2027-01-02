@@ -293,8 +293,11 @@ With Blender 5.x available, add `--blend plate.blend`. Eligible DSL `cut`, `unio
 parented cutter per modifier. For the example above, select the first cutter from the plate's
 modifier in the Outliner and scale its local X and Y by 1.25. The hole diameter becomes 10 mm.
 
-- Each recorded stack allows up to 64 modifiers and 16,384 stored operand triangles.
+- Each recorded stack allows up to 64 Boolean modifiers and 16,384 stored operand triangles.
   The bridge requires an unshared, visible mesh with up to 32,768 output faces.
+- For angle-based shading, a final **Smooth by Angle** Geometry Nodes modifier marks sharp
+  edges on the live result. Its angle defaults to the output mesh's threshold (normally 35°).
+  Keep it after the cutters when editing the stack. Flat and fully smooth meshes skip this step.
 - Image textures, skinning, unsupported topology edits such as later bevels, or
   `editable=false` can leave a baked mesh. A later eligible Boolean can start a new stack.
 - Before saving, the bridge checks manifold topology, Euler characteristic, area, volume and
@@ -321,9 +324,10 @@ Add `--blender /absolute/path/to/blender` to export, reopen, resize one hole, sa
 the resulting volume and diameters, re-import the GLB and proxy and sample the robot arm in
 a fresh Blender process. Add `--wasm` after [building the npm package](../npm/README.md) to
 include its GLB. The playback check measures the end effector across 61 frames and checks the
-three target waypoints from [the arm example](../examples/03_robot_arm_ik.nb). For an independent
-fallback test, run the following command.
+three target waypoints from [the arm example](../examples/03_robot_arm_ik.nb). Run the following
+tests for fallback handling and animated cut shading after reopening a file.
 
 ```sh
 blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python neoblender_bridge/test_editable_booleans.py
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python neoblender_bridge/test_boolean_shading.py
 ```
