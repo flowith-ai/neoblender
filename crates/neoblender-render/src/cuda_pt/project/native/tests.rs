@@ -1,5 +1,34 @@
 use super::*;
 
+#[test]
+fn project_specialization_keeps_mixed_local_lights_and_required_passes() {
+    let local = [[0.; 4]; 6];
+    let mut sun = local;
+    sun[0][3] = 2.;
+    let single = |lamps: &[[Row; 6]], mesh| project_features(lamps, mesh, true, true, true);
+    assert_eq!(single(&[], true), ONE_DRAW);
+    assert_eq!(single(&[local], false), ONE_DRAW);
+    assert_eq!(single(&[sun, sun], true), ONE_DRAW);
+    assert_eq!(single(&[sun, local], true), 0);
+    assert_eq!(
+        project_features(&[local], true, false, false, false),
+        SIMPLE_FILM | NO_WALK | NO_GLOW
+    );
+}
+
+#[test]
+fn dynamic_or_enabled_scattering_profiles_keep_the_random_walk() {
+    let mut rows = vec![[0.; 4]; 25];
+    rows[11] = [1., 1., 0., 0.];
+    rows[12][2] = 1.;
+    assert!(!mark_dependencies(&mut rows));
+    rows[16][0] = 1.;
+    assert!(mark_dependencies(&mut rows));
+    rows[16][0] = 0.;
+    rows[12][0] = 3.;
+    assert!(mark_dependencies(&mut rows));
+}
+
 fn triangle() -> (Asset, Material) {
     (
         Asset {

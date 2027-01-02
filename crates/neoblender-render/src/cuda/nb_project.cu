@@ -292,6 +292,17 @@ NB_INLINE float3 project_clamp(float3 v, float limit) {
     float value = avg3(v);
     return limit > 0.f && value > limit ? v * (limit / value) : v;
 }
+// In the single-draw estimator the two source families each get half
+// the unit interval. Apply the same density to an explicit light sample
+// and to its reciprocal BSDF hit, including through null interfaces.
+NB_INLINE bool mixed_draw() {
+    const auto &info = project.info;
+    return (info.features & PROJECT_ONE_DRAW) && info.lamps && info.emitters;
+}
+NB_INLINE float light_density(float conditional) {
+    return mixed_draw() ? .5f * conditional : conditional;
+}
+
 // A BSDF can also see the emitting disk or rectangle, including through
 // mirror reflections. Combine both proposals with the same area Jacobian.
 NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool miss, unsigned mask, unsigned depth,
@@ -343,7 +354,10 @@ NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool 
                     for (unsigned j = 0; j < project.info.lamps; j++)
                         total += lamp_weight(lights + 7 * j, p, depth - 1);
             }
-            if (total > 0.f) gain *= power_mis(pdf, lamp_weight(l, p, depth - 1) / (total * area * jac));
+            if (total > 0.f) {
+                float conditional = lamp_weight(l, p, depth - 1) / (total * area * jac);
+                gain *= power_mis(pdf, light_density(conditional));
+            }
         }
         sum += project_clamp(throughput * xyz(l[4]) * (gain / area), clamp);
     }
@@ -629,7 +643,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     // destroy stratification of rare paths (e.g. Fresnel reflection
     // through a Transparent/Glass mix). Refresh after continuous draws.
     float branch = -1.f;
-    bool extended = info.planes > 3;
+    bool extended = !(info.features & PROJECT_SIMPLE_FILM) && info.planes > 3;
     if (extended) film[3].w += 1.f;
     for (unsigned step = 0; step < 512; ++step) {
         ProjectHit hit = nearest(o, d, start, end, mask);
@@ -642,7 +656,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                                   tp, cam[8][depth > 1 ? 1 : 0]);
         // Integrate only to the first visible surface or the far clip.
         // Transparent surfaces retain the medium and update throughput.
-        if (mask == 1 && in_volume) {
+        if (!(info.features & PROJECT_NO_GLOW) && mask == 1 && in_volume) {
             float span = fmaxf(0.f, (hit.inst == ~0u ? end : hit.t) - start);
             radiance += project_clamp(tp * v3(info.camera_glow) * span, cam[8][0]);
         }
@@ -658,13 +672,13 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         ProjectMesh m = project_mesh(hit.inst);
         SurfacePoint q = project_point(hit, o + d * hit.t, -d, m);
         Surface s = project_surface(hit, q, ray, depth, next1(rng), window);
-        if (mask == 1 && (m.flags & 16u)) in_volume = !q.back;
+        if (!(info.features & PROJECT_NO_GLOW) && mask == 1 && (m.flags & 16u)) in_volume = !q.back;
         bool provisional = false;
         if (mask == 1) {
             coverage -= avg3(tp) * sat(s.holdout);
             float3 opacity = clamp3(f3(1.f) - s.pass, 0, 1);
             float weight = avg3(tp * opacity);
-            if (guide) {
+            if (!(info.features & PROJECT_SIMPLE_FILM) && guide) {
                 float3 n = s.n;
                 guide[0] += f4(clamp3(s.base + s.diffuse, 0, 1) * weight, 0);
                 guide[1] += f4(f3(dot(n, v3(cam[2])), dot(n, v3(cam[3])), dot(n, v3(cam[1]))) * weight, 0);
@@ -696,7 +710,9 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             }
         }
         if (!is_zero(s.emission)) {
-            float weight = previous > 0.f ? power_mis(previous, mesh_competitor(hit, dot(q.ng, q.wi))) : 1.f;
+            float weight = previous > 0.f
+                               ? power_mis(previous, light_density(mesh_competitor(hit, dot(q.ng, q.wi))))
+                               : 1.f;
             radiance += project_clamp(tp * s.emission * weight, cam[8][depth > 1 ? 1 : 0]);
         }
         float pass = maxc(s.pass);
@@ -760,11 +776,23 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                                                                 cl.glass_eta, f3(1.f))
                                       : f3(1.f));
             }
-            if (s.scatter.w > 0.f && !scatter_surface(hit, s, q, cl, tp, rng)) break;
-            for (unsigned light = 0; light < 2; light++) {
+            if (!(info.features & PROJECT_NO_WALK) && s.scatter.w > 0.f && !scatter_surface(hit, s, q, cl, tp, rng))
+                break;
+            bool single = info.features & PROJECT_ONE_DRAW;
+            for (unsigned index = 0; index < (single ? 1u : 2u); ++index) {
+                unsigned light = single ? unsigned(!info.lamps) : index;
                 if (!(light ? info.emitters : info.lamps)) continue;
                 float4 u = next4(rng);
+                if (mixed_draw()) {
+                    light = unsigned(u.x >= .5f);
+                    u.x = 2.f * u.x - float(light);
+                    ++rng.group; // Keep subsequent BSDF dimensions aligned with two draws.
+                }
                 ProjectLight l = light ? draw_emitter(q.p, depth, u, window) : draw_lamp(q.p, depth, u);
+                if (mixed_draw()) {
+                    l.energy *= 2.f;
+                    l.pdf *= .5f;
+                }
                 if (is_zero(l.energy)) continue;
                 if (!(l.mask & 14u) || (s.translucent && !(l.mask & 8u))) continue;
                 float4 f = project_eval(cl, s, q.wi, l.dir);
@@ -792,10 +820,9 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                     float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
                     contribution *= visibility(org, l.dir, limit, depth, window);
                 }
-                // We stratify the analytic and mesh proposals, drawing both.
-                // Apply the clamp to each one's share of the original draw.
+                // Split the clamp only when both proposals are actually drawn.
                 float limit = cam[8][depth ? 1 : 0];
-                if (!depth && info.lamps && info.emitters && (info.flags & 64u)) limit *= .5f;
+                if (!single && !depth && info.lamps && info.emitters && (info.flags & 64u)) limit *= .5f;
                 radiance += project_clamp(contribution, limit);
             }
             if (depth >= unsigned(cam[6][0])) break;
