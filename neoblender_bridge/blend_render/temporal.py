@@ -245,6 +245,31 @@ def sample(dg, capture, reader, records, active, base, step):
         "light linking changed",
     )
     camera = reader.camera(cam, capture["camera"][5][:3])
+    sky_bytes = 0
+    if base["animated_world"]:
+        # Keep the original map intact. This step owns only the sampled
+        # radiance, never another copy of the geometry or texture atlas.
+        folder = reader.out / f"world-{step}"
+        folder.mkdir()
+        metadata = {}
+        color, size = project.radiance(
+            dg.scene_eval.world,
+            folder,
+            (
+                np.array(cam.matrix_world.normalized().to_3x3(), np.float32),
+                np.array(camera[4], np.float32),
+            ),
+            project.notes,
+            metadata,
+            cam.data.type == "ORTHO",
+        )
+        check(
+            size == capture["environment"]
+            and metadata.get("camera_environment") == capture["camera_environment"],
+            "animated environment layout",
+        )
+        camera[5][:3] = color
+        sky_bytes = sum(f.stat().st_size for f in folder.iterdir())
     lights = reader.lamps
     lights.clear()
     project.ranges.clear()
@@ -332,6 +357,7 @@ def sample(dg, capture, reader, records, active, base, step):
     ranges = project.ranges if any(r[1] for r in project.ranges) else []
     delta = {
         "camera": camera,
+        "world_map": bool(sky_bytes),
         "lamps": lights,
         "lamp_ranges": ranges,
         "placements": changed.tolist(),
@@ -340,7 +366,7 @@ def sample(dg, capture, reader, records, active, base, step):
     }
     packet = json.dumps(delta, allow_nan=False)
     (reader.out / f"step-{step}.json").write_text(packet)
-    return path.stat().st_size + len(packet)
+    return path.stat().st_size + len(packet) + sky_bytes
 
 
 def capture_shutter(engine, dg, scene, reader):
@@ -356,12 +382,24 @@ def capture_shutter(engine, dg, scene, reader):
         check(not project.post.get("stroke_geometry"), "view-dependent strokes")
         check(not (fragments.textures or fragments.pending), "UV field baking")
         check(not scene["stats"]["strands"], "hair")
-        check(not animated_shader(dg.scene_eval.world, world=True), "animated world")
+        world_changes = animated_shader(dg.scene_eval.world, world=True)
+        if world_changes:
+            check(project.world_medium is None, "animated world medium")
+            pixels = sum(
+                size[0] * size[1]
+                for size in (scene["environment"], scene["camera_environment"])
+                if size
+            )
+            check(
+                pixels * 12 * (len(steps) - 1) <= 256 << 20,
+                "animated environment budget",
+            )
         records, active = bindings(dg, scene, reader)
         reader.geom.flush()
         reader.transforms.flush()
         base = {
             "camera": summary["camera"],
+            "animated_world": world_changes,
             "clip": dg.scene_eval.camera.data.clip_end,
             "world_medium": project.world_medium.name_full
             if project.world_medium

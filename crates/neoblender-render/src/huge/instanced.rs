@@ -1116,8 +1116,13 @@ fn render_inner<'scope>(
     } else {
         debug
     };
-    let world = world::append(dir, spec.environment, spec.environment_bsdf_only, &mut shading)?;
-    let visible_world = world::camera(dir, spec.camera_environment, &mut shading)?;
+    let sampled_world = change
+        .as_ref()
+        .filter(|v| v.world_map)
+        .map(|_| dir.join(format!("world-{step}")));
+    let sky = sampled_world.as_deref().unwrap_or(dir);
+    let world = world::append(sky, spec.environment, spec.environment_bsdf_only, &mut shading)?;
+    let visible_world = world::camera(sky, spec.camera_environment, &mut shading)?;
     let c = &spec.stats;
     if spec.basis != "catmull_rom"
         || w == 0
