@@ -27,8 +27,25 @@ def animated(owner):
     )
 
 
-def animated_shader(owner, *, world=False, mirrored=None):
-    if animated(owner):
+def has_channels(owner):
+    """Blender can keep an active action and slot after its last curve is removed."""
+    anim = getattr(owner, "animation_data", None)
+    if not anim:
+        return False
+    if anim.drivers or anim.nla_tracks:
+        return True
+    if not anim.action:
+        return False
+    # Keep every non-empty channel, including sampled data and modifiers.
+    return any(
+        not hasattr(strip, "channelbags") or any(bag.fcurves for bag in strip.channelbags)
+        for layer in anim.action.layers for strip in layer.strips
+    )
+
+
+def animated_shader(owner, *, world=False, mirrored=None, coordinates=None):
+    changes = has_channels if coordinates is not None else animated
+    if changes(owner):
         return True
     pending = [getattr(owner, "node_tree", None)]
     seen = set()
@@ -37,7 +54,7 @@ def animated_shader(owner, *, world=False, mirrored=None):
         if not tree or tree in seen:
             continue
         seen.add(tree)
-        if animated(tree) and tree != mirrored:
+        if changes(tree) and tree != mirrored:
             return True
         for node in tree.nodes:
             if node.type == "INPUT_SCENE_TIME":
@@ -64,7 +81,11 @@ def animated_shader(owner, *, world=False, mirrored=None):
             }:
                 return True
             if node.type == "TEX_COORD" and node.object:
-                return True
+                if coordinates is None:
+                    return True
+                # Object coordinates use the evaluated matrix, including
+                # constraints and parents. Never keep the evaluated object.
+                coordinates.append((node.object.name_full, tuple(map(tuple, node.object.matrix_world))))
     return False
 
 
@@ -322,6 +343,39 @@ def bindings(dg, capture, reader):
     return records, active, hair
 
 
+def instance_choices(records, capture):
+    """Index only unambiguous, single-slot geometry from this capture.
+
+    Geometry nodes may pick a different prototype per instance at each time.
+    Deformation and topology are still checked once per live source. Never
+    transfer a binding across objects or with per-placement attributes.
+    """
+    found = {}
+    for (owner, slots, seed), ids, partition in records:
+        if seed is None or len(ids) != 1 or not partition:
+            continue
+        asset = capture["assets"][ids[0]]
+        material = capture["materials"][asset["mat"]]
+        choice = None if material.get("instance_fields") else (ids, partition)
+        if found.setdefault((owner, slots), choice) != choice:
+            found[owner, slots] = None
+    return found
+
+
+def choose_instance(choices, expected, current, ids, capture):
+    owner, slots, seed = expected
+    if owner != current[0] or seed is None or current[2] is None:
+        return None
+    old = choices.get((owner, slots))
+    new = choices.get(current[:2])
+    if not old or not new or old[0] != ids:
+        return None
+    assets = capture["assets"]
+    if assets[ids[0]]["count"] != assets[new[0][0]]["count"]:
+        return None
+    return new
+
+
 def first_source(sources, key, source, label):
     """A mesh shared at capture must still have one shape at this time."""
     if key in sources:
@@ -329,6 +383,29 @@ def first_source(sources, key, source, label):
         return False
     sources[key] = source
     return True
+
+
+def pose_block(instances):
+    """Blender's RNA matrix storage is column-major, including translation."""
+    count = len(instances)
+    if count > 2_000_000:
+        return None
+    block = np.empty((count, 4, 4), dtype=np.float32)
+    instances.foreach_get("matrix_world", block.ravel())
+    return block[:, :, :3]
+
+
+def same_copy(repeat, record, instance):
+    """A same-owner object can still switch prototypes or disappear."""
+    ids, binding, original, data = repeat
+    wanted, ordered, _ = record
+    if (ordered is not ids or wanted[2] is None or wanted[:2] != binding
+            or not instance.is_instance or not instance.show_self
+            or instance.random_id != wanted[2]):
+        return False
+    obj = instance.object
+    return (obj.original.as_pointer() == original and obj.data is not None
+            and obj.data.as_pointer() == data)
 
 
 def sample(dg, capture, reader, records, active, base, step):
@@ -343,7 +420,13 @@ def sample(dg, capture, reader, records, active, base, step):
     )
     camera = reader.camera(cam, capture["camera"][5][:3])
     sky_bytes = 0
-    if base["animated_world"]:
+    refresh = base["animated_world"]
+    if base["world_coordinates"]:
+        current = []
+        refresh = animated_shader(dg.scene_eval.world, world=True, coordinates=current) or (
+            current != base["world_coordinates"]
+        )
+    if refresh:
         # Keep the original map intact. This step owns only the sampled
         # radiance, never another copy of the geometry or texture atlas.
         folder = reader.out / f"world-{step}"
@@ -374,10 +457,23 @@ def sample(dg, capture, reader, records, active, base, step):
     shapes = {}
     sources = {}
     animated_materials = {}
+    selections = []
     index = 0
     strand = 0
     project.initial_domain = None
-    for instance in dg.object_instances:
+    matrices = pose_block(dg.object_instances) if base["bulk"] else None
+    bindings_by_source = {}
+    # A run of identical one-slot meshes shares the already checked owner,
+    # evaluated geometry and slot list. Check the random id for *each* copy.
+    # Retain only integers, never objects borrowed from the iterator.
+    repeat = None
+    for ordinal, instance in enumerate(dg.object_instances):
+        if repeat and index < len(records):
+            if same_copy(repeat, records[index], instance):
+                placements.append(ordinal)
+                index += 1
+                continue
+            repeat = None
         if capture["stats"]["strands"]:
             for key in strand_keys(instance, reader):
                 check(strand < len(base["hair"]) and key == base["hair"][strand],
@@ -396,20 +492,31 @@ def sample(dg, capture, reader, records, active, base, step):
         expected, ids, partition = records[index]
         index += 1
         label = expected[0]
-        check(
-            identity(instance) == expected,
-            f"{label}: geometry or material order changed",
-        )
+        # The writer keys prototypes by original object and evaluated
+        # mesh. A run of repeated copies only needs one material and
+        # topology check per source, scoped to this depsgraph time.
+        key = (obj.original.as_pointer(), obj.data.as_pointer())
+        info = bindings_by_source.get(key)
+        if info is None:
+            owner, slots, _ = identity(instance)
+            info = owner, slots, len(obj.data.loop_triangles)
+            bindings_by_source[key] = info
+        current = (info[0], info[1], instance.random_id if instance.is_instance else None)
+        if current != expected:
+            choice = choose_instance(base["choices"], expected, current, ids, capture)
+            check(choice, f"{label}: geometry or material order changed")
+            ids, partition = choice
+            selections.append((len(placements), ids[0], project.random_id(instance)))
         if not ids:
-            check(not len(obj.data.loop_triangles), f"{label}: new geometry")
+            check(not info[2], f"{label}: new geometry")
             continue
-        check(
-            len(obj.data.loop_triangles)
-            == sum(capture["assets"][i]["count"] for i in ids),
-            f"{label}: topology changed",
-        )
-        transform = project.transform(instance)
-        if project.domains:
+        count = (capture["assets"][ids[0]]["count"] if len(ids) == 1
+                 else sum(capture["assets"][i]["count"] for i in ids))
+        check(info[2] == count, f"{label}: topology changed")
+        domain = bool(project.domains) and (ids[0] in project.domains or len(ids) > 1)
+        if matrices is None or domain:
+            transform = project.transform(instance)
+        if domain:
             for offset, i in enumerate(ids):
                 if i in project.domains:
                     # The synthetic world box follows the sampled camera.
@@ -424,10 +531,20 @@ def sample(dg, capture, reader, records, active, base, step):
                         transform = cam.matrix_world.to_euler().to_matrix().to_4x4()
                         transform.translation = cam.matrix_world.translation
                     project.place_domain(i, len(placements) + offset, obj, transform)
-        matrix = np.array(transform, dtype=np.float32)[:3].T
-        placements.extend([matrix] * len(ids))
+        if matrices is None:
+            matrix = np.array(transform, dtype=np.float32)[:3].T
+            placements.extend([matrix] * len(ids))
+        else:
+            if domain:
+                matrices[ordinal] = np.asarray(transform, np.float32)[:3].T
+            if len(ids) == 1:
+                placements.append(ordinal)
+                if not domain and not active and current == expected:
+                    repeat = ids, current[:2], key[0], key[1]
+            else:
+                placements.extend([ordinal] * len(ids))
         # Pointers belong only to the current frame_set result.
-        if partition and first_source(sources, ids[0], obj.data.as_pointer(), label):
+        if partition and first_source(sources, ids[0], key[1], label):
             for i, corners in deformed(obj, capture, ids, partition, reader.data):
                 start = capture["assets"][i]["base"]
                 if not np.array_equal(
@@ -453,6 +570,8 @@ def sample(dg, capture, reader, records, active, base, step):
         placements.append(base["transforms"][0].reshape(4, 3))
     check(index == len(records) and strand == len(base["hair"]), "animated visibility")
     check(len(reader.images) == base["images"], "animated image atlas")
+    if matrices is not None:
+        placements = matrices[placements]
     transforms = np.asarray(placements, dtype="<f4").reshape(-1, 12)
     changed = np.flatnonzero(np.any(transforms != base["transforms"], axis=1))
     path = reader.out / f"step-{step}.bin"
@@ -470,6 +589,8 @@ def sample(dg, capture, reader, records, active, base, step):
         "meshes": list(shapes),
         "materials": animated_materials,
     }
+    if selections:
+        delta["selections"] = selections
     packet = json.dumps(delta, allow_nan=False)
     (reader.out / f"step-{step}.json").write_text(packet)
     return path.stat().st_size + len(packet) + sky_bytes
@@ -504,10 +625,11 @@ def capture_shutter(engine, dg, scene, reader):
         check(not project.post.get("stroke_geometry"), "view-dependent strokes")
         check(not (fragments.textures or fragments.pending), "UV field baking")
         check(frames or not scene["stats"]["strands"], "hair")
+        coordinates = [] if frames else None
         world_changes = not project.mirrored_volume and animated_shader(
-            dg.scene_eval.world, world=True
+            dg.scene_eval.world, world=True, coordinates=coordinates
         )
-        if world_changes:
+        if world_changes or coordinates:
             check(project.world_medium is None, "animated world medium")
             pixels = sum(
                 size[0] * size[1]
@@ -527,8 +649,13 @@ def capture_shutter(engine, dg, scene, reader):
         reader.transforms.flush()
         base = {
             "hair": strands,
+            "bulk": bool(frames and len(records) >= 1024 and not (strands or project.fixed)),
+            "choices": instance_choices(records, scene)
+            if frames and not (strands or active or project.domains)
+            else {},
             "camera": summary["camera"],
             "animated_world": world_changes,
+            "world_coordinates": None if world_changes else coordinates,
             "clip": dg.scene_eval.camera.data.clip_end,
             "world_medium": project.world_medium.name_full
             if project.world_medium

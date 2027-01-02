@@ -1202,8 +1202,29 @@ fn render_inner<'scope>(
         .filter(|v| v.world_map)
         .map(|_| dir.join(format!("world-{step}")));
     let sky = sampled_world.as_deref().unwrap_or(dir);
-    let world = world::append(sky, spec.environment, spec.environment_bsdf_only, &mut shading)?;
-    let visible_world = world::camera(sky, spec.camera_environment, &mut shading)?;
+    // The sequence advances within one immutable folder. Dynamic skies
+    // have their own step files and must never replace the base map.
+    let keep_world = shared
+        && !live
+        && !profile
+        && !edited
+        && spec.environment.is_some()
+        && sampled_world.is_none()
+        && (sequence || dir.join("sequence-ready").is_file());
+    let prefix = shading.len();
+    let previous_world = exposure
+        .as_deref_mut()
+        .and_then(|film| film.environment.take())
+        .filter(|prior| keep_world && change.is_some() && prior.matches(&shading));
+    let world_reused = previous_world.is_some();
+    let (world, visible_world, world_buffer) = if let Some(prior) = previous_world {
+        shading = prior.table;
+        (prior.light, prior.camera, prior.uploaded)
+    } else {
+        let light = world::append(sky, spec.environment, spec.environment_bsdf_only, &mut shading)?;
+        (light, world::camera(sky, spec.camera_environment, &mut shading)?, None)
+    };
+    let sky_end = shading.len();
     let c = &spec.stats;
     if spec.basis != "catmull_rom"
         || w == 0
@@ -1801,7 +1822,10 @@ fn render_inner<'scope>(
     let indices = buf_with(d, &index).ok_or("curve indices")?;
     drop(index);
     let meta_buffer = buf_with(d, &meta).ok_or("meta")?;
-    let mut tables = buf_with(d, &shading).ok_or("BSDF tables")?;
+    let mut tables = world_buffer
+        .filter(|_| shading.len() == sky_end)
+        .or_else(|| buf_with(d, &shading))
+        .ok_or("BSDF tables")?;
     let net: Vec<u32> = crate::sampler::SOBOL_BYTES
         .iter()
         .flatten()
@@ -3602,7 +3626,7 @@ fn render_inner<'scope>(
     report["cycles_directional"] = json!(!reference);
     if sequence || (shared && dir.join("sequence-ready").is_file()) {
         report["sequence"] = json!({
-            "step": step, "programs_reused":programs_reused,
+            "step": step, "programs_reused":programs_reused, "environment_reused":world_reused,
             "blas_reused":reused_blas, "blas_total":meshes.shapes.len()
         });
     }
@@ -3624,6 +3648,17 @@ fn render_inner<'scope>(
             }
             if let Some(assets) = source_assets {
                 spec.assets = assets;
+            }
+            if keep_world {
+                let uploaded = (shading.len() == sky_end).then_some(tables);
+                shading.truncate(sky_end);
+                film.environment = Some(exposure::Environment {
+                    start: prefix,
+                    light: world,
+                    camera: visible_world,
+                    table: shading,
+                    uploaded,
+                });
             }
             film.capture = Some((dir.to_owned(), spec));
             film.step += 1;

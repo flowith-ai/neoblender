@@ -17,10 +17,28 @@ pub struct Exposure {
     pub(super) capture: Option<(std::path::PathBuf, Spec)>,
     pub(super) step: usize,
     pub(super) programs: Option<Prepared>,
+    pub(super) environment: Option<Environment>,
     pub(super) geometry: Option<(bool, Vec<As>)>,
     pub(super) textures: Option<(Vec<NodeTexture>, Vec<Obj<dyn MTLTexture>>)>,
     pub(super) pipelines: Option<(String, Vec<&'static str>, archive::Pipes)>,
     buffers: std::collections::BTreeMap<&'static str, Buffer>,
+}
+
+/// One captured environment per exposure. The table prefix contains BSDF
+/// data and optional lamp maps. Never carry mesh light or walk tables
+/// across poses. The GPU buffer is reusable only without such a suffix.
+pub(super) struct Environment {
+    pub(super) start: usize,
+    pub(super) light: [f32; 4],
+    pub(super) camera: Option<[f32; 4]>,
+    pub(super) table: Vec<f32>,
+    pub(super) uploaded: Option<Buffer>,
+}
+
+impl Environment {
+    pub(super) fn matches(&self, prefix: &[f32]) -> bool {
+        self.start == prefix.len() && self.table.iter().zip(prefix).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
 }
 
 /// Immutable within one capture until a patch changes a material.
@@ -55,6 +73,8 @@ pub(super) struct Step {
     lamps: Vec<[[f32; 4]; 6]>,
     lamp_ranges: Vec<[f32; 4]>,
     placements: Vec<u32>,
+    #[serde(default)]
+    selections: Vec<(u32, u32, f32)>,
     pub(super) meshes: Vec<usize>,
     materials: std::collections::BTreeMap<String, Value>,
     #[serde(skip)]
@@ -116,6 +136,16 @@ impl Step {
             input.read_exact(dst).map_err(|e| e.to_string())?;
             validate_positions(dst)?;
         }
+        // A slot can select a different captured mesh while sharing its
+        // immutable vertices and BLAS. Preserve the visibility and owner.
+        // Each frame starts with a private copy of the original instances.
+        for &(slot, asset, random) in &self.selections {
+            if slot >= spec.stats.placements || !(0.0..=1.0).contains(&random) {
+                return Err("invalid sequence instance".into());
+            }
+            let record = region(instances, slot, 1, 64)?;
+            select_instance(record, &spec.assets, asset, random)?;
+        }
         for &index in &self.meshes {
             let asset = spec.assets.get(index).ok_or("shutter mesh out of range")?;
             let count = asset.count.checked_mul(3).ok_or("shutter triangle count")?;
@@ -131,6 +161,18 @@ impl Step {
         }
         Ok(())
     }
+}
+
+fn select_instance(record: &mut [u8], assets: &[Shape], asset: u32, random: f32) -> Result<()> {
+    let source = f32::from_le_bytes(record[48..52].try_into().unwrap());
+    let before = assets.get(source as usize).ok_or("unknown instance source")?;
+    let after = assets.get(asset as usize).ok_or("unknown instance prototype")?;
+    if before.stride != 0 || after.stride != 0 || before.count != after.count {
+        return Err("incompatible sequence instance".into());
+    }
+    record[48..52].copy_from_slice(&(asset as f32).to_le_bytes());
+    record[56..60].copy_from_slice(&random.to_le_bytes());
+    Ok(())
 }
 
 impl Exposure {
@@ -296,6 +338,44 @@ impl Exposure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prototype_switch_keeps_placement_masks_pose_and_owner() {
+        let shape = |count| Shape {
+            base: 0,
+            count,
+            stride: 0,
+            channel: 0,
+            mat: 0,
+            shadow_terminator_geometry_offset: 0.1,
+        };
+        let assets = [shape(12), shape(12), shape(15)];
+        let mut record = [9; 64];
+        record[48..52].copy_from_slice(&0f32.to_le_bytes());
+        select_instance(&mut record, &assets, 1, 0.625).unwrap();
+        assert_eq!(&record[48..52], &1f32.to_le_bytes());
+        assert_eq!(&record[56..60], &0.625f32.to_le_bytes());
+        assert_eq!(&record[..48], &[9; 48]);
+        assert_eq!(&record[52..56], &[9; 4]);
+        assert_eq!(&record[60..], &[9; 4]);
+        assert!(select_instance(&mut record, &assets, 2, 0.).is_err());
+        assert!(select_instance(&mut record, &assets, 3, 0.).is_err());
+    }
+
+    #[test]
+    fn captured_world_requires_the_exact_prefix_including_lamp_bits() {
+        let sky = super::Environment {
+            start: 2,
+            light: [0.; 4],
+            camera: None,
+            table: vec![1., -0., 9.],
+            uploaded: None,
+        };
+        assert!(sky.matches(&[1., -0.]));
+        assert!(!sky.matches(&[1., 0.]));
+        assert!(!sky.matches(&[1.]));
+        assert!(!sky.matches(&[1., -0., 9.]));
+    }
 
     #[test]
     fn shutter_reuses_only_unchanged_programs_and_still_validates_bindings() {
