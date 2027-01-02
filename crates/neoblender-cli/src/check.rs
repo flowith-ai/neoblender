@@ -49,7 +49,7 @@ fn load_input(path: &str, units: Option<Units>) -> Result<(Scene, Vec<Expectatio
             s
         }
         "json" => {
-            let bytes = std::fs::read(p).map_err(|e| format!("read {path}: {e}"))?;
+            let bytes = std::fs::read(p).map_err(|e| crate::read_error(p, e))?;
             serde_json::from_slice(&bytes).map_err(|e| format!("{path} is not a NeoBlender scene .json: {e}"))?
         }
         _ => {
@@ -60,7 +60,7 @@ fn load_input(path: &str, units: Option<Units>) -> Result<(Scene, Vec<Expectatio
                     .map_err(|e| format!("read stdin: {e}"))?;
                 s
             } else {
-                std::fs::read_to_string(p).map_err(|e| format!("read {path}: {e}"))?
+                std::fs::read_to_string(p).map_err(|e| crate::read_error(p, e))?
             };
             let mut session = SceneSession::new();
             session.eval_script(&src, true).map_err(|e| format!("DSL: {e}"))?;

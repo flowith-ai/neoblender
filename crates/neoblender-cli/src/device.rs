@@ -215,7 +215,7 @@ pub(crate) fn profiles(user: Option<&Path>) -> Result<Vec<(DeviceProfile, String
         add(parse_profiles(text, "shipped")?, "shipped");
     }
     if let Some(p) = user {
-        let text = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        let text = std::fs::read_to_string(p).map_err(|e| crate::read_error(p, e))?;
         let source = p.display().to_string();
         add(parse_profiles(&text, &source)?, &source);
     }
@@ -238,7 +238,7 @@ pub(crate) fn select(id: Option<&str>, user: Option<&Path>) -> Result<(DevicePro
         }
         None => {
             let user = user.ok_or("missing argument: --device web|mobile|pc")?;
-            let text = std::fs::read_to_string(user).map_err(|e| format!("read {}: {e}", user.display()))?;
+            let text = std::fs::read_to_string(user).map_err(|e| crate::read_error(user, e))?;
             match parse_profiles(&text, &user.display().to_string())?.as_slice() {
                 [one] => Ok((one.clone(), user.display().to_string())),
                 many => Err(format!(
@@ -490,7 +490,7 @@ pub(crate) fn scene_facts(scene: &neoblender_ir::Scene) -> Result<(GltfFacts, u6
 /// Facts and size of a `.glb` / `.gltf` file (`.gltf`: the JSON file only; external buffers and images not counted
 /// in the size).
 pub(crate) fn file_facts(path: &Path) -> Result<(GltfFacts, u64), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| crate::read_error(path, e))?;
     let dir = path
         .parent()
         .map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d });

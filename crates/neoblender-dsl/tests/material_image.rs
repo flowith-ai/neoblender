@@ -9,7 +9,7 @@ fn svg(dir: &std::path::Path, name: &str) -> String {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="#000"/><rect x="100" width="100" height="50" fill="#fff"/><text x="10" y="80" font-size="30" fill="#f80">10:09</text></svg>"##,
     )
     .unwrap();
-    p.to_string_lossy().into_owned()
+    p.to_string_lossy().replace('\\', "/")
 }
 
 fn eval(src: &str) -> SceneSession {

@@ -16,6 +16,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  windows-core:
+    name: Core tests & CLI (Windows x86_64, CPU)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Prepare Python and FFmpeg for CLI tests
+        shell: pwsh
+        run: |
+          "NEOBLENDER_PYTHON=$((Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source)" >> $env:GITHUB_ENV
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          ffmpeg -version
+      - name: Test the native workspace and CLI without CUDA or a Blender installation
+        run: cargo test --locked --workspace --exclude neoblender-bridge --exclude neoblender-wasm --no-fail-fast
+
   windows-bridge:
     if: github.event_name == 'workflow_dispatch' && inputs.windows_bridge_base != ''
     name: Windows Blender bridge (base and current)
