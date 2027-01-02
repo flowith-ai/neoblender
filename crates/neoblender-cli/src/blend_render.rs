@@ -89,6 +89,9 @@ fn render(_: &Path, _: Value) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
+mod interrupt;
+
+#[cfg(target_os = "macos")]
 use metal::render;
 
 #[cfg(target_os = "macos")]
@@ -152,6 +155,7 @@ mod metal {
                 let dir = parent.join(format!(".neoblender-{}-{n}", std::process::id()));
                 match fs::DirBuilder::new().mode(0o700).create(&dir) {
                     Ok(()) => {
+                        interrupt::created(&dir)?;
                         let scratch = Self(dir, None);
                         for (file, source) in MODULES {
                             fs::write(scratch.0.join(Path::new(file).file_name().unwrap()), source)?;
@@ -197,12 +201,16 @@ mod metal {
 
         fn blender(&self, script: &str, job: &Value) -> Result<(), String> {
             let mut cmd = self.command(script, job);
-            let result = cmd.output().map_err(|e| {
-                format!(
-                    "could not start Blender {:?}: {e}. Set NEOBLENDER_BLENDER to Blender 5.3",
-                    cmd.get_program()
-                )
-            })?;
+            use std::process::Stdio;
+            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let result = interrupt::spawn(&self.0, &mut cmd)
+                .and_then(std::process::Child::wait_with_output)
+                .map_err(|e| {
+                    format!(
+                        "could not start Blender {:?}: {e}. Set NEOBLENDER_BLENDER to Blender 5.3",
+                        cmd.get_program()
+                    )
+                })?;
             self.check(script, result)
         }
 
@@ -229,12 +237,11 @@ mod metal {
         fn start_reader(&mut self, script: &str, args: &Value) -> Result<(), String> {
             use std::process::Stdio;
             let log = fs::File::create(self.0.join("reader.log")).map_err(|e| e.to_string())?;
-            let child = self
-                .command(script, args)
-                .stdin(Stdio::piped())
+            let mut cmd = self.command(script, args);
+            cmd.stdin(Stdio::piped())
                 .stdout(log.try_clone().map_err(|e| e.to_string())?)
-                .stderr(log)
-                .spawn()
+                .stderr(log);
+            let child = interrupt::spawn(&self.0, &mut cmd)
                 .map_err(|e| format!("could not start Blender: {e}. Set NEOBLENDER_BLENDER to Blender 5.3"))?;
             self.1 = Some(child);
             Ok(())
@@ -295,13 +302,9 @@ mod metal {
             let mut preload = job.clone();
             preload["layer_paths"] = json!({});
             preload["wait_for_film"] = json!(true);
-            self.1 = self
-                .command("finish.py", &preload)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .ok();
+            let mut cmd = self.command("finish.py", &preload);
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            self.1 = interrupt::spawn(&self.0, &mut cmd).ok();
         }
 
         fn finish(&mut self, job: &Value) -> Result<(), String> {
@@ -345,7 +348,7 @@ mod metal {
                 // and draining both logs before removing the scratch folder.
                 let _ = child.wait_with_output();
             }
-            if let Err(e) = fs::remove_dir_all(&self.0) {
+            if let Err(e) = interrupt::remove(&self.0) {
                 eprintln!("could not remove scratch directory {}: {e}", self.0.display());
             }
         }
@@ -577,6 +580,7 @@ mod metal {
     }
 
     pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+        let _interrupt = interrupt::watch().map_err(|e| e.to_string())?;
         let original = job.clone();
         let (mut scratch, mut details, mut warnings) = trace_layer(output, &mut job)?;
         // Hold all completed films until the compositor has consumed them.

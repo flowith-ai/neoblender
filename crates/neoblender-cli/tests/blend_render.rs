@@ -69,6 +69,49 @@ fn never_replace_an_existing_output() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn interrupted_render_removes_only_its_own_scratch_and_reader() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("nb-interrupt-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let sentinel = dir.join(".neoblender-unrelated");
+    fs::create_dir(&sentinel).unwrap();
+    fs::write(sentinel.join("keep"), "safe").unwrap();
+    fs::write(dir.join("input.blend"), b"test").unwrap();
+    let reader = dir.join("reader");
+    fs::write(&reader, "#!/bin/sh\necho $$ > ../pid\nexec /bin/sleep 12\n").unwrap();
+    fs::set_permissions(&reader, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_neoblender"))
+        .args(["render", "input.blend", "--out", "out.png"])
+        .current_dir(&dir)
+        .env("NEOBLENDER_DAEMON", "0")
+        .env("NEOBLENDER_BLENDER", &reader)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(dir.join("pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            break pid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // SAFETY: signal only the spawned CLI. The reader must be reaped by it.
+    assert_eq!(unsafe { libc::kill(cmd.id() as i32, libc::SIGINT) }, 0);
+    assert_eq!(cmd.wait().unwrap().code(), Some(130));
+    // SAFETY: signal zero probes existence without delivering a signal.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    assert!(!dir.join("out.png").exists());
+    assert_eq!(fs::read_to_string(sentinel.join("keep")).unwrap(), "safe");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 #[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
 fn evaluated_geometry_and_camera_roll() {
     let dir = fixture("camera");
