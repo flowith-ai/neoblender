@@ -1724,7 +1724,9 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
         // A mapped normal can point below the surface yet already reflect
         // above it. Tilting that normal to face the eye creates a spurious
         // grazing highlight on an otherwise invisible microfacet lobe.
-        if (!is_zero(NODE_RGB(2)) && dot(n, wi) < 0.f &&
+        // Only a direct Normal Map supplies this authored orientation.
+        // A normal derived from height retains the geometric correction.
+        if (leaf[0].w > 0.f && !is_zero(NODE_RGB(2)) && dot(n, wi) < 0.f &&
             dot(q.ng, 2.f * dot(n, wi) * n - wi) >= min(0.9f * dot(q.ng, wi), 0.01f))
             sn = n;
 #endif
