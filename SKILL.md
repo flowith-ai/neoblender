@@ -7,6 +7,40 @@ description: Ultra-fast, token-efficient headless 3D modeling, animation, and PB
 
 Prefer the compact DSL. Trusted `import bpy` scripts: `neoblender bpy script.py --out scene.glb` (`--native-only` / `--blender-only`). The DSL compiles to watertight meshes, FK/IK animation, previews, path-traced renders, `.glb`/`.usda`/`.3mf`/`.stl`/`.obj` and native `.blend`.
 
+## Animation starts with a full preview
+
+Run `neoblender preview shot.nb` after the first motion edit. Native scene JSON
+works too. FFmpeg must be on PATH. Match the delivery aspect, e.g.
+
+```bash
+neoblender preview shot.json --aspect 4:5 --subject ball --allow-contact 'row1.*:row1.*' --json
+neoblender preview shot.json --aspect 4:5 --accurate --subject ball --out light.mp4
+```
+
+Watch the MP4, inspect the timed PNG and read the frame ranges in
+`*.checks.json` before paying for a full render. The default outputs are
+`shot.fast.mp4`, `shot.fast.sheet.png`, `shot.fast.checks.json` (or
+`shot.accurate.*`). With MCP, first build the scene with `nb_eval`.
+Call `nb_render` with `mode: "preview"` for paths, checks and an inline sheet.
+Set `accurate: true`, `subject: "ball"`, `allow_contact: ["row1.*:row1.*"]`
+and `width` / `height` as needed.
+
+- The fast and accurate modes path trace every frame at 8 and 16 samples with
+  denoising, fixed sample positions and no shutter blur. The long edge is 300 or
+  480 px, default aspect 16:9. To override, pass both `-W` and `-H` (even, 8–1024).
+  Use the second pass to judge lighting, glass and focus. CPU fallback can be slow.
+- Inspect ranked `issues` first. Read `pairs` for intervals, peak depth and world-space
+  moves. Opening fits are folded into `assemblies`. Check `subjects` for automatic
+  handoffs as aim or focus changes. Pin a subject and its children with `--subject ID`.
+  Repeat `--allow-contact A:B` for intentional contacts. Restrict wildcards to one
+  row or assembly so collisions with other groups remain visible.
+- These are review hints. Mesh probes can miss thin or between-frame intersections.
+  Visibility uses rays through the subject, and focus estimates blur at visible hits.
+  Smooth cuts, fast highlights and intentional exits may trigger warnings.
+  See [animation checks and reuse](docs/ANIMATION_PREVIEW.md).
+- Keep the same input path during edits. Unchanged evaluated poses reuse complete
+  frames. Changing a global lens can affect every frame. Use `--no-cache` for a fresh run.
+
 ## Finished product picture in three calls: `shot(...)`
 
 For product, packshot, hero and cinematic stills write only the model and one `shot` line; do not
@@ -134,6 +168,7 @@ cam("hero", frame="all", angle=(38,25), fill=0.8)
 timeline(fps=12, frames=12)
 turntable(part, 0..12, deg=180)
 NB
+neoblender preview out/quick.nb --aspect 4:3
 neoblender eval out/quick.nb --lint --json --out out/model.glb --render out/preview.png --view cam -W 320 -H 240
 neoblender eval out/quick.nb --json --pathtrace out/render.png -W 320 -H 240 -s 4
 neoblender eval out/quick.nb --json --mp4 out/animation.mp4 --mp4-pathtrace -W 320 -H 240 -s 4
