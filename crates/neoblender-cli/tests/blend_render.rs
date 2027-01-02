@@ -615,6 +615,7 @@ fn linked_image_and_library_changes_invalidate_completed_exports() {
     let red = render("first.png", "stored");
     assert_eq!(red, render("again.png", "hit"));
     let vary = |samples: &str, seed: &str, disabled: bool| {
+        let out = format!("vary-{samples}-{seed}-{disabled}.png");
         let mut args = vec![
             "scene.blend",
             "--height",
@@ -624,7 +625,7 @@ fn linked_image_and_library_changes_invalidate_completed_exports() {
             "--seed",
             seed,
             "--out",
-            "vary.png",
+            &out,
         ];
         if disabled {
             args.push("--no-export-cache");
@@ -637,7 +638,7 @@ fn linked_image_and_library_changes_invalidate_completed_exports() {
         if samples != "2" {
             assert_eq!(details["export_cache"]["post_reused"], false);
         }
-        fs::read(dir.join("vary.png")).unwrap()
+        fs::read(dir.join(&out)).unwrap()
     };
     for (samples, seed) in [("2", "42"), ("8", "17431"), ("8", "42")] {
         assert_eq!(vary(samples, seed, false), vary(samples, seed, true));
