@@ -14,6 +14,19 @@ pub(super) fn project_paths(wave: bool, shadow_vm: bool, dense: bool) -> u32 {
     }
 }
 
+/// Long curve waves are split by hard fences. Charging the sum of
+/// every submitted command to a single launch makes the next strip
+/// unnecessarily narrow. Allow at most three command budgets per band
+/// and always charge the slowest command in full. Keep full accounting
+/// on incomplete measurements and under device pressure.
+pub(super) fn fenced_cost(total: f64, peak: f64) -> f64 {
+    if peak.is_finite() && peak > 0. && peak <= total && total.is_finite() {
+        peak.max(total / 3.)
+    } else {
+        total
+    }
+}
+
 /// Count active lanes per scanline after the convergence filter. The
 /// CPU may inspect the shared mask only at a complete sample-group fence.
 pub(super) fn active_widths(width: u32, counts: &[u32]) -> Vec<u32> {
@@ -61,6 +74,17 @@ mod tests {
         assert_eq!(project_paths(true, true, false), 8192);
         assert_eq!(project_paths(true, false, true), 16384);
         assert_eq!(project_paths(true, false, false), 32768);
+    }
+
+    #[test]
+    fn measured_wave_cost_never_hides_a_slow_command() {
+        assert_eq!(fenced_cost(90., 22.), 30.);
+        assert_eq!(fenced_cost(90., 64.), 64.);
+        assert_eq!(fenced_cost(150., 112.), 112.);
+        for bad in [0., -1., f64::NAN, f64::INFINITY, 91.] {
+            assert_eq!(fenced_cost(90., bad), 90.);
+        }
+        assert!(fenced_cost(f64::NAN, 32.).is_nan());
     }
 
     #[test]

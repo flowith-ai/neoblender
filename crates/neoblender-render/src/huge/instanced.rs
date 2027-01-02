@@ -1886,6 +1886,12 @@ fn render_inner<'scope>(
         None
     };
     let stages = wave_stages(wave && !optical_tree, shadows.scattering, depth as usize);
+    let split = std::env::var_os("NB_INSTANCED_TIMESTAMPS").is_some();
+    // Only a long, fixed-sample surface wave with at least three
+    // separately fenced pairs of stages is eligible for peak feedback.
+    // Keep the original full-band policy for the local groom scheduler.
+    let deep_groom =
+        dense_curves && !local_groom && !shadows.scattering && stages >= 7 && noise_target.is_none() && !split;
     // A shared footprint can spread one outlier to adjacent pixels.
     // The adaptive inverse-CDF path has independent footprints instead.
     let scattered_guides = with_guides && reconstruct && wave && shadows.scattering;
@@ -2504,7 +2510,6 @@ fn render_inner<'scope>(
     // Optional diagnostic. Force independent GPU timestamps around the
     // queue scan / permutation, each path stage and the final film filter.
     // Separate command buffers add overhead; never mix these with timings.
-    let split = std::env::var_os("NB_INSTANCED_TIMESTAMPS").is_some();
     // In a standalone project NB_FOOTPRINT gives every camera lane a
     // fresh weight, film and guide slot. Only reconstruction updates the
     // accumulated frame. As in adaptive mode we can discard an interrupted
@@ -2737,6 +2742,7 @@ fn render_inner<'scope>(
                 }
                 // (first row, height, phase, pixels, counter slot, GPU ms)
                 let mut finished = None;
+                let peak_ms = std::cell::Cell::new(0.0_f64);
                 let mut retired = None;
                 if more && (overlap || inflight.is_none()) {
                     let phase = usize::from(next_row == dispatch_rows);
@@ -2790,7 +2796,8 @@ fn render_inner<'scope>(
                     }
                     // Only join stages after an earlier sample group measured
                     // this same strip. Unseen or slow regions keep both fences.
-                    let head = if dense_curves
+                    let head = if !deep_groom
+                        && dense_curves
                         && phase == 0
                         && wave
                         && !throttle.get().active()
@@ -2822,6 +2829,9 @@ fn render_inner<'scope>(
                                 |cb: &mut Obj<dyn MTLCommandBuffer>, name: &str, stage: usize| -> Result<()> {
                                     label(cb, name, stage);
                                     let span = finish(cb)?;
+                                    if deep_groom {
+                                        peak_ms.set(peak_ms.get().max((span[1] - span[0]) * 1000.));
+                                    }
                                     encoded.set(0);
                                     let ms = (span[1] - span[0]) * 1000.;
                                     if split {
@@ -3171,6 +3181,9 @@ fn render_inner<'scope>(
                                 return Ok((Some(cb), subtotal));
                             }
                             let span = finish(&cb)?;
+                            if deep_groom {
+                                peak_ms.set(peak_ms.get().max((span[1] - span[0]) * 1000.));
+                            }
                             let ms = (span[1] - span[0]) * 1000.;
                             if split {
                                 timestamps.push(json!([i, pass, phase, steps, end_name, ms]));
@@ -3284,7 +3297,14 @@ fn render_inner<'scope>(
                 busy += measured;
                 if !profile {
                     if phase == 0 {
-                        camera.record_completed(first_row, height, measured, queued);
+                        // This only sizes the next band. Busy time, throttling and replay
+                        // still observe every command and the full elapsed interval.
+                        let cost = if deep_groom && !queued && !throttle.get().active() {
+                            bands::fenced_cost(measured, peak_ms.get())
+                        } else {
+                            measured
+                        };
+                        camera.record_completed(first_row, height, cost, queued);
                     } else {
                         visibility.record(first_row, height, measured);
                     }
