@@ -877,6 +877,11 @@ def modern_curves(o):
         mat = o.material_slots[slot].material if o.material_slots else None
         m = bind(mat, lo, hi, o)
         project.strand_diagnostics(m, curves.name)
+        if any(kind == 15 for kind, _, _ in m["node_graph"]["leaves"]):
+            project.notes.add(
+                f"{o.name_full} / {m['name']} / Principled Hair BSDF: native strand scattering, "
+                "highlights and self-shadowing in dense fur may be brighter than Cycles"
+            )
         mode = m["channels"]
         arrays = [values(name, m, kind) for kind, name in mode]
         if len(mode) > 1:
