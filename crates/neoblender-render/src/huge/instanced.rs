@@ -481,7 +481,9 @@ fn emitter_program(material: &Value) -> bool {
                     Some(7 | 9) => transparent,
                     _ => false,
                 },
-                Some("constant" | "mapping" | "gradient" | "math" | "image" | "mix" | "ramp") => true,
+                // draw_emitter constructs the triangle, barycentric weights and
+                // full per-corner channel view before running the leaf.
+                Some("constant" | "mapping" | "gradient" | "math" | "image" | "mix" | "ramp" | "channel_data") => true,
                 Some("weight" | "hosek_sky" | "curves" | "hue_sat") => transparent,
                 _ => false,
             })
@@ -3668,6 +3670,8 @@ mod tests {
         assert!(emitter_program(&m));
         m["node_graph"]["ops"][1][1] = json!(6);
         assert!(!emitter_program(&m));
+        m["node_graph"]["ops"] = json!([["channel_data", 0], ["constant"]]);
+        assert!(emitter_program(&m));
         m["node_graph"]["ops"] = json!([["constant"]]);
         m["node_graph"]["leaves"] = json!([[6], [7]]);
         assert!(!emitter_program(&m));

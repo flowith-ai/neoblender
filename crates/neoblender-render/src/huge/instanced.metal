@@ -970,6 +970,11 @@ inline bool draw_emitter(thread const SceneBuffers &b,device const float *cdf,fl
     float mass=cdf[4u+3u*lo]-(lo?cdf[1u+3u*lo]:0.f);
     float pdf=2.f*mass*d2*sqrt(d2)/cosine;
     float ref=triangle_pdf(density,x,y,origin,n2,cosine,d2);
+#if NB_MESH_LIGHTS && !defined(NB_CLAMP_LAMPS)
+    // An opaque power-weighted emitter competes with BSDF hits at
+    // its actual discrete probability, not that of all scene surfaces.
+    if(!(mesh.flags&1u))ref=pdf;
+#endif
     if(!(pdf>0.f && ref>0.f && isfinite(pdf) && isfinite(ref)))return false;
     v.dist=sqrt(d2);v.dir=d/v.dist;
     h.distance=v.dist;h.triangle_barycentric_coord=uv;
@@ -1488,6 +1493,28 @@ inline float3 mesh_hit(thread const SceneBuffers &b, ProjectHit h, ProjectMesh m
     if(!(n2>0.f && cosine>0.f && d2>0.f))return clipped(value,limit);
     float3 origin=model*v+(float3(inst.offset)-prior);
     float light=triangle_pdf(density,x,y,origin,n2,cosine,d2);
+#if NB_EMISSION_DRAW && NB_MESH_LIGHTS && !defined(NB_CLAMP_LAMPS)
+    if(sampled && !(mesh.flags&1u)){
+        // AreaLights appends all opaque placements in ascending slot
+        // and primitive order, skipping zero-area faces, then transparent
+        // placements. Search only the first run. This also works after
+        // the distribution is rebuilt for a shutter sample.
+        device const float *cdf=emitter_cdf(b);
+        uint lo=0u,hi=as_type<uint>(cdf[0]);
+        while(lo<hi){
+            uint mid=lo+(hi-lo)/2u;
+            uint slot=as_type<uint>(cdf[2u+3u*mid]);
+            uint tri=as_type<uint>(cdf[3u+3u*mid]);
+            bool transparent=(b.mesh[uint(b.places[slot].mesh)].flags&1u)!=0u;
+            if(!transparent && (slot<h.instance_id || (slot==h.instance_id && tri<h.primitive_id)))lo=mid+1u;
+            else hi=mid;
+        }
+        if(lo>=as_type<uint>(cdf[0]) || as_type<uint>(cdf[2u+3u*lo])!=h.instance_id ||
+           as_type<uint>(cdf[3u+3u*lo])!=h.primitive_id)return clipped(value,limit);
+        float mass=cdf[4u+3u*lo]-(lo?cdf[1u+3u*lo]:0.f);
+        light=2.f*mass*d2*sqrt(d2)/cosine;
+    }
+#endif
     if(!(light>0.f) || !isfinite(light))return clipped(value,limit);
     float w=pair_balance(pdf,light);
     float3 hit=clipped(value*w,limit);
