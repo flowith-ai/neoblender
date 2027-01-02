@@ -1676,14 +1676,19 @@ fn render_inner<'scope>(
     // A shadow-VM wave normally has a permanent 4K ceiling. For large
     // grooms permit the dense-grid ceiling *only* under the local row
     // budget. Unseen strips retain the original launch bound.
-    let local_groom = dense_curves && !features.portals && (!wave || shadows.fallback || short_curves);
+    let local_groom = dense_curves && !features.portals && (!wave || shadows.fallback);
     let row_limit = if spec.project {
         let paths = bands::project_paths(wave, shadows.fallback && !local_groom, dense_scene);
         // Serial traversal has no stage fence. A strip crossing a dense
         // groom can take several times as long as nearby background rows.
         // Cap expanded paths before committing the full bounce loop.
+        // Short transparent paths already fence between wave stages.
+        // A local 4K serial probe underfills each queue, and can still
+        // time out if the first two stages share a single command.
         let paths = if features.portals {
             paths.min(4096)
+        } else if short_curves {
+            paths.min(12 << 10)
         } else if !wave && !dense_curves && c.strands >= 1 << 16 {
             paths.min(4096)
         } else if long_serial {
@@ -2796,17 +2801,13 @@ fn render_inner<'scope>(
                     }
                     // Only join stages after an earlier sample group measured
                     // this same strip. Unseen or slow regions keep both fences.
-                    let head = if !deep_groom
+                    let join_stages = !deep_groom
                         && dense_curves
                         && phase == 0
                         && wave
                         && !throttle.get().active()
-                        && camera.measured_below(first_row, height, camera.target())
-                    {
-                        4
-                    } else {
-                        2
-                    };
+                        && camera.measured_below(first_row, height, camera.target());
+                    let head = bands::wave_head(short_curves, join_stages);
                     let walk = walks.as_ref().filter(|_| phase == 0);
                     let desktop = std::cell::Cell::new(false);
                     let encoded = std::cell::Cell::new(0usize);
@@ -3047,7 +3048,9 @@ fn render_inner<'scope>(
                                         let alive =
                                             unsafe { active.contents().as_ptr().cast::<u32>().add(stage + 1).read() };
                                         batch_steps = bands::tail_stages(pixels * group, alive, steps - stage - 1);
-                                        if batch_steps != 0 && head > 2 {
+                                        if head == 1 {
+                                            batch_steps = batch_steps.min(1);
+                                        } else if batch_steps != 0 && head > 2 {
                                             batch_steps = batch_steps.max(head).min(steps - stage - 1);
                                         }
                                         if batch_steps == 0 {

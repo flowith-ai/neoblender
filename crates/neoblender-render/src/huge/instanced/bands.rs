@@ -14,6 +14,19 @@ pub(super) fn project_paths(wave: bool, shadow_vm: bool, dense: bool) -> u32 {
     }
 }
 
+/// A short queue can spend most of its time walking transparent
+/// intersections in any one stage. Measure each separately until a prior
+/// sample group has demonstrated that the whole strip is inexpensive.
+pub(super) fn wave_head(short_curves: bool, measured_fast: bool) -> usize {
+    if measured_fast {
+        4
+    } else if short_curves {
+        1
+    } else {
+        2
+    }
+}
+
 /// Long curve waves are split by hard fences. Charging the sum of
 /// every submitted command to a single launch makes the next strip
 /// unnecessarily narrow. Allow at most three command budgets per band
@@ -74,6 +87,14 @@ mod tests {
         assert_eq!(project_paths(true, true, false), 8192);
         assert_eq!(project_paths(true, false, true), 16384);
         assert_eq!(project_paths(true, false, false), 32768);
+    }
+
+    #[test]
+    fn unseen_short_transparency_queues_fence_each_stage() {
+        assert_eq!(wave_head(true, false), 1);
+        assert_eq!(wave_head(false, false), 2);
+        assert_eq!(wave_head(true, true), 4);
+        assert_eq!(wave_head(false, true), 4);
     }
 
     #[test]
