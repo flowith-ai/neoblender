@@ -2354,3 +2354,6 @@ impl GpuAnimSession {
         }))
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+pub mod project;

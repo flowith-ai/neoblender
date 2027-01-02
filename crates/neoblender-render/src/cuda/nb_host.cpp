@@ -1528,3 +1528,5 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
 }
 
 }  // extern "C"
+
+#include "nb_project_host.h"

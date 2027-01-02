@@ -67,21 +67,23 @@ fn never_replace_an_existing_output() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3 and a supported Metal or OptiX device"]
 fn evaluated_geometry_and_camera_roll() {
     let dir = fixture("camera");
     check_geometry(&dir);
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn fixture(case: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("nb-blend-{case}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let blender = std::env::var_os("NEOBLENDER_BLENDER").unwrap_or_else(|| "blender".into());
-    let name = if case == "shutter" {
+    let name = if case == "optix-glass" {
+        "optix_glass.py"
+    } else if case == "shutter" {
         "shutter.py"
     } else {
         "blend_render.py"
@@ -107,7 +109,7 @@ fn fixture(case: &str) -> std::path::PathBuf {
     dir
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn check_geometry(dir: &Path) {
     let source = fs::read(dir.join("rolled camera.blend")).unwrap();
     let invalid = invoke(
@@ -134,7 +136,14 @@ fn check_geometry(dir: &Path) {
     );
     assert_eq!(fs::read(dir.join("rolled camera.blend")).unwrap(), source);
     let details = &out["artifacts"][0]["details"];
-    assert_eq!(details["engine"], "neoblender-metal");
+    assert_eq!(
+        details["engine"],
+        if cfg!(target_os = "macos") {
+            "neoblender-metal"
+        } else {
+            "neoblender-optix"
+        }
+    );
     assert_eq!(details["frame"], 7);
     assert_eq!(details["denoising"], false);
     assert_eq!(details["compositing"], false);
@@ -229,14 +238,21 @@ fn check_geometry(dir: &Path) {
         .all(|p| !p.unwrap().file_name().to_string_lossy().starts_with(".neoblender-")));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3, OpenImageDenoise and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3, OpenImageDenoise and a supported Metal or OptiX device"]
 fn native_combined_passes_through_the_saved_compositor() {
     let dir = fixture("composite");
     let result = invoke(&dir, &["graded.blend", "--samples", "4", "--out", "negative.png"], true);
     let details = &result["artifacts"][0]["details"];
-    assert_eq!(details["engine"], "neoblender-metal");
+    assert_eq!(
+        details["engine"],
+        if cfg!(target_os = "macos") {
+            "neoblender-metal"
+        } else {
+            "neoblender-optix"
+        }
+    );
     assert_eq!(details["denoising"], true);
     assert_eq!(details["shared_filter"], false);
     assert!(details["denoiser"].as_str().unwrap().starts_with("oidn_"));
@@ -254,9 +270,9 @@ fn native_combined_passes_through_the_saved_compositor() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3 and a supported Metal or OptiX device"]
 fn material_mask_gates_a_second_native_layer() {
     let dir = fixture("masks");
     let result = invoke(
@@ -279,9 +295,9 @@ fn material_mask_gates_a_second_native_layer() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3 and a supported Metal or OptiX device"]
 fn extra_pass_is_named_and_the_compositor_is_skipped() {
     let dir = fixture("pass");
     let passes = invoke(
@@ -405,5 +421,56 @@ fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
         note.contains("Camera / Motion Blur") && note.contains("rendering without motion blur")
     }));
     assert!(dir.join("still.png").is_file());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[test]
+#[ignore = "requires Blender 5.3 and an OptiX device"]
+fn matched_indices_and_stratified_glass_reflections() {
+    let dir = fixture("optix-glass");
+    let result = invoke(
+        &dir,
+        &[
+            "glass.blend",
+            "--out",
+            "sheet.png",
+            "--seed",
+            "19",
+            "--samples",
+            "256",
+            "--no-denoise",
+        ],
+        true,
+    );
+    let details = &result["artifacts"][0]["details"];
+    assert_eq!(details["engine"], "neoblender-optix");
+    let seconds = &details["optix"]["seconds"];
+    assert!(seconds["trace"].as_f64().unwrap() > 0.);
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("sheet.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut data = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut data).unwrap();
+    assert_eq!(
+        (info.width, info.height, info.color_type),
+        (80, 40, png::ColorType::Rgba)
+    );
+    // Match the index on the left. On the right a 50/50 transparent
+    // mix reflects F0/2 = 2% of the blue sky, about 39 in sRGB.
+    // Check every pixel well inside both panes, not the aggregate alone.
+    for y in 6..34 {
+        for x in 6..34 {
+            let i = (80 * y + x) * 4;
+            assert!(data[i] >= 253 && data[i + 2] <= 1, "left {x} {y} {:?}", &data[i..i + 4]);
+            let j = i + 40 * 4;
+            assert!(
+                data[j] >= 248 && (31..=46).contains(&data[j + 2]),
+                "right {x} {y} {:?}",
+                &data[j..j + 4]
+            );
+        }
+    }
+    drop(reader);
     fs::remove_dir_all(dir).unwrap();
 }
