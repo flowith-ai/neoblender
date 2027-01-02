@@ -402,14 +402,14 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
     return q;
 }
 inline ProjectMesh shape(thread const SceneBuffers &b,ProjectHit h){return b.mesh[uint(b.places[h.instance_id].mesh)];}
-inline float4 transparency(device const float4 *g,device const float4 *leaf,thread const float4 *values){
+inline float4 transparency(device const float4 *g,device const float4 *leaf,thread const float4 *values,bool shadow=false){
     float3 trans=0;
     for(uint j=0;j<uint(g[11].y);j++,leaf+=8){
         uint type=uint(leaf[0].x);
         float weight=values[uint(leaf[1].x)].x;
         if(type==6u)trans+=weight*max(values[uint(leaf[1].y)].xyz,0.f);
 #ifdef NB_PORTALS
-        else if(type==16u)trans+=weight*max(values[uint(leaf[1].y)].xyz,0.f);
+        else if(type==16u && !shadow)trans+=weight*max(values[uint(leaf[1].y)].xyz,0.f);
 #endif
         else if(type==0u){
             float alpha=saturate(values[uint(leaf[2].w)].x);
@@ -440,6 +440,22 @@ __attribute__((always_inline)) inline device const float4 *medium_eval(
     // NB_MEDIUM_GRAPH
 }
 #endif
+// Two isotropic regions may overlap without nesting. Track both exits
+// independently. In this variant the host guarantees 16-bit instance IDs.
+inline uint cross_medium(uint active,uint id,bool exiting){
+#ifdef NB_PAIRED_MEDIA
+    if(active==0xffffffffu)return exiting?active:id;
+    uint first=active&65535u, second=(active>>16u)-1u;
+    if(exiting){
+        if(first==id)return second;
+        return second==id?first:active;
+    }
+    if(first==id || second==id)return active;
+    return first|((id+1u)<<16u);
+#else
+    return exiting?0xffffffffu:id;
+#endif
+}
 #if NB_SCATTERING
 #if defined(NB_BEAM_COS) && defined(NB_PROJECT_CAPTURE)
 #define NB_VOLUME_SPOTS 1
@@ -463,6 +479,10 @@ struct MediumSpan{
 __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneBuffers &b,uint id,
        float3 origin,float3 dir,float dist,float target,uint flags=2u,float spotT=-1.f){
     MediumSpan result={};result.T=1;
+#ifdef NB_PAIRED_MEDIA
+    uint other=(id>>16u)-1u;
+    id &= 65535u;
+#endif
     ProjectPlacement place=b.places[id];
     ProjectMesh shell=b.mesh[uint(place.mesh)];
     device const float4 *g=b.programs+((shell.flags&256u)?shell.rootOrVolume:shell.program);
@@ -474,6 +494,18 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
     constexpr uint n=1u;
 #else
     uint n=(shell.flags&512u)?1u:uint(clamp(ceil(maxc(scale)*dist*64.f),1.f,128.f));
+#endif
+#if defined(NB_PAIRED_MEDIA) && !NB_HOMOGENEOUS_MEDIA
+    if(other!=0xffffffffu){
+        ProjectPlacement next=b.places[other];
+        ProjectMesh shape=b.mesh[uint(next.mesh)];
+        if(!(shape.flags&512u)){
+            device const float4 *program=b.programs+((shape.flags&256u)?shape.rootOrVolume:shape.program);
+            float3x3 basis=transpose(covectors(float3x3(float3(next.x),float3(next.y),float3(next.z))));
+            float3 rate=abs((basis*dir)*program[4].xyz);
+            n=max(n,uint(clamp(ceil(maxc(rate)*dist*64.f),1.f,128.f)));
+        }
+    }
 #endif
     float step=dist/float(n);
     float4 regs[NB_PROJECT_REGS];
@@ -494,7 +526,38 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
 #endif
         auto leaf=medium_eval(g,q,regs);
         float3 loss=extinction(leaf,regs);
-#ifdef NB_PROJECT_CAPTURE
+#ifdef NB_PAIRED_MEDIA
+        // Both closures use the same phase. Add their coefficients at
+        // the same point before sampling a collision or integrating light.
+        float3 totalScatter=uint(leaf[0].x)==11u?float3(0):
+            max(0.f,regs[uint(leaf[1].y)].xyz)*max(0.f,regs[uint(leaf[1].w)].x);
+        float3 totalSource=(shell.flags&8192u)?
+            max(0.f,regs[uint(leaf[6].w)].xyz*regs[uint(leaf[7].x)].x*regs[uint(leaf[1].x)].x):float3(0);
+        if(other!=0xffffffffu){
+            ProjectPlacement next=b.places[other];
+            ProjectMesh shape=b.mesh[uint(next.mesh)];
+            device const float4 *program=b.programs+((shape.flags&256u)?shape.rootOrVolume:shape.program);
+            float3x3 model=float3x3(float3(next.x),float3(next.y),float3(next.z));
+            float3x3 basis=transpose(covectors(model));
+            q.localPosition=basis*(q.p-float3(next.offset));
+#ifdef NB_OBJECT_TRANSFORM
+            q.objectToWorld=model;
+            q.normalToWorld=transpose(basis);
+            q.emitter=next.offset;
+#endif
+            auto extra=medium_eval(program,q,regs);
+            loss+=extinction(extra,regs);
+            if(uint(extra[0].x)!=11u)
+                totalScatter+=max(0.f,regs[uint(extra[1].y)].xyz)*max(0.f,regs[uint(extra[1].w)].x);
+            if(shape.flags&8192u)
+                totalSource+=max(0.f,regs[uint(extra[6].w)].xyz*regs[uint(extra[7].x)].x*regs[uint(extra[1].x)].x);
+        }
+        if(flags!=2u && any(totalSource>0.f)){
+            float3 tau=loss*step;
+            float3 length=select((1.f-exp(-tau))/max(loss,1.e-20f),step*(1.f-.5f*tau),tau<.001f);
+            result.emitted+=exp(-depth)*totalSource*length;
+        }
+#elif defined(NB_PROJECT_CAPTURE)
         if((shell.flags&8192u) && flags!=2u){
             // Integrate the source over this interval in optical depth.
             // In vacuum the integral tends to the physical segment length.
@@ -508,11 +571,15 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
         // Evaluate the independent direct-light proposal on the *same*
         // piecewise-constant medium as the free-flight estimator.
         float at=spotT-float(i)*step;
+#ifdef NB_PAIRED_MEDIA
+        if(at>=0.f && at<step)result.spotScatter=totalScatter*exp(-depth-loss*at);
+#else
         if(at>=0.f && at<step && uint(leaf[0].x)!=11u){
             float3 scatter=max(0.f,regs[uint(leaf[1].y)].xyz)*max(0.f,regs[uint(leaf[1].w)].x);
             result.spotScatter=scatter*exp(-depth-loss*at);
             result.spotG=clamp(regs[uint(leaf[2].x)].x,-.999f,.999f);
         }
+#endif
 #endif
         float sigma=maxc(loss);
         float eventMass=1.f;
@@ -530,11 +597,15 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
         if(target<proposal+sigma*step && target>=proposal && sigma>0.f){
             float local=(target-proposal)/sigma;
             result.t=float(i)*step+local;
+#ifdef NB_PAIRED_MEDIA
+            result.weight=eventMass*totalScatter*exp(target-depth-loss*local)/sigma;
+#else
             float3 color=max(0.f,regs[uint(leaf[1].y)].xyz);
             float3 scatter=uint(leaf[0].x)==11u?float3(0):color*max(0.f,regs[uint(leaf[1].w)].x);
             result.weight=scatter*exp(target-depth-loss*local)/sigma;
             result.weight*=eventMass;
             result.g=clamp(regs[uint(leaf[2].x)].x,-.999f,.999f);
+#endif
         }
         depth+=loss*step;
         proposal+=sigma*step;
@@ -642,19 +713,19 @@ __attribute__((noinline)) float3 transmit_scene(SceneAS as,thread const SceneBuf
 #endif
         auto q=project_point(b,hit,r,info,window);
         device const float4 *g=b.programs+mesh.program;
-        if(mesh.flags&256u)medium=q.back?0xffffffffu:hit.instance_id;
+        if(mesh.flags&256u)medium=cross_medium(medium,hit.instance_id,q.back);
         if(mesh.flags&16u)vis*=shadow_graph(g,q);
 #if NB_SHADOW_VM || NB_SCATTERING
         else{
             // Extinction is evaluated inside the segment. No surface
             // closure or additional noise evaluation at a volume boundary.
-            if(mesh.flags&2u)medium=q.back?0xffffffffu:hit.instance_id;
+            if(mesh.flags&2u)medium=cross_medium(medium,hit.instance_id,q.back);
 #if NB_SHADOW_VM
             // Only an unspecialized transparent surface needs the full VM.
             else {
                 float4 values[NB_PROJECT_REGS];
                 auto leaf=node_eval(g,q,values);
-                vis*=transparency(g,leaf,values).xyz;
+                vis*=transparency(g,leaf,values,true).xyz;
             }
 #endif
         }
@@ -3098,7 +3169,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             // A varying medium may have zero density exactly at the boundary.
             // Only a proven null domain can be skipped until the next surface.
             if(!(mesh.flags&8u)){
-                medium=q.back?0xffffffffu:h.instance_id;
+                medium=cross_medium(medium,h.instance_id,q.back);
             }
             r=ray(surface_offset(q.p,q.ng,r.direction),r.direction,0.f,INFINITY);
             continue;
@@ -3110,7 +3181,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         float3 acrossGlow=glow;
 #if NB_MIXED_BOUNDARY
         if(mesh.flags&256u){
-            across=q.back?0xffffffffu:h.instance_id;
+            across=cross_medium(medium,h.instance_id,q.back);
             float4 interior[NB_PROJECT_REGS];
             device const float4 *inner=medium_eval(programs+mesh.rootOrVolume,q,interior);
             float3 add=interior[uint(inner[6].w)].xyz*interior[uint(inner[7].x)].x;

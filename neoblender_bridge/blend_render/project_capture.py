@@ -191,7 +191,13 @@ def configure(req):
     request_rest_positions(bpy.data.objects)
     from shutter import apply
 
-    global fixed
+    import tiled_images
+    from displacement_field import prepare as displacement_fields
+
+    tiled_images.prepare(bpy)
+
+    global fixed, prepared_fields
+    prepared_fields = displacement_fields(scene, layer.material_override)
     fixed = apply(scene, req, notes, post)
     import fragments
 
@@ -295,6 +301,7 @@ def check_view(dg):
 # bounds are a cheap rejection test. Check outward crossings on the evaluated
 # surface too, so empty space in a concave mesh remains empty.
 domains = {}
+domain_placements = []
 initial_domain = None
 
 
@@ -311,6 +318,8 @@ def register_domain(index, material):
 
 def place_domain(index, placement, o, matrix):
     global initial_domain
+    if len(domain_placements) < 3:
+        domain_placements.append(index)
     if index not in domains or o.type != "MESH" or not o.visible_camera:
         return
     label = f"{o.name_full} / {domains[index][1]} / Volume"
@@ -477,6 +486,17 @@ def displace(o, mat, points, loops, corners, normals, vertices, mesh, data, stat
         f"{node.name}: require object-space displacement",
     )
 
+    key = prepared_fields.get(o.name_full)
+    if key and (field := mesh.attributes.get(key)) and field.domain == "CORNER" and field.data_type == "FLOAT":
+        from displacement import move
+
+        indices = loops.ravel()
+        heights = data(field.data, "value", 1).reshape(-1, 1)[indices]
+        moved = move(vertices.reshape(-1, 3, 8), corners[loops], heights * normals[indices],
+                     mat.displacement_method == "BOTH")
+        stats["displaced_vertices"] = stats.get("displaced_vertices", 0) + moved["vertices"]
+        return
+
     def displacement_input(source, output, get, generated):
         if source.type == "OBJECT_INFO" and output.name == "Random":
             if o.is_instancer:
@@ -631,6 +651,28 @@ def setup_passes(scene, dg):
             )
 
 
+def paired_media(scene):
+    import sys
+
+    if (sys.platform != "darwin" or len(domain_placements) != 2 or scene["light_links"]
+            or scene["stats"]["placements"] >= 65535 or initial_domain is not None):
+        return False
+    for index in domain_placements:
+        mat = scene["materials"][scene["assets"][index]["mat"]]
+        if mat.get("medium_index") is not None:
+            mat = scene["materials"][mat["medium_index"]]
+        graph = mat["node_graph"]
+        if len(graph["leaves"]) != 1:
+            return False
+        kind, _, args = graph["leaves"][0]
+        if kind not in (11, 12, 13):
+            return False
+        phase = graph["ops"][args[4]]
+        if kind != 11 and (phase[0] != "constant" or phase[3][0][0] != 0):
+            return False
+    return True
+
+
 def finish(scene, dg, out):
     setup_passes(scene, dg)
     cy = dg.scene_eval.cycles
@@ -649,7 +691,9 @@ def finish(scene, dg, out):
     )
     if initial_domain is not None:
         scene["camera_medium"] = initial_domain[0]
-    if len(domains) > 1:
+    if paired_media(scene):
+        scene["paired_media"] = True
+    elif len(domains) > 1:
         for obj, material in domains.values():
             notes.add(f"{obj} / {material} / Volume: overlapping media use a single active interval")
     if not scene["lamps"]:
