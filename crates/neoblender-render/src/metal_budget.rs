@@ -266,6 +266,41 @@ impl Bands {
         }
     }
 
+    /// Probe unfamiliar rows at the original conservative groom size.
+    /// Keep the ordinary dense-grid ceiling on later groups.
+    pub(crate) fn start_groom(&mut self) {
+        self.rate.restrict(4096);
+        self.rate.goal = 20.;
+    }
+
+    pub(crate) fn measured_below(&self, first: u32, rows: u32, ms: f64) -> bool {
+        let mut total = 0.;
+        for &cost in &self.history[first as usize..(first + rows) as usize] {
+            if cost <= 0. {
+                return false;
+            }
+            total += f64::from(cost);
+        }
+        total < ms
+    }
+
+    pub(crate) fn groom_rows(&self, first: u32, remaining: u32) -> u32 {
+        let n = self.next(first, remaining);
+        let probe = (4096 / self.stride).max(1);
+        let mut predicted = 0.;
+        for i in 0..n {
+            let cost = self.history[(first + i) as usize];
+            if cost <= 0. {
+                return n.min(probe as u32);
+            }
+            predicted += f64::from(cost);
+            if predicted > self.target() {
+                return i.max(1);
+            }
+        }
+        n
+    }
+
     /// Serial paths with a long tail can cost nearly as much at half
     /// occupancy. Leave room for a full trial before reducing the band.
     /// The initial grid, hard path limit and reset backoff stay unchanged.
@@ -406,6 +441,22 @@ impl Bands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_curve_history_expands_only_previously_cheap_strips() {
+        let mut b = Bands::camera(64, 256, false, false, false);
+        b.start_groom();
+        assert_eq!(b.groom_rows(0, 64), 16);
+        assert!(!b.measured_below(0, 16, 16.));
+        b.record(0, 16, 2.);
+        b.record(16, 16, 2.);
+        assert!(b.measured_below(0, 32, 16.));
+        assert!(b.groom_rows(0, 32) > 16);
+        assert!(b.groom_rows(32, 32) <= 16);
+        b.record(0, 16, 48.);
+        assert!(!b.measured_below(0, 16, 16.));
+        assert!(b.groom_rows(0, 32) <= 7);
+    }
 
     #[test]
     fn serial_tail_keeps_the_launch_limits_and_still_backs_off() {
