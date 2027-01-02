@@ -355,6 +355,13 @@ pub fn disable_gpu_assist() {
     GPU_ASSIST.store(false, Ordering::Relaxed);
 }
 
+// Check both devices before bypassing the built-in Metal network. OIDN
+// needs a primary device even for a plan that prefers its Metal backend.
+#[cfg(target_os = "macos")]
+pub(crate) fn resident_metal_available() -> bool {
+    GPU_ASSIST.load(Ordering::Relaxed) && device().is_some() && gpu_device().is_some()
+}
+
 fn gpu_device() -> Option<&'static Mutex<Device>> {
     #[cfg(target_os = "macos")]
     if crate::metal_pt::disabled() {
