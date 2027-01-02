@@ -117,8 +117,13 @@ def write_array(dest, raw):
         raw.tofile(f)
 
 
+def pack_and_write(dest, values, space, mode):
+    write_array(dest, rgba8(values, space, mode))
+
+
 class AtlasWriter:
     async_raw = False
+    async_pack = False
 
     def __init__(self, path, version, base=None):
         self.path = Path(path)
@@ -202,6 +207,22 @@ class AtlasWriter:
         values = np.empty(w * h * 4, np.float32)
         im.pixels.foreach_get(values)
         t1 = time.perf_counter()
+        # Only owned NumPy arrays cross the thread boundary. At most two
+        # 4K inputs can be outstanding. Large/very small textures keep the
+        # original synchronous path. finish() checks every write before
+        # publishing the atlas to either rendering backend.
+        if packed and self.async_pack and (1 << 20) <= values.nbytes <= (256 << 20):
+            if self.pool is None:
+                self.pool = ThreadPoolExecutor(max_workers=2)
+            while len(self.tasks) >= 2:
+                self.tasks.pop(0).result()
+            self.tasks.append(
+                self.pool.submit(pack_and_write, dest, values, space, im.alpha_mode)
+            )
+            self.written += 16 * count
+            self.read += t1 - t
+            self.write += time.perf_counter() - t1
+            return
         if packed:
             raw = rgba8(values, space, im.alpha_mode)
         else:
