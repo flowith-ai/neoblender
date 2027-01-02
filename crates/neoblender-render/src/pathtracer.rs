@@ -815,6 +815,30 @@ struct Hit {
     tri: u32,
 }
 
+/// Height of the smooth convex patch above its triangle at a grazing light hit.
+/// Each vertex tangent plane overestimates the height. For quadratic curvature
+/// their barycentric average gives twice the displacement. As in the OptiX
+/// tracer, reject creases, concave patches and shading changes from bump alone.
+fn convex_shadow_lift(tri: &PackedTri, h: &Hit, dir: [f32; 3]) -> f32 {
+    let [a, b, c] = [tri.n0, tri.n1, tri.n2];
+    if dot(tri.geo_n, a) < 0.9 || dot(tri.geo_n, b) < 0.9 || dot(tri.geo_n, c) < 0.9 {
+        return 0.;
+    }
+    let (u, v) = (h.u, h.v);
+    let w = 1. - u - v;
+    if dot(add(scale(a, w), add(scale(b, u), scale(c, v))), dir) <= 0. {
+        return 0.;
+    }
+    let dp = add(scale(tri.e1, u), scale(tri.e2, v));
+    let ha = dot(neg(dp), a);
+    let hb = dot(sub(tri.e1, dp), b);
+    let hc = dot(sub(tri.e2, dp), c);
+    if ha < 0. || hb < 0. || hc < 0. {
+        return 0.;
+    }
+    0.5 * (w * ha + u * hb + v * hc)
+}
+
 #[inline]
 fn intersect(bvh: &Bvh4, o: [f32; 3], d: [f32; 3], t_max: f32, skip: u32) -> Option<Hit> {
     bvh.intersect(o, d, inv_dir(d), t_max, skip)
@@ -2972,7 +2996,10 @@ fn lobe_ray(kind: LobeKind, geo_trans: bool) -> u32 {
 
 /// `eval_closure` without the lobes whose ray type is in `hidden` (a light those rays do not see).
 fn eval_closure_masked(c: &Closure, wi: [f32; 3], wo: [f32; 3], hidden: u32) -> ([f32; 3], f32) {
-    let geo_trans = dot(c.ng, wo) < 0.0;
+    eval_visible_side(c, wi, wo, hidden, dot(c.ng, wo) < 0.0)
+}
+
+fn eval_visible_side(c: &Closure, wi: [f32; 3], wo: [f32; 3], hidden: u32, geo_trans: bool) -> ([f32; 3], f32) {
     let mut f = [0.0f32; 3];
     let mut pdf = 0.0f32;
     let mut layers = ExitLayers::default();
@@ -4482,6 +4509,91 @@ cam("hero",pos=(0,-4,0),target=(0,0,0),lens=45)
     }
 
     #[test]
+    fn convex_shadow_requires_consistent_tangent_planes() {
+        let mut tri = PackedTri {
+            v0: [0.; 3],
+            e1: [2., 0., 0.],
+            e2: [1., 2., 0.],
+            n0: normalize([-0.1, -0.1, 1.]),
+            n1: normalize([0.1, -0.1, 1.]),
+            n2: normalize([0., 0.1, 1.]),
+            geo_n: [0., 0., 1.],
+            uv0: [0.; 2],
+            uv1: [0.; 2],
+            uv2: [0.; 2],
+            extra_uv: [[0.; 2]; 3],
+            mat_idx: 0,
+            obj_idx: 0,
+        };
+        let h = Hit {
+            t: 1.,
+            u: 0.6,
+            v: 0.25,
+            tri: 0,
+        };
+        let light = normalize([1., 0., -0.01]);
+        assert!(convex_shadow_lift(&tri, &h, light) > 0.);
+        assert_eq!(convex_shadow_lift(&tri, &h, normalize([-1., 0., -0.01])), 0.);
+        tri.n0 = tri.n1;
+        assert_eq!(convex_shadow_lift(&tri, &h, light), 0.);
+        tri.n0 = neg(tri.geo_n);
+        assert_eq!(convex_shadow_lift(&tri, &h, light), 0.);
+        tri.n0 = tri.geo_n;
+        tri.n1 = tri.geo_n;
+        tri.n2 = tri.geo_n;
+        assert_eq!(convex_shadow_lift(&tri, &h, light), 0.);
+    }
+
+    #[test]
+    fn cpu_spot_shadow_is_stable_under_sphere_refinement() {
+        // No denoiser or fog. Stay inside the silhouette and test both
+        // directions so a change that simply brightens the edge also fails.
+        let render = |segments: u32| {
+            let code = format!(
+                r#"
+                    env("dark_studio", strength=0)
+                    ball = sphere(1,segs={segments},rings={}) | mat("ceramic",color=#a8abbd,roughness=0.7)
+                    light_spot("shaft",pos=(-3,0.7,4),target=(0,0,0),spot=42,energy=3200)
+                    cam("test",pos=(0,-5,0),target=(0,0,0),lens=48)
+                "#,
+                segments / 2
+            );
+            let mut session = neoblender_dsl::SceneSession::new();
+            session.eval_script(&code, true).unwrap();
+            let frame = neoblender_kernel::evaluate_frame(&session.scene, 0.);
+            let opts = PathTraceOptions {
+                width: 384,
+                height: 384,
+                samples: 16,
+                seed: 42,
+                denoise: false,
+                device: RenderDevice::Cpu,
+                ..Default::default()
+            };
+            render_pathtrace(&session.scene, &frame, &opts).rgba
+        };
+        let (coarse, fine) = (render(48), render(192));
+        let (mut lit, mut dark, mut missing, mut leaked) = (0, 0, 0, 0);
+        for y in -75..=75 {
+            for x in -75..=75 {
+                if x * x + y * y >= 75 * 75 {
+                    continue;
+                }
+                let green = 4 * ((y + 192) * 384 + x + 192) as usize + 1;
+                if fine[green] >= 28 {
+                    lit += 1;
+                    missing += usize::from(coarse[green] <= 5);
+                } else if fine[green] <= 5 {
+                    dark += 1;
+                    leaked += usize::from(coarse[green] >= 28);
+                }
+            }
+        }
+        assert!(lit > 1000 && missing < 10, "lost {missing} of {lit} lit pixels");
+        assert!(dark > 1000 && leaked < 10, "lit {leaked} of {dark} dark pixels");
+    }
+
+    #[test]
     fn opaque_shadow_shortcut_preserves_endpoints_and_skips() {
         let tri = |z| PackedTri {
             v0: [-1., -1., z],
@@ -5482,7 +5594,23 @@ fn trace_recorded<const SPLIT: bool>(
         };
         if let Some(ls) = light {
             if ls.pdf > 0.0 && !is_zero(ls.le) {
-                let (f, bpdf) = if ls.hidden == 0 {
+                // Only a light with no competing BSDF sample may use the
+                // curved surface here. Preserve the geometric side for MIS,
+                // transmission, contacts and back faces.
+                let lift = if !ls.mis
+                    && !backfacing
+                    && contact_flag == 0.
+                    && mi.m.transmission <= WEIGHT_CUTOFF
+                    && dot(ng, ls.dir) < 0.
+                    && dot(n, ls.dir) > 0.
+                {
+                    convex_shadow_lift(tri, &h, ls.dir)
+                } else {
+                    0.
+                };
+                let (f, bpdf) = if lift > 0. {
+                    eval_visible_side(&cl, wi, ls.dir, ls.hidden, false)
+                } else if ls.hidden == 0 {
                     eval_closure(&cl, wi, ls.dir)
                 } else {
                     eval_closure_masked(&cl, wi, ls.dir, ls.hidden)
@@ -5493,8 +5621,9 @@ fn trace_recorded<const SPLIT: bool>(
                     } else {
                         f32::INFINITY
                     };
-                    // Start at `p` (un-offset): `bvh4::transmittance` skips `h.tri` and uses tmin=-1e-6 for
-                    // transparent surfaces (catching coplanar glass resting on opaque geometry) and tmin=1e-5 for opaque.
+                    // Start only the corrected shadow ray on the convex patch.
+                    // Keep p for transport and for the normal contact tests in
+                    // bvh4::transmittance, including coplanar glass.
                     let tr_med = if has_vol {
                         volume::transmit(medium, sigma_t, p, ls.dir, ls.dist)
                     } else {
@@ -5504,7 +5633,7 @@ fn trace_recorded<const SPLIT: bool>(
                         let vis = shadow(
                             trace.bvh,
                             trace.shadow,
-                            p,
+                            if lift > 0. { add(p, scale(ng, lift)) } else { p },
                             ls.dir,
                             tmax,
                             h.tri,
