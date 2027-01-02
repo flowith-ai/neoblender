@@ -585,6 +585,13 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     const auto &info = project.info;
     const auto &cam = info.camera;
     float4 r = next4(rng);
+    if (info.flags & 32u) {
+        // Gaussian sigma = width / 4. Match the finite inverse-CDF range of
+        // the shared camera filter and keep the lens samples independent.
+        float extent = cam[7][3] * .3535533905932738f;
+        r.x = .5f + erfinvf((r.x - .5f) * (2.f * 1023.f / 1024.f)) * extent;
+        r.y = .5f + erfinvf((r.y - .5f) * (2.f * 1023.f / 1024.f)) * extent;
+    }
     float2 window = make_float2((x + r.x) / info.full_width, 1.f - (y + r.y) / info.full_height);
     float3 plane =
         v3(cam[2]) * mixf(cam[4][0], cam[4][2], window.x) + v3(cam[3]) * mixf(cam[4][1], cam[4][3], window.y);

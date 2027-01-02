@@ -32,6 +32,8 @@ struct Spec {
     #[serde(default)]
     orthographic: bool,
     #[serde(default)]
+    pixel_filter: String,
+    #[serde(default)]
     equidistant: bool,
     #[serde(default)]
     light_links: bool,
@@ -497,7 +499,7 @@ pub fn render_interruptible(
     }
     let device = super::super::gpu()?;
     let mut notes = BTreeSet::new();
-    notes.insert("OptiX preview: fixed samples, box filter, circular lens, approximate light sampling and shadow offsets. No volumetric transport, light tree or shadow terminator correction.".to_string());
+    notes.insert("OptiX preview: fixed samples, circular lens, approximate light sampling and shadow offsets. No volumetric transport, light tree or shadow terminator correction.".to_string());
     let mut atlas = Atlas::default();
     let mut nodes = Vec::new();
     let mut materials = Vec::new();
@@ -572,6 +574,14 @@ pub fn render_interruptible(
         return Err("invalid world map".into());
     }
     let mut flags = u32::from(spec.orthographic);
+    if spec.pixel_filter == "GAUSSIAN" {
+        flags |= 32;
+    } else if !matches!(spec.pixel_filter.as_str(), "" | "BOX") {
+        notes.insert(format!(
+            "OptiX preview: approximating {} pixel filter with a box",
+            spec.pixel_filter
+        ));
+    }
     if let Some([x, y, screen]) = spec.camera_environment {
         let visible = read::<3>(dir, "camera-world.rgb")?;
         if size != [x, y] || visible.len() != world.len() || screen > 1 {
