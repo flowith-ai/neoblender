@@ -1109,6 +1109,70 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn gpu_matches_cpu_interrupted_movie_keeps_verified_samples() {
+        use crate::metal_pt::movie::{CORRUPT, FAULTS, VISITS};
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        for glass in [false, true] {
+            let mut scene = build_rich_test_scene();
+            if !glass {
+                for m in scene.materials.values_mut() {
+                    m.transmission = 0.;
+                    m.alpha = 1.;
+                }
+            }
+            let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+            let mut r = crate::pathtracer::AnimSequenceRenderer::new_for_video(
+                &scene,
+                &frame,
+                83,
+                53,
+                7,
+                false,
+                false,
+                false,
+                false,
+                crate::RenderDevice::Gpu,
+            );
+            let poses = vec![frame.clone(); 7];
+            let mut draw = |faults: &[u32]| {
+                FAULTS.with(|f| *f.borrow_mut() = faults.iter().copied().rev().collect());
+                VISITS.with(|v| v.borrow_mut().clear());
+                let pending = r.try_gpu_frame(&scene, &frame, Some(&frame), &poses, 0, true).unwrap();
+                let crate::pathtracer::PendingAnimFrame::Gpu(gpu, _) = pending else {
+                    panic!("expected GPU")
+                };
+                let film = gpu.finish().unwrap();
+                FAULTS.with(|f| assert!(f.borrow().is_empty()));
+                if let Some(&first) = faults.first() {
+                    VISITS.with(|v| {
+                        let v = v.borrow();
+                        let i = first as usize;
+                        assert_eq!(v[i], (first, 0, 53));
+                        assert_eq!(v[i + 1].0, first);
+                        assert!(v[i + 1].2 < 53);
+                        assert!(v.windows(2).all(|p| p[1].0 >= p[0].0));
+                    });
+                }
+                film.hdr_color
+            };
+            let reference = draw(&[]);
+            for faults in [&[3][..], &[2, 2, 5], &[0, 4], &[6], &[1, 5]] {
+                assert!(draw(faults) == reference, "glass={glass} faults={faults:?}");
+            }
+            if !glass && neoblender_ir::envvar::var("WAVEFRONT").as_deref() != Ok("1") {
+                // A successful command with a corrupt independent ray must
+                // replay only its band, even after a preceding split.
+                CORRUPT.set(Some(5));
+                assert!(draw(&[2]) == reference);
+                assert_eq!(CORRUPT.get(), None);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn gpu_matches_cpu_ordered_shutter_covers_every_row() {
         if crate::metal_pt::device_name().is_none() {
             return;

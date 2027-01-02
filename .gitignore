@@ -26,3 +26,7 @@ __pycache__/
 /live/.agent-tmp/
 /live/worker/site/
 /live/worker/.wrangler/
+
+# Private, incomplete movie exports
+*.nb-frames
+.nb-video-*.part.*

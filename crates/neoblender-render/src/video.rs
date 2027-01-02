@@ -1,5 +1,10 @@
 use crate::pathtracer::{AnimRenderStats, AnimSequenceRenderer, PendingAnimFrame, RenderDevice};
+mod checkpoint;
+#[cfg(test)]
+mod delivery_tests;
 mod encoder;
+mod progress;
+pub use progress::{estimate_timeline, Delivery, Estimate};
 mod holds;
 pub(crate) use holds::FilteredHolds;
 mod movie_file;
@@ -711,6 +716,7 @@ pub fn render_video_mp4_with_sampling(
         exposure,
         sampling,
         out_path,
+        None,
     )
 }
 
@@ -823,6 +829,27 @@ pub fn render_timeline_mp4_with_sampling(
     sampling: VideoSampling,
     out_path: &Path,
 ) -> Result<AnimRenderStats, String> {
+    render_timeline_with_delivery(
+        scene, range, width, height, mode, vopts, device, view, exposure, sampling, out_path, None,
+    )
+}
+
+/// Timeline writer with optional frame checkpoints, progress and per-frame failover.
+#[allow(clippy::too_many_arguments)]
+pub fn render_timeline_with_delivery(
+    scene: &Scene,
+    range: impl Into<VideoRange>,
+    width: u32,
+    height: u32,
+    mode: VideoMode,
+    vopts: VideoOptions,
+    device: RenderDevice,
+    view: crate::ViewTransform,
+    exposure: f32,
+    sampling: VideoSampling,
+    out_path: &Path,
+    delivery: Option<Delivery>,
+) -> Result<AnimRenderStats, String> {
     sampling.validate_filter(width, height, mode, vopts, device)?;
     if matches!(mode, VideoMode::PathTrace { .. }) {
         crate::pathtracer::validate_gpu_visibility(scene, device)?;
@@ -849,10 +876,15 @@ pub fn render_timeline_mp4_with_sampling(
     if !cpu {
         let eval = |f| neoblender_kernel::evaluate_frame(scene, f);
         let frames: Vec<_> = range.map(|i| eval(f64::from(i))).collect();
-        return render_video_mp4_with_sampling(
+        return render_clip(
             scene,
-            &frames,
-            Some(&eval),
+            FrameSource {
+                ready: &frames,
+                count,
+                first_index: 0,
+                has_next: false,
+                eval_at: Some(&eval),
+            },
             width,
             height,
             mode,
@@ -862,6 +894,7 @@ pub fn render_timeline_mp4_with_sampling(
             exposure,
             sampling,
             out_path,
+            delivery,
         );
     }
 
@@ -893,6 +926,7 @@ pub fn render_timeline_mp4_with_sampling(
         exposure,
         sampling,
         out_path,
+        delivery,
     )
 }
 
@@ -934,6 +968,7 @@ fn render_clip(
     exposure: f32,
     sampling: VideoSampling,
     out_path: &Path,
+    delivery: Option<Delivery>,
 ) -> Result<AnimRenderStats, String> {
     let mut device = sampling.device(device);
     let first_index = input.first_index;
@@ -1025,6 +1060,67 @@ fn render_clip(
     if (stills || temporal) && (shot.is_some() || transport.is_some()) {
         return Err("select only one of NB_VIDEO_DENOISE, NB_ANIM_SHOT or NB_ANIM_TRANSPORT".into());
     }
+    let first = frames[0].frame as u32;
+    let gpu = device.resolve() != RenderDevice::Cpu && crate::pathtracer::gpu_backend_available();
+    let reuse_samples = sampling.reuse(neoblender_ir::envvar::var("ANIM_TEMPORAL_REUSE").ok().as_deref());
+    let native = !stills
+        && !temporal
+        && ["ANIM_TRANSPORT", "ANIM_SHOT", "ANIM_STABLE_SPP"]
+            .iter()
+            .all(|name| neoblender_ir::envvar::var_os(name).is_none());
+    let mut checkpoint = None;
+    let mut progress = None;
+    let mut resumed = 0;
+    let mut previous_fallbacks = Vec::new();
+    if let Some(policy) = delivery {
+        let mut times = Vec::new();
+        let raw_history = gpu && reuse_samples && vopts.shutter <= 1e-4 && vopts.temporal_stability;
+        if native && (!gpu || cfg!(target_os = "macos")) {
+            let hardware = gpu.then(crate::pathtracer::gpu_device_name);
+            let settings = format!("{first} {first_index} {} {} {width} {height} {mode:?} {vopts:?} {device:?} {hardware:?} {view:?} {exposure:?} {sampling:?} {}",
+                input.count, input.has_next, policy.allow_cpu_fallback);
+            let key = checkpoint::fingerprint(scene, &settings)?;
+            let mut log = checkpoint::Checkpoint::open(
+                out_path,
+                key,
+                width as usize * height as usize * 4,
+                input.count,
+                gpu,
+                raw_history,
+            )
+            .map_err(|e| format!("open movie checkpoint: {e}"))?;
+            resumed = log.done;
+            times = std::mem::take(&mut log.times);
+            for &i in &log.fallback {
+                times[i] = 0.; // Do not price future GPU frames at the CPU's speed.
+            }
+            previous_fallbacks = log.fallback.iter().map(|&i| first + i as u32).collect();
+            checkpoint = Some(log);
+        } else {
+            eprintln!("nb: frame checkpoints unavailable for this video backend/history mode");
+        }
+        let observed: Vec<_> = times.iter().copied().filter(|&s| s > 0.).collect();
+        let estimate = if !observed.is_empty() || resumed == input.count {
+            Estimate::flat(input.count, progress::rate(&observed).unwrap_or_default())
+        } else {
+            let range = VideoRange::from(first..=first.saturating_add((input.count - 1) as u32));
+            match estimate_timeline(scene, &range, width, height, mode, vopts, device, sampling) {
+                Ok(estimate) => estimate,
+                Err(error) if device != RenderDevice::Gpu || policy.allow_cpu_fallback => {
+                    eprintln!("nb: movie probe failed ({error}), estimating on CPU");
+                    estimate_timeline(scene, &range, width, height, mode, vopts, RenderDevice::Cpu, sampling)?
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        progress = Some(progress::Progress::new(
+            policy.json,
+            first,
+            input.count,
+            times,
+            estimate,
+        ));
+    }
     let (encoder, mut stdin) = encoder::Encoder::start(
         scene.timeline.fps,
         (width, height),
@@ -1091,7 +1187,10 @@ fn render_clip(
         }
         VideoMode::PathTrace { samples, denoise } => {
             let shutter = vopts.shutter.clamp(0.0, 1.0) as f64;
-            let pipeline = neoblender_ir::envvar::var("ANIM_PIPELINE").map_or(true, |s| s != "0");
+            // A checkpoint observes both the completed pixels and their exact
+            // postprocess state. Never let a later frame rotate that state first.
+            let configured_pipeline = neoblender_ir::envvar::var("ANIM_PIPELINE").map_or(true, |s| s != "0");
+            let pipeline = configured_pipeline && checkpoint.is_none();
             let mode = neoblender_ir::envvar::var("ANIM_GPU_PIPELINE").unwrap_or_else(|_| "auto".into());
             let readback_batch = matches!(mode.as_str(), "1" | "batch" | "overlap");
             #[cfg(target_os = "macos")]
@@ -1102,7 +1201,7 @@ fn render_clip(
             let has_static_run = false;
             let pixels = u64::from(width) * u64::from(height);
             let allow_zero_copy =
-                pipeline && !readback_batch && shutter <= 1e-4 && !has_static_run && pixels <= 1_048_576;
+                configured_pipeline && !readback_batch && shutter <= 1e-4 && !has_static_run && pixels <= 1_048_576;
             let fused_batch = cfg!(target_os = "macos")
                 && allow_zero_copy
                 && (mode == "fused"
@@ -1114,22 +1213,27 @@ fn render_clip(
                         && neoblender_ir::envvar::var("ANIM_GPU_POST").map_or(true, |v| v != "0")
                         && can_probe_geometry(scene, frames)));
             let gpu_pipeline = readback_batch || fused_batch;
-            let mut renderer = AnimSequenceRenderer::new_for_video(
-                scene,
-                &frames[0],
-                width,
-                height,
-                samples.max(1),
-                denoise,
-                vopts.temporal_stability,
-                pipeline && gpu_pipeline && frames.len() >= 2 && shutter <= 1e-4,
-                allow_zero_copy,
-                device,
-            )
-            .with_display(view, exposure)
-            .with_sample_reuse(sampling.reuse(neoblender_ir::envvar::var("ANIM_TEMPORAL_REUSE").ok().as_deref()));
-            renderer.glass_samples = sampling.glass_samples();
-            renderer.locked_seed = sampling.seed();
+            let make_renderer = || {
+                let mut renderer = AnimSequenceRenderer::new_for_video(
+                    scene,
+                    &frames[0],
+                    width,
+                    height,
+                    samples.max(1),
+                    denoise,
+                    vopts.temporal_stability,
+                    pipeline && gpu_pipeline && frames.len() >= 2 && shutter <= 1e-4,
+                    allow_zero_copy,
+                    device,
+                )
+                .with_display(view, exposure)
+                .with_sample_reuse(reuse_samples);
+                renderer.glass_samples = sampling.glass_samples();
+                renderer.locked_seed = sampling.seed();
+                renderer
+            };
+            let mut renderer = make_renderer();
+            let failover = device != RenderDevice::Gpu || delivery.is_some_and(|p| p.allow_cpu_fallback);
             let require_gpu = device == RenderDevice::Gpu;
             if require_gpu && !renderer.stats.used_gpu {
                 let error = renderer.gpu_session_error.unwrap_or_else(|| {
@@ -1142,15 +1246,33 @@ fn render_clip(
                 return encoder.finish(stdin, Err(error), anim_stats);
             }
             renderer.prepare_cpu_movie(scene, frames);
+            if let Some(log) = &checkpoint {
+                if let Err(e) = renderer.restore_movie_history(
+                    &log.history,
+                    scene,
+                    resumed.checked_sub(1).and_then(|i| frames.get(i)),
+                ) {
+                    return encoder.finish(stdin, Err(e), anim_stats);
+                }
+                renderer.stats.frames_rendered = resumed;
+                renderer.stats.resumed_frames = resumed;
+                renderer.stats.cpu_frames = if renderer.stats.used_gpu {
+                    previous_fallbacks.len()
+                } else {
+                    resumed
+                };
+                renderer.stats.fallback_frames = previous_fallbacks;
+            }
             if paired {
                 renderer.enable_cpu_reprojection();
-                if first_index > 0 {
+                if first_index + resumed > 0 && resumed < input.count {
                     use std::borrow::Cow;
                     let prior = eval_at.map_or_else(
                         || Cow::Borrowed(&frames[0]),
-                        |eval| Cow::Owned(eval(frames[0].frame - 1.)),
+                        |eval| Cow::Owned(eval(frames[0].frame + resumed as f64 - 1.)),
                     );
-                    let warm = renderer.trace_exposure(scene, prior.as_ref(), std::iter::empty(), first_index - 1);
+                    let warm =
+                        renderer.trace_exposure(scene, prior.as_ref(), std::iter::empty(), first_index + resumed - 1);
                     let _ = renderer.resolve_cpu_observation(Some(warm), false);
                     renderer.stats.frames_rendered -= 1;
                     renderer.stats.cpu_frames -= 1;
@@ -1158,7 +1280,7 @@ fn render_clip(
                 }
             }
             // Auto also uses the CPU fallback if no incremental GPU session was created.
-            let mut cpu_shutter = shutter > 1e-4 && !renderer.stats.used_gpu;
+            let cpu_shutter = shutter > 1e-4 && !renderer.stats.used_gpu;
             // Keep the full CPU budget even after a mid-clip Auto fallback.
             let cpu_steps = vopts.pose_budget(true);
             let gpu_steps = vopts.gpu_steps(samples);
@@ -1262,7 +1384,22 @@ fn render_clip(
                 } else {
                     None
                 };
-                let mut timeline = input.iter().enumerate().peekable();
+                let mut after_fallback = None;
+                if let Some(log) = &mut checkpoint {
+                    for i in 0..resumed {
+                        let frame = log
+                            .frame(i, width, height)
+                            .map_err(|e| format!("read movie checkpoint: {e}"))?;
+                        if tx.send(frame).is_err() {
+                            drop(tx);
+                            return writer.join().map_err(|_| "video writer thread panicked".to_string())?;
+                        }
+                    }
+                }
+                if let Some(p) = &mut progress {
+                    p.reset_clock();
+                }
+                let mut timeline = input.iter().enumerate().skip(resumed).peekable();
                 while let Some((i, sample)) = timeline.next() {
                     if require_gpu && writer.is_finished() {
                         // A failed asynchronous completion closes the reader.
@@ -1335,57 +1472,87 @@ fn render_clip(
                     }
                     let sample_index = first_index + i;
                     let seed = renderer.frame_seed(sample_index);
-                    let pending = if require_gpu || (shutter > 1e-4 && !cpu_shutter) {
-                        // Fail before either the single-frame renderer or the CPU
-                        // shutter can retry a failed submission. Drain previously
-                        // queued frames before handing the error to Encoder::finish.
-                        match renderer.try_gpu_frame(
-                            scene,
-                            fr,
-                            cam_end_owned.as_ref(),
-                            &subframes,
-                            sample_index,
-                            pipeline,
-                        ) {
-                            Ok(pending) => pending,
-                            Err(error) if !require_gpu => {
-                                // GPU poses start each exposure interval. CPU integration
-                                // needs its midpoint, including on this first failed frame.
-                                eprintln!("nb: GPU shutter failed ({error}), using CPU for remaining exposures");
-                                cpu_shutter = true;
-                                renderer.switch_shutter_to_cpu(i);
-                                let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
-                                renderer.trace_exposure(scene, fr, poses.map(std::borrow::Cow::Owned), sample_index)
+                    #[cfg(all(test, target_os = "macos"))]
+                    delivery_tests::inject_at_frame(i);
+                    let mut fallback = false;
+                    let pending =
+                        if require_gpu || (renderer.stats.used_gpu && (shutter > 1e-4 || checkpoint.is_some())) {
+                            // Fail before either the single-frame renderer or the CPU
+                            // shutter can retry a failed submission. Drain previously
+                            // queued frames before handing the error to Encoder::finish.
+                            match renderer.try_gpu_frame(
+                                scene,
+                                fr,
+                                cam_end_owned.as_ref(),
+                                &subframes,
+                                sample_index,
+                                pipeline,
+                            ) {
+                                Ok(pending) => {
+                                    // A successful native frame supersedes the previous CPU filter.
+                                    if let Some(denoiser) = after_fallback.take() {
+                                        renderer.stats.denoiser = denoiser;
+                                    }
+                                    pending
+                                }
+                                Err(error) if failover => {
+                                    // Discard the failed session: its AS, sample buffers or
+                                    // display history may have been only partially written.
+                                    let number = fr.frame as u32;
+                                    eprintln!("nb: GPU video frame {number} failed ({error}), CPU for this frame only");
+                                    after_fallback.get_or_insert(renderer.stats.denoiser);
+                                    renderer.switch_shutter_to_cpu(i);
+                                    let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
+                                    let image = renderer.trace_exposure(
+                                        scene,
+                                        fr,
+                                        poses.map(std::borrow::Cow::Owned),
+                                        sample_index,
+                                    );
+                                    renderer.stats.fallback_frames.push(number);
+                                    fallback = true;
+                                    // Free the failed session before allocating another full
+                                    // scene. Carry counters, never its render state.
+                                    #[cfg(target_os = "macos")]
+                                    let previous = renderer.gpu.take().map(|g| g.profile());
+                                    let stats = std::mem::take(&mut renderer.stats);
+                                    renderer = make_renderer();
+                                    #[cfg(target_os = "macos")]
+                                    if let (Some(gpu), Some(profile)) = (&mut renderer.gpu, previous) {
+                                        gpu.inherit_movie_profile(&profile);
+                                    }
+                                    renderer.stats = stats;
+                                    image
+                                }
+                                Err(error) => {
+                                    drop(tx);
+                                    writer
+                                        .join()
+                                        .map_err(|_| "video writer thread panicked".to_string())??;
+                                    return Err(format!("GPU video frame {i} failed: {error}"));
+                                }
                             }
-                            Err(error) => {
-                                drop(tx);
-                                writer
-                                    .join()
-                                    .map_err(|_| "video writer thread panicked".to_string())??;
-                                return Err(format!("GPU video frame {i} failed: {error}"));
-                            }
-                        }
-                    } else if let Some(image) = holds.as_ref().and_then(|cache| cache.get(seed)) {
-                        renderer.stats.frames_rendered += 1;
-                        renderer.stats.cpu_frames += 1;
-                        renderer.stats.static_reuse_frames += 1;
-                        PendingAnimFrame::CpuHold(image)
-                    } else if cpu_shutter {
-                        // Ready frames have no GPU post queue. The CPU finish
-                        // step already applied the single display transform.
-                        let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
-                        renderer.trace_exposure(scene, fr, poses.map(std::borrow::Cow::Owned), sample_index)
-                    } else if pipeline || paired {
-                        renderer.trace_frame(scene, fr, cam_end_owned.as_ref(), &subframes, sample_index)
-                    } else {
-                        PendingAnimFrame::Ready(renderer.render_frame(
-                            scene,
-                            fr,
-                            cam_end_owned.as_ref(),
-                            &subframes,
-                            sample_index,
-                        ))
-                    };
+                        } else if let Some(image) = holds.as_ref().and_then(|cache| cache.get(seed)) {
+                            renderer.stats.frames_rendered += 1;
+                            renderer.stats.cpu_frames += 1;
+                            renderer.stats.static_reuse_frames += 1;
+                            PendingAnimFrame::CpuHold(image)
+                        } else if cpu_shutter {
+                            // Ready frames have no GPU post queue. The CPU finish
+                            // step already applied the single display transform.
+                            let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
+                            renderer.trace_exposure(scene, fr, poses.map(std::borrow::Cow::Owned), sample_index)
+                        } else if pipeline || paired {
+                            renderer.trace_frame(scene, fr, cam_end_owned.as_ref(), &subframes, sample_index)
+                        } else {
+                            PendingAnimFrame::Ready(renderer.render_frame(
+                                scene,
+                                fr,
+                                cam_end_owned.as_ref(),
+                                &subframes,
+                                sample_index,
+                            ))
+                        };
                     if tune && (renderer.stats.cpu_frames > 0 || renderer.stats.single_frame_gpu_frames > 0) {
                         // The incremental Metal session cannot resume. Discard
                         // partial counts so fallback frames never look dual.
@@ -1416,12 +1583,18 @@ fn render_clip(
                         pending
                     };
                     if let Some(frame) = renderer.resolve_cpu_observation(Some(pending), centered) {
+                        if let Some(log) = &mut checkpoint {
+                            renderer.save_movie_history(&mut log.history)?;
+                            commit_frame(log, &mut progress, &frame, fallback)?;
+                        } else if let Some(p) = &mut progress {
+                            p.record(i + 1, fallback);
+                        }
                         if tx.send(frame).is_err() {
                             break;
                         }
                     }
                 }
-                if centered && !writer.is_finished() {
+                if centered && resumed < input.count && !writer.is_finished() {
                     // An aligned cut gets the same right neighbour as the
                     // full sequence. A self-contained clip ends here.
                     let following = input.has_next.then(|| {
@@ -1442,6 +1615,9 @@ fn render_clip(
                         frame
                     });
                     if let Some(frame) = renderer.resolve_cpu_observation(following, true) {
+                        if let Some(log) = &mut checkpoint {
+                            commit_frame(log, &mut progress, &frame, false)?;
+                        }
                         let _ = tx.send(frame);
                     }
                 }
@@ -1489,7 +1665,32 @@ fn render_clip(
         }
     };
 
-    encoder.finish(stdin, write_res, anim_stats)
+    let stats = encoder.finish(stdin, write_res, anim_stats)?;
+    if let Some(log) = checkpoint {
+        log.finish();
+    }
+    Ok(stats)
+}
+
+fn commit_frame(
+    log: &mut checkpoint::Checkpoint,
+    progress: &mut Option<progress::Progress>,
+    frame: &PendingAnimFrame,
+    fallback: bool,
+) -> Result<(), String> {
+    let pixels = match frame {
+        PendingAnimFrame::Ready(img) => &img.rgba,
+        PendingAnimFrame::CpuHold(img) => &img.rgba,
+        #[cfg(any(target_os = "macos", feature = "cuda"))]
+        _ => return Err("cannot checkpoint an unfinished video frame".into()),
+    };
+    let p = progress.as_mut().expect("delivery progress");
+    log.commit(pixels, fallback, p.seconds())
+        .map_err(|e| format!("write movie checkpoint: {e}"))?;
+    p.record(log.done, fallback);
+    #[cfg(test)]
+    delivery_tests::stop_at_commit(log.done)?;
+    Ok(())
 }
 
 #[cfg(test)]

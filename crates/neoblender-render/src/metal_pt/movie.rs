@@ -1,0 +1,311 @@
+//! Transaction boundary for fixed-rate animation commands. Keep sample grouping
+//! (including shutter weights and floating point addition order) unchanged.
+//! Only split the image, so this works down to one sample per command.
+use super::*;
+
+impl ShutterGrid {
+    // Use the same global probe lattice across retries. A strip can split a
+    // tile, so the first probe never moves to the new strip's local origin.
+    pub(super) fn probes(self, p: Params, row: usize, rows: usize) -> Option<Params> {
+        let mut probes = self.params(p);
+        let first = (self.height - 1) % Self::STRIDE;
+        let before = |y: usize| (y as u32).saturating_sub(first).div_ceil(Self::STRIDE);
+        let begin = before(row);
+        probes.height = before(row + rows) - begin;
+        probes.win_y += begin * Self::STRIDE;
+        probes.replay_offset += begin * probes.width;
+        probes.sample_group = 0;
+        (probes.height > 0).then_some(probes)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Film {
+    saved: Vec<u8>,
+    cap: usize,
+    row: usize,
+    pressure: crate::metal_budget::Pressure,
+}
+
+impl Film {
+    pub fn start(&mut self, height: usize) {
+        self.cap = height;
+        self.row = 0;
+    }
+
+    pub fn band(&mut self, params: &Params, wave: bool) -> (usize, usize) {
+        // Keep even a first, uncalibrated command bounded. Divide into
+        // roughly equal strips instead of leaving one tiny tail per pass.
+        const PATHS: usize = 1 << 20;
+        let height = params.height as usize;
+        let per_row = params.width as usize * params.sample_count as usize;
+        let align = if wave { 8 } else { 1 };
+        let limit = ((PATHS / per_row) / align).max(1) * align;
+        let bands = height.div_ceil(limit);
+        self.cap = self.cap.min(height.div_ceil(bands).div_ceil(align) * align);
+        (self.row, self.cap.min(height - self.row))
+    }
+
+    fn reduce(&mut self, rows: usize, alignment: usize) -> bool {
+        // The wavefront ray generator launches complete 8x8 threadgroups.
+        // Never generate rays across a non-final strip boundary.
+        if rows <= alignment {
+            return false;
+        }
+        self.cap = rows.div_ceil(2).div_ceil(alignment) * alignment;
+        true
+    }
+
+    // Commit exactly one strip. False means the caller must encode the same
+    // Sobol interval again at the current row (possibly a shorter strip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit(
+        &mut self,
+        commands: &mut TraceCommands,
+        cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        acc: &AccPool,
+        params: &Params,
+        rows: usize,
+        wave: bool,
+        replay: Option<&Params>,
+    ) -> Result<bool, TraceFailure> {
+        let width = params.width as usize;
+        let height = params.height as usize;
+        let first = self.row * width;
+        let pixels = rows * width;
+        let (offset, count) = replay.map_or((0, 0), |p| {
+            (p.replay_offset as usize, p.width as usize * p.height as usize)
+        });
+        let ranges = [(first, pixels), (offset, count)];
+        let len = pixels + count;
+        let planes = [&acc.acc_c, &acc.acc_a, &acc.acc_n];
+        let start = params.sample_start;
+        if start > 0 {
+            self.saved.resize(3 * len * 16, 0);
+            for (buf, dst) in planes.iter().zip(self.saved.chunks_exact_mut(len * 16)) {
+                // SAFETY: the previous submission completed. This lease owns
+                // the three shared planes and the optional sparse replay tail.
+                let mut at = 0;
+                for (index, n) in ranges {
+                    let src = unsafe { bytes(buf, index, n) };
+                    dst[at..at + src.len()].copy_from_slice(src);
+                    at += src.len();
+                }
+            }
+        }
+        cb.commit();
+        cb.waitUntilCompleted();
+        let status = completed(&cb);
+        let interrupted = crate::metal_budget::interrupted(&cb);
+        // A successful status alone cannot certify a whole image. Check the
+        // fresh path count before making this band the next rollback point.
+        let expected = start + params.sample_count;
+        let check = status.and_then(|_| {
+            // SAFETY: completed command, checked lease extent, float4 storage.
+            for (index, n) in ranges {
+                let counts = unsafe { bytes(&acc.acc_a, index, n) };
+                check_shutter_counts(bytemuck::cast_slice(counts), expected)?;
+            }
+            if let Some(probes) = replay {
+                // A lost intersection can still advance the count. Certify its
+                // radiance and guides before throwing away this rollback point.
+                #[cfg(test)]
+                if CORRUPT.get() == Some(start) {
+                    CORRUPT.set(None);
+                    // SAFETY: completed, exclusively owned replay buffer.
+                    unsafe {
+                        acc.acc_c
+                            .contents()
+                            .as_ptr()
+                            .cast::<f32>()
+                            .add(offset * 4)
+                            .write(f32::NAN)
+                    };
+                }
+                let stride = ShutterGrid::STRIDE as usize;
+                let x0 = (probes.win_x - params.win_x) as usize;
+                let y0 = (probes.win_y - params.win_y) as usize - self.row;
+                for buf in planes {
+                    // SAFETY: the film and this band's probe rows are now complete.
+                    let film: &[[f32; 4]] = bytemuck::cast_slice(unsafe { bytes(buf, first, pixels) });
+                    let refs: &[[f32; 4]] = bytemuck::cast_slice(unsafe { bytes(buf, offset, count) });
+                    for (i, sample) in refs.iter().enumerate() {
+                        let x = x0 + i % probes.width as usize * stride;
+                        let y = y0 + i / probes.width as usize * stride;
+                        if film[y * width + x] != *sample {
+                            return Err(format!("shutter replay mismatch at ({x}, {})", self.row + y));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+        #[cfg(test)]
+        let (check, interrupted) = inject(check, interrupted, start, self.row, rows);
+        if let Err(error) = check {
+            if (!interrupted && cb.status() != MTLCommandBufferStatus::Completed)
+                || !self.reduce(rows, if wave { 8 } else { 1 })
+            {
+                // Fatal to this film, not to the next frame. In particular,
+                // do not let the legacy unverified-film guard rewind a shutter.
+                return Err(TraceFailure::Fatal(error));
+            }
+            if start > 0 {
+                for (buf, src) in planes.iter().zip(self.saved.chunks_exact(len * 16)) {
+                    // SAFETY: same exclusive ranges as above, even a failed
+                    // command has stopped writing before rollback.
+                    let mut at = 0;
+                    for (index, n) in ranges {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.as_ptr().add(at),
+                                buf.contents().as_ptr().cast::<u8>().add(index * 16),
+                                n * 16,
+                            );
+                        }
+                        at += n * 16;
+                    }
+                }
+            }
+            // Sample zero overwrites the entire band; never read its old bytes.
+            eprintln!(
+                "nb: Metal video sample {start}, row {}: {error}; retrying with {} rows",
+                self.row, self.cap
+            );
+            return Ok(false);
+        }
+        // Timing only influences future work. A valid film is not invalidated
+        // by unavailable driver timestamps or a temporarily busy desktop.
+        if rows == self.cap
+            && self
+                .pressure
+                .observe([cb.GPUStartTime(), cb.GPUEndTime()], crate::metal_budget::LIMIT_MS)
+                .unwrap_or(false)
+        {
+            self.reduce(rows, if wave { 8 } else { 1 });
+        }
+        commands.push(cb);
+        self.row += rows;
+        if self.row < height {
+            return Ok(false);
+        }
+        self.row = 0;
+        Ok(true)
+    }
+}
+
+// SAFETY: caller holds an exclusive, idle film lease with initialized data.
+unsafe fn bytes(buf: &Buffer, first: usize, len: usize) -> &[u8] {
+    assert!(first + len <= buf.length() / 16);
+    std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>().add(first * 16), len * 16)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CORRUPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static FAULTS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static VISITS: std::cell::RefCell<Vec<(u32, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn inject(
+    result: Result<(), String>,
+    interrupted: bool,
+    start: u32,
+    row: usize,
+    rows: usize,
+) -> (Result<(), String>, bool) {
+    VISITS.with(|v| v.borrow_mut().push((start, row, rows)));
+    if result.is_ok() && FAULTS.with(|f| f.borrow_mut().pop_if(|s| *s == start).is_some()) {
+        // Report failure *after* writing. A missing rollback double counts.
+        (Err("simulated Impacting Interactivity".into()), true)
+    } else {
+        (result, interrupted)
+    }
+}
+
+// Preview mode reprojects previous primary hits and raw radiance in addition
+// to display history. These two planes live in private GPU buffers. Rebuild
+// vertices and camera from the matching timeline, never deserialize pointers,
+// shader constants or acceleration structures.
+impl GpuAnimSession {
+    pub(crate) fn inherit_movie_profile(&mut self, previous: &GpuAnimProfile) {
+        self.profile.add(previous);
+    }
+
+    pub(crate) fn save_radiance(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        let Some(hist) = &self.history else { return Ok(()) };
+        let bytes = hist.cap * 16;
+        let buffer = self
+            .g
+            .dev
+            .newBufferWithLength_options(2 * bytes, MTLResourceOptions::StorageModeShared)
+            .ok_or("movie history staging buffer")?;
+        let cb = self.g.queue.commandBuffer().ok_or("movie readback")?;
+        let blit = cb.blitCommandEncoder().ok_or("movie readback encoder")?;
+        for (i, src) in [&hist.old_hits, &hist.old_c].into_iter().enumerate() {
+            // SAFETY: both planes contain one 16-byte record per pixel.
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(src, 0, &buffer, i * bytes, bytes);
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        wait_anim_command(&cb, "history readback")?;
+        out.extend(hist.frame_seq.to_le_bytes());
+        // SAFETY: the completed blit initialized the entire shared buffer.
+        out.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), 2 * bytes)
+        });
+        Ok(())
+    }
+
+    pub(crate) fn restore_radiance(&mut self, cam: &Camera, w: u32, h: u32, data: &[u8]) -> Result<(), String> {
+        let n = w as usize * h as usize;
+        let bytes = n * 16;
+        if data.len() != 4 + 2 * bytes {
+            return Err("invalid movie radiance size".into());
+        }
+        let seq = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let data = &data[4..];
+        // The history kernel indexes geometry by the second word of a hit.
+        for hit in data[..bytes].chunks_exact(16) {
+            let tri = u32::from_ne_bytes(hit[4..8].try_into().unwrap());
+            if tri != u32::MAX && tri as usize >= self.tri_to_slot.len() {
+                return Err("invalid movie history triangle".into());
+            }
+        }
+        let mut hist = AnimHistory::new(&self.g.dev, n, self.b_triv.length())?;
+        hist.frame_seq = seq;
+        hist.params = Some(self.animation_params(cam, None, crate::pathtracer::Window::full(w, h), 0, 1, 1, 0, 0.));
+        let buffer = self
+            .g
+            .dev
+            .newBufferWithLength_options(2 * bytes, MTLResourceOptions::StorageModeShared)
+            .ok_or("movie history upload buffer")?;
+        let cb = self.g.queue.commandBuffer().ok_or("movie history upload")?;
+        let blit = cb.blitCommandEncoder().ok_or("movie history upload encoder")?;
+        // SAFETY: sizes match the validated hit/color planes. The same trace
+        // queue has already received the previous pose's vertex update.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.contents().as_ptr().cast::<u8>(), data.len());
+            for (i, dst) in [&hist.old_hits, &hist.old_c].into_iter().enumerate() {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&buffer, i * bytes, dst, 0, bytes);
+            }
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &self.b_triv,
+                0,
+                &hist.old_triv,
+                0,
+                self.b_triv.length(),
+            );
+        }
+        blit.endEncoding();
+        cb.commit();
+        wait_anim_command(&cb, "history upload")?;
+        self.finish_trace(&TraceCommands::default())
+            .map_err(|e| e.to_string())?;
+        self.history = Some(hist);
+        Ok(())
+    }
+}
