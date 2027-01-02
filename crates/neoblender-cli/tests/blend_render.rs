@@ -160,6 +160,8 @@ fn fixture(case: &str) -> std::path::PathBuf {
         "linked_input.py"
     } else if case == "shutter" {
         "shutter.py"
+    } else if case == "fields" {
+        "fields.py"
     } else if case == "mattes" {
         "mattes.py"
     } else {
@@ -663,5 +665,30 @@ fn linked_image_and_library_changes_invalidate_completed_exports() {
     let larger = render("geometry.png", "stored");
     assert_ne!(green, larger);
     assert_eq!(larger, render("uncached.png", "off"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+fn overlapping_slabs_preserve_both_optical_depths_and_procedural_displacement() {
+    let dir = fixture("fields");
+    let result = invoke(&dir, &["fields.blend", "--samples", "8", "--out", "film.png"], true);
+    let details = &result["artifacts"][0]["details"];
+    assert!(
+        details["stats"]["displaced_vertices"].as_u64().unwrap_or(0) > 4,
+        "{result}"
+    );
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("film.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut bytes).unwrap();
+    assert_eq!((info.width, info.height), (128, 48));
+    let gray = |x: usize| i32::from(bytes[4 * (24 * 128 + x)]);
+    // sRGB(exp(-depth)), away from the filtered edges.
+    for (x, value) in [(6, 255), (32, 163), (64, 103), (96, 163), (121, 255)] {
+        assert!((gray(x) - value).abs() < 6, "x={x}, actual {}: {result}", gray(x));
+    }
     fs::remove_dir_all(dir).unwrap();
 }

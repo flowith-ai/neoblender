@@ -11,10 +11,47 @@ paths = [bench / "huge", bench / "huge/bridge", bench / "integrated/compat"]
 with patch.object(sys, "path", [*map(str, paths), *sys.path]):
     from atlas_surface import Surface
     from node_graph import Unsupported
+    from displacement import displacement_source
     from surfaces import ProjectSurface, disconnect_muted
 
 
 class Graph(unittest.TestCase):
+    def test_reroutes_reach_the_same_displacement_driver_and_reject_cycles(self):
+        class Node:
+            type = "REROUTE"
+            name = "Wire"
+
+        driver = SimpleNamespace(type="DISPLACEMENT")
+        link = SimpleNamespace(from_node=driver)
+        socket = SimpleNamespace(is_linked=True, links=[link])
+        wire = Node()
+        wire.inputs = [socket]
+        outer = SimpleNamespace(is_linked=True, links=[SimpleNamespace(from_node=wire)])
+        self.assertIs(displacement_source(outer), driver)
+        link.from_node = wire
+        with self.assertRaisesRegex(Unsupported, "Wire"):
+            displacement_source(outer)
+
+    def test_tiled_image_preserves_the_name_in_the_approximation(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        tex = SimpleNamespace(name="Albedo", image=SimpleNamespace(name_full="Tiles", source="TILED"))
+        with self.assertRaisesRegex(Unsupported, "Albedo / Tiles: UDIM"):
+            c.image(tex, c.zero, False)
+
+    def test_muted_shader_uses_blender_passthrough(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        source = SimpleNamespace(is_linked=True)
+        node = SimpleNamespace(name="Mix", mute=True)
+        out = SimpleNamespace(type="SHADER", node=node)
+        node.internal_links = [SimpleNamespace(from_socket=source, to_socket=out)]
+        socket = SimpleNamespace(is_linked=True)
+        target = SimpleNamespace(type="SHADER", node=SimpleNamespace(mute=False))
+        def link(s):
+            return SimpleNamespace(from_socket=out if s is socket else target)
+        with patch.object(c, "input_link", side_effect=link), patch.object(Surface, "shader_link") as resolve:
+            c.shader_link(socket, 7, 2)
+            resolve.assert_called_once_with(source, 7, 3)
+
     def test_portals_keep_two_destinations_and_use_hit_position_by_default(self):
         c = ProjectSurface(bench, {}, None, {}, None)
         color = SimpleNamespace(is_linked=False, default_value=(1, 0.5, 0, 1))

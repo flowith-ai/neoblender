@@ -215,6 +215,18 @@ class WorldGraph:
             return hue_sat(read(4), read(0), read(1), read(2), read(3))
         if t == "VALTORGB" and output.name == "Color":
             return ramp_color(node.color_ramp, read(0))
+        if t == "TEX_COORD" and output.name == "Object" and node.object:
+            # For a background hit Cycles uses the ray direction as the
+            # shading *position*. A referenced object therefore translates
+            # the point as well as rotating and scaling it.
+            obj = node.object
+            try:
+                inverse = np.linalg.inv(np.asarray(obj.matrix_world, np.float64))
+            except np.linalg.LinAlgError as error:
+                raise Unsupported(f"{label} / {obj.name}: singular world coordinate transform") from error
+            require(np.isfinite(inverse).all(), f"{label} / {obj.name}: invalid world coordinate transform")
+            transform = inverse.astype(np.float32)
+            return self.direction @ transform[:3, :3].T + transform[:3, 3]
         if t == "TEX_COORD" and not node.object and not node.from_instancer:
             if output.name == "Camera":
                 if self.check_only:
@@ -293,6 +305,8 @@ class WorldGraph:
                     if node.sky_type == "MULTIPLE_SCATTERING"
                     else "spectral single scattering"
                 )
+                if self.skies[node].tabulated:
+                    method = "interpolated sky field"
                 self.issues.add(f"{label}: {method} and filtered solar disc are approximate")
             return self.skies[node].radiance(direction)
         if t == "TEX_ENVIRONMENT" and output.name == "Color":

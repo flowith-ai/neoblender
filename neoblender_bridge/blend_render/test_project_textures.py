@@ -16,6 +16,18 @@ finally:
 
 
 class TextureTests(unittest.TestCase):
+    def test_world_object_applies_the_inverse_affine_matrix_to_ray_positions(self):
+        from directional_world import WorldGraph
+        from types import SimpleNamespace
+
+        graph = WorldGraph(None)
+        graph.direction = np.eye(3, dtype=np.float32)
+        mat = [[0, -2, 0, 3], [2, 0, 0, -1], [0, 0, 1, 0], [0, 0, 0, 1]]
+        obj = SimpleNamespace(name="Frame", matrix_world=mat)
+        coord = SimpleNamespace(type="TEX_COORD", name="Coordinates", object=obj)
+        sampled = graph.evaluate(coord, SimpleNamespace(name="Object"), 0)
+        np.testing.assert_array_equal(sampled, [[0.5, 1, 0], [1, 1.5, 0], [0.5, 1.5, 1]])
+
     def test_project_weld_preserves_pointiness_and_reduction_order(self):
         rng = np.random.default_rng(987)
         points = rng.integers(-3, 4, (200, 3)).astype(np.float32)

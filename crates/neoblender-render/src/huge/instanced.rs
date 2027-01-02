@@ -192,6 +192,8 @@ struct Spec {
     #[serde(default)]
     camera_medium: Option<usize>,
     #[serde(default)]
+    paired_media: bool,
+    #[serde(default)]
     camera_environment: Option<[u32; 3]>,
     #[serde(default)]
     fast_gi: Option<[f32; 3]>,
@@ -397,7 +399,9 @@ fn opaque_for_shadow(m: &Value) -> bool {
     g["leaves"].as_array().unwrap().iter().all(|l| {
         let reg = |i: usize| l[2][i].as_u64().unwrap() as usize;
         match l[0].as_u64().unwrap() {
-            6 | 16 => zero[reg(0)],
+            // A Ray Portal redirects a camera path. A straight shadow
+            // segment cannot propagate through its destination.
+            6 => zero[reg(0)],
             0 => ops[reg(7)][0] == "constant" && ops[reg(7)][3][0][0].as_f64() == Some(1.),
             11..=13 => false,
             _ => true,
@@ -672,7 +676,7 @@ impl Shadows {
         for l in graph["leaves"].as_array()? {
             let reg = |i: usize| l[2][i].as_u64().unwrap() as usize;
             match l[0].as_u64()? {
-                6 | 16 => {
+                6 => {
                     live[reg(0)] = true;
                     live[reg(1)] = true;
                     terms.push((reg(0), reg(1), false));
@@ -1022,6 +1026,12 @@ fn render_inner<'scope>(
     }
     if spec.project && spec.light_tree && spec.lamps.iter().any(|l| l[0][3] == 0.) {
         debug.push_str("#define NB_TREE_RECTANGLES 1\n");
+    }
+    if spec.paired_media {
+        if !spec.project || spec.stats.placements >= 65535 || spec.light_links {
+            return Err("invalid paired volume layout".into());
+        }
+        debug.push_str("#define NB_PAIRED_MEDIA 1\n");
     }
     if let Some(id) = spec.camera_medium {
         if !spec.project || id >= spec.stats.placements as usize {
@@ -4132,6 +4142,7 @@ mod tests {
             round_strands: false,
             light_links: false,
             camera_medium: None,
+            paired_media: false,
             camera_environment: None,
             fast_gi: None,
             environment: None,
@@ -4185,6 +4196,15 @@ mod tests {
         m["node_graph"]["leaves"][0][2][23] = json!(0);
         m["node_graph"]["leaves"][0][0] = json!(7);
         assert!(may_emit(&m));
+    }
+
+    #[test]
+    fn portal_cannot_transmit_a_straight_shadow_segment() {
+        assert!(opaque_for_shadow(&material(16)));
+        let mut mixed = material(16);
+        let null = material(6)["node_graph"]["leaves"][0].clone();
+        mixed["node_graph"]["leaves"].as_array_mut().unwrap().push(null);
+        assert!(!opaque_for_shadow(&mixed));
     }
 
     #[test]

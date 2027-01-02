@@ -279,7 +279,16 @@ class ProjectSurface(Surface):
                 self.sources[name] = f"{node.name} ({node.type})"
         if not node.mute and node.type == "UVMAP" and node.uv_map and shift:
             require(not node.from_instancer, "instancer UV")
-            return self._shifted_uv(node.uv_map, shift)
+            return self._shifted_channel("uv", node.uv_map, shift)
+        if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "GEOMETRY" and shift:
+            # A named attribute may carry procedural coordinates. Offset
+            # the interpolation weights before evaluating the height graph.
+            if out.name in {"Color", "Vector", "Fac", "Factor"}:
+                value = self._shifted_channel("attr", node.attribute_name, shift)
+                if out.name in {"Fac", "Factor"}:
+                    third = self.literal(1.0 / 3)
+                    return self.emit("vector", [value, third, self.zero, self.zero], 8)
+                return value
         if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "INSTANCER":
             require(bool(node.attribute_name), "empty instancer attribute")
             if not hasattr(self, "instance_sources"):
@@ -329,11 +338,15 @@ class ProjectSurface(Surface):
                     self.issues.append(warning)
         return result
 
-    def _shifted_uv(self, name, shift):
-        # A named UV layer lives in a separate corner channel. Differentiate
-        # its barycentric interpolation, not the active UV map. Nested bumps
+    def image(self, n, uv, alpha):
+        if n.image and n.image.source == "TILED":
+            raise Unsupported(f"{n.name} / {n.image.name_full}: UDIM texture unavailable, color and masks may differ")
+        return super().image(n, uv, alpha)
+
+    def _shifted_channel(self, kind, name, shift):
+        # Use the named channel's barycentric interpolation. Nested bumps
         # translate in both directions before evaluating the texture.
-        center = self.channel("uv", name, 1)
+        center = self.channel(kind, name, 1)
         base = self.ops[center][1] - 1
         if isinstance(shift, tuple):
             dx, dy = shift
@@ -444,6 +457,15 @@ class ProjectSurface(Surface):
         return self.emit("rotate", [source, center, vector, get("Angle")], int(node.invert))
 
     def shader_link(self, socket, weight, depth):
+        # Blender supplies a specific passthrough socket for each muted
+        # output. Follow that wire even when the output is a closure.
+        if socket.is_linked:
+            out = self.input_link(socket).from_socket
+            if out.node.mute and out.type == "SHADER":
+                link = next((e for e in out.node.internal_links if e.to_socket == out), None)
+                if link and link.from_socket.is_linked:
+                    require(depth < 24, f"{out.node.name}: recursive shader passthrough")
+                    return self.shader_link(link.from_socket, weight, depth + 1)
         # Blender implicitly converts a color connected to a shader input
         # into unit-strength emission, including inside Add/Mix Shader.
         if socket.is_linked and self.input_link(socket).from_socket.type in {"RGBA", "VECTOR", "VALUE"}:
@@ -571,13 +593,25 @@ class ProjectSurface(Surface):
                 )
             transmission = n.inputs["Transmission Weight"]
             normal = n.inputs["Normal"]
-            if normal.is_linked and (transmission.is_linked or transmission.default_value > 0):
+            if normal.is_linked:
                 source = normal.links[0].from_node
                 if source.type == "BUMP" and not source.mute:
-                    self.issues.append(
-                        f"{source.name} (BUMP) on transmissive surface: projected pixel footprint, "
-                        "reflected highlights and refracted detail can differ"
-                    )
+                    metallic = n.inputs["Metallic"]
+                    if transmission.is_linked or transmission.default_value > 0:
+                        self.issues.append(
+                            f"{source.name} (BUMP) on transmissive surface: projected pixel footprint, "
+                            "reflected highlights and refracted detail can differ"
+                        )
+                    elif metallic.is_linked or metallic.default_value > 0:
+                        self.issues.append(
+                            f"{source.name} (BUMP) on reflective surface: projected pixel footprint, "
+                            "fine ripples may produce sharper reflections"
+                        )
+                    if sss.is_linked or sss.default_value > 0:
+                        self.issues.append(
+                            f"{source.name} (BUMP) with subsurface scattering: the native walk "
+                            "can change the tint and contrast of fine surface detail"
+                        )
         if n.type in ("BSDF_GLASS", "BSDF_REFRACTION") and n.distribution == "BECKMANN":
             roughness = n.inputs["Roughness"]
             if roughness.is_linked or roughness.default_value:

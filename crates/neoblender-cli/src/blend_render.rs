@@ -147,6 +147,7 @@ mod project {
         "neoblender_bridge/blend_render/finish.py",
         "neoblender_bridge/blend_render/compositor.py",
         "neoblender_bridge/blend_render/displacement_values.py",
+        "neoblender_bridge/blend_render/displacement_field.py",
         "neoblender_bridge/blend_render/surfaces.py",
         "neoblender_bridge/blend_render/fragments.py",
         "neoblender_bridge/blend_render/pencil.py",
@@ -159,6 +160,7 @@ mod project {
         "neoblender_bridge/blend_render/directional_world.py",
         "neoblender_bridge/blend_render/hosek.py",
         "neoblender_bridge/blend_render/atmosphere.py",
+        "neoblender_bridge/blend_render/sky_field.py",
         "neoblender_bridge/blend_render/hosek_xyz.csv",
     ];
 

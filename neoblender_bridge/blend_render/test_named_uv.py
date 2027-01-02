@@ -27,6 +27,19 @@ class NamedUV(unittest.TestCase):
         self.assertEqual([op[:2] for op in ops], [["channel_data", m] for m in (9, 13, 14)])
         self.assertEqual([op[3][0][0] for op in ops[1:]], [0.25, 0.25])
 
+    def test_geometry_attribute_vectors_are_sampled_at_each_bump_offset(self):
+        c = self.c
+        c.bump_width = 0.75
+        node = Stub(type="ATTRIBUTE", name="Coordinates", attribute_type="GEOMETRY",
+                    attribute_name="rest", mute=False)
+        pin = Stub(name="Vector", node=node)
+        ops = [c.ops[c.output(pin, axis)] for axis in range(3)]
+        self.assertEqual(c.channels, [("attr", "mask"), ("attr", "rest")])
+        self.assertEqual([op[1] for op in ops], [9, 13, 14])
+        self.assertEqual(ops[2][3][0][0], 0.75)
+        pin.name = "Fac"
+        self.assertEqual(c.ops[c.output(pin, 1)][:2], ["vector", 8])
+
     def test_nested_offsets_are_combined_in_coordinate_space(self):
         c = self.c
         center = c.output(self.pin, 0)
