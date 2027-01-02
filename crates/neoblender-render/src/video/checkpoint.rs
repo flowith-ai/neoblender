@@ -239,6 +239,15 @@ impl Checkpoint {
         Ok(())
     }
 
+    /// A driver can report a device fault one frame after the first
+    /// corrupt pixels. Keep the alternate history slot and force a fresh
+    /// read through recover() before any more frames can be appended.
+    #[cfg(target_os = "macos")]
+    pub fn discard_last(self) -> io::Result<()> {
+        self.file.set_len(self.offset(self.done.saturating_sub(1)))?;
+        self.file.sync_data()
+    }
+
     pub fn finish(self) {
         if let Err(e) = fs::remove_file(&self.path) {
             eprintln!("nb: cannot remove completed checkpoint {}: {e}", self.path.display());

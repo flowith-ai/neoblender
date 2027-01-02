@@ -428,7 +428,7 @@ fn run(
 ) -> Result<(), String> {
     let cmd = queue.commandBuffer().ok_or("transport command")?;
     encode(&cmd, pso, p, buffers, size)?;
-    cmd.commit();
+    crate::metal_work::commit(&cmd)?;
     cmd.waitUntilCompleted();
     if cmd.status() != MTLCommandBufferStatus::Completed {
         let msg = cmd
