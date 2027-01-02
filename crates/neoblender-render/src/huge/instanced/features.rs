@@ -12,6 +12,7 @@ pub(super) struct Features {
     pub(super) holdout: bool,
     pub(super) camera_mattes: bool,
     pub(super) object_transform: bool,
+    pub(super) radial: bool,
     pub(super) mixed: bool,
     pub(super) generated_shift: bool,
     pub(super) bump: bool,
@@ -46,6 +47,7 @@ impl Features {
             .iter()
             .any(|op| op[0] == "channel_data" && op[1].as_u64().is_some_and(|mode| matches!(mode % 8, 5 | 6)));
         self.object_transform |= self.project && ops.iter().any(|op| op[0] == "object_transform");
+        self.radial |= ops.iter().any(|op| op[0] == "radial_tiling");
         self.hosek |= ops.iter().any(|op| op[0] == "hosek_sky");
         self.bump |= ops.iter().any(|op| op[0] == "bump");
         self.queries |= ops.iter().any(|op| op[0] == "occlusion" || op[0] == "raycast");

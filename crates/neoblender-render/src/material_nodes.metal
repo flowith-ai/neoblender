@@ -792,6 +792,8 @@ inline float node_gabor(float3 p, float frequency, float anis, float3 orientatio
     return (mode&3u)==0u?.5f+.5f*z.y/norm:(mode&3u)==1u?.5f+atan2(z.y,z.x)/TAU_F:length(z)/norm;
 }
 
+// NB_RADIAL_LIBRARY
+
 // Project programs are validated before this mask is built. Retain the full
 // instruction set for every other consumer of the shared node library.
 #ifdef NB_PROJECT_OPS
@@ -1210,6 +1212,39 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             break;
         }
 #ifdef NB_PROJECT_CAPTURE
+#ifdef NB_RADIAL_TILING
+        case 56: {
+            uint field=mode & 3u;
+            float sides=max(b.x,2.f);
+            if(field==1u)val=float3(calculate_out_segment_id(sides,a.xy));
+            else{
+                float4 rad=calculate_out_variables(field==0u,field==2u,(mode&4u)!=0u,sides,saturate(c.x),a.xy);
+                val=field==0u?float3(rad.yx,0.f):float3(field==2u?rad.z:rad.w);
+            }
+            break;
+        }
+#endif
+#if NB_HAS_OP(57)
+        case 57: {
+            float3 x=a*b.x;
+            float warp=r[k.y].x,detail=clamp(c.x,0.f,15.f);
+            if(warp!=0.f)x+=warp*float3(snoise_3d(x+node_offset(0)),snoise_3d(x+node_offset(1)),snoise_3d(x+node_offset(2)));
+            // Each octave modulates the current product, including the
+            // fractional octave. Color channels offset before lacunarity.
+            for(uint axis=0;axis<(mode?3u:1u);++axis){
+                float3 p=axis?x+node_offset(float(axis+2u)):x;
+                float weight=1.f,result=1.f;
+                for(int octave=0;octave<=int(ceil(detail));++octave){
+                    result*=1.f+weight*saturate(detail+1.f-float(octave))*snoise_3d(p);
+                    weight*=max(d.x,0.f);
+                    p*=r[k.x].x;
+                }
+                if(axis)val[axis]=result;
+                else val=float3(result);
+            }
+            break;
+        }
+#endif
 #if NB_HAS_OP(55)
         case 55: {
             // Sorted by source placement, shared by all copies of this mesh.

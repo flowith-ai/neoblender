@@ -693,6 +693,11 @@ class Compiler:
             if t == "TEX_CHECKER":
                 return self.emit("checker", [uv, scale, get(1), get(2)], color)
             if t == "TEX_NOISE":
+                if self.project and n.noise_dimensions == "3D" and n.noise_type == "MULTIFRACTAL":
+                    return self.emit(
+                        "multifractal", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
+                                         get("Distortion")], color,
+                    )
                 if self.project and n.noise_dimensions == "3D" and n.noise_type == "RIDGED_MULTIFRACTAL":
                     return self.emit("ridged", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
                                                 get("Distortion"), get("Offset"), get("Gain")], color)

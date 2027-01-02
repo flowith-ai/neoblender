@@ -435,6 +435,8 @@ impl Program {
                 Some("raycast") if instanced => (53, 3),
                 Some("object_transform") if instanced => (54, 1),
                 Some("instance_value") if instanced => (55, 0),
+                Some("radial_tiling") if instanced => (56, 3),
+                Some("multifractal") if instanced => (57, 6),
                 _ => return Err("unknown node operation".into()),
             };
             let packed = op[0] == "image8";
@@ -473,6 +475,8 @@ impl Program {
                 53 => (mode < 16 || matches!(mode, 16 | 20 | 24 | 28)) && payload == 0,
                 54 => mode < 6 && payload == 0,
                 55 => mode < 5 && payload <= 2_000_000,
+                56 => mode < 8 && payload == 0,
+                57 => mode < 2 && payload == 0,
                 45 => matches!(mode, 0..=2 | 4..=6) && payload == 0,
                 46 => mode <= 3 && payload == 0,
                 47 => mode == 0 && payload == 0,

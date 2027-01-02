@@ -244,6 +244,15 @@ class ProjectSurface(Surface):
             self.issues.append(f"{node.name}: skipping bump derivatives")
             normal = node.inputs["Normal"]
             return self.input(normal, shift) if normal.is_linked else self.coord("Normal", shift)
+        if not node.mute and node.type == "ShaderNodeRadialTiling":
+            field = ("Segment Coordinates", "Segment ID", "Segment Width", "Segment Rotation").index(out.identifier)
+            vector = node.inputs["Vector"]
+            position = self.input(vector, shift) if vector.is_linked else self.coord("Generated", shift)
+            return self.emit(
+                "radial_tiling",
+                [position, self.input(node.inputs["Sides"], shift), self.input(node.inputs["Roundness"], shift)],
+                field + 4 * int(node.normalize),
+            )
         if not node.mute and node.type == "CURVE_FLOAT":
             return self._visit(node, self._float_curve, node, shift)
         if not node.mute and node.type == "INPUT_SCENE_TIME":

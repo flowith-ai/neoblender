@@ -219,6 +219,17 @@ impl Generator<'_> {
                     .replace("// SHADOW_GRAPH", &shadows.source())
             )
     );
+        // Keep the polygon implementation out of ordinary project pipelines.
+        let source = if features.radial {
+            source.replace(
+                "// NB_RADIAL_LIBRARY",
+                include_str!("radial.metal")
+                    .replace("// NB_RADIAL_SHARED", include_str!("radial_tiling_shared.h"))
+                    .as_str(),
+            )
+        } else {
+            source
+        };
         let specialize = !profile && !layouts.bodies.is_empty() && (!shadows.scattering || !layouts.fallback);
         let source = if specialize {
             source.replace("// NB_COMPILED_GRAPH", &layouts.source())

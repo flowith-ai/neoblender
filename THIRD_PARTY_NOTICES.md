@@ -124,3 +124,10 @@ specializes the two-entry distance ordering from
 [fast/src/lone.rt](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/examples/ray_tracer/fast/src/lone.rt)
 to sibling nodes, preserving stable ties. Its four-lane Apple Silicon box test
 uses AArch64 NEON intrinsics. The same Apache license and NOTICE above apply.
+
+## Blender radial tiling
+
+The unmodified `crates/neoblender-render/src/huge/instanced/radial_tiling_shared.h`
+comes from Blender 5.3.0, Cycles kernel source (intern/cycles/kernel/svm).
+Copyright 2024–2025 Blender Authors. Distributed under the Apache License,
+Version 2.0, reproduced in LICENSE. The Metal adaptation is in radial.metal.
