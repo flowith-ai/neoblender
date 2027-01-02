@@ -152,6 +152,22 @@ fn check_geometry(dir: &Path) {
         let s = note.as_str().unwrap();
         s.contains("Window guide") && s.contains("portal")
     }));
+    let crop = invoke(
+        dir,
+        &["crop.blend", "--out", "crop.png", "--samples", "4", "--no-denoise"],
+        true,
+    );
+    let info = &crop["artifacts"][0]["details"];
+    assert_eq!(info["render_window"], serde_json::json!([128, 72, 96, 96]));
+    let mut cropped = png::Decoder::new(fs::File::open(dir.join("crop.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; cropped.output_buffer_size()];
+    let size = cropped.next_frame(&mut pixels).unwrap();
+    assert_eq!((size.width, size.height), (96, 96));
+    assert!(pixels.chunks_exact(4).filter(|p| p[0] > 245).count() > 300);
+    assert!(!pixels.chunks_exact(4).any(|p| p[1] > 245));
+
     let mut reader = png::Decoder::new(fs::File::open(dir.join("rolled.png")).unwrap())
         .read_info()
         .unwrap();
@@ -257,6 +273,10 @@ fn native_combined_passes_through_the_saved_compositor() {
     assert_eq!(details["shared_filter"], false);
     assert!(details["denoiser"].as_str().unwrap().starts_with("oidn_"));
     assert_eq!(details["compositing"], true);
+    assert_eq!(details["retained_writer"], true);
+    assert!(details["timings"]["capture_ms"].as_f64().unwrap() > 0.);
+    assert!(details["timings"]["finish_ms"].as_f64().unwrap() > 0.);
+    assert!(details["timings"]["trace_gpu_ms"].is_number());
     let mut reader = png::Decoder::new(fs::File::open(dir.join("negative.png")).unwrap())
         .read_info()
         .unwrap();

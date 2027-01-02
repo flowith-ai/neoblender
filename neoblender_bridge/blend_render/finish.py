@@ -31,6 +31,15 @@ def image(name, values, color=False):
         rgba = np.ones((h, w, 4), dtype=np.float32)
         rgba[..., :3] = values
         values = rgba
+    if info.get("render_window") and not info["crop_to_border"]:
+        # Blender keeps the full canvas but clears pixels outside the
+        # region on every pass, before any compositor effects.
+        left, top, width, height = info["render_window"]
+        bottom = h - top - height
+        masked = np.zeros_like(values)
+        region = np.s_[bottom : bottom + height, left : left + width]
+        masked[region] = values[region]
+        values = masked
     result = bpy.data.images.new(f"NeoBlender {name}", width=w, height=h, alpha=True, float_buffer=True)
     if not color:
         result.colorspace_settings.name = "Non-Color"
@@ -77,12 +86,15 @@ def load_layer(path, name):
         images[tuple(selection["key"])] = image(selection["kind"], mask)
 
 
-# Read the saved view curves as well as the look, display, exposure and gamma.
-if bpy.ops.wm.open_mainfile(filepath=job["blend"], load_ui=False, use_scripts=False) != {"FINISHED"}:
-    raise ValueError("cannot reload project color settings")
-scene = bpy.context.scene
-if job["frame"] is not None:
-    scene.frame_set(info["frame"])
+# A single-layer still may already own a fully loaded project. Multi-layer
+# jobs and compositor retries always use a clean copy of the original.
+scene = globals().get("retained_scene")
+if scene is None:
+    if bpy.ops.wm.open_mainfile(filepath=job["blend"], load_ui=False, use_scripts=False) != {"FINISHED"}:
+        raise ValueError("cannot reload project color settings")
+    scene = bpy.context.scene
+    if job["frame"] is not None:
+        scene.frame_set(info["frame"])
 if not scene.camera and info["compositing"]:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from fallback_camera import ensure_camera
@@ -105,7 +117,7 @@ if compositing:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from compositor import compose
 
-    for name, path in job["layer_paths"].items():
+    for name, path in job.get("layer_paths", {}).items():
         load_layer(Path(path), name)
     compose(scene, scene.view_layers[primary], images, w, h, folder / "result.png")
 else:
