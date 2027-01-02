@@ -10235,6 +10235,13 @@ impl AnimSequenceRenderer {
         img
     }
 
+    pub(crate) fn uses_movie_oidn(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.movie_output == Output::MetalOidnMovie;
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     pub(crate) fn sync_gpu_stats(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(gpu) = &self.gpu {

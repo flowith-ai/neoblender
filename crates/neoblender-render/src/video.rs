@@ -996,9 +996,25 @@ fn render_clip(
     delivery: Option<Delivery>,
 ) -> Result<AnimRenderStats, String> {
     let metal = sampling.device(device).resolve() != RenderDevice::Cpu;
+    // A reset rebuilds the session. Keep the selected filter across that
+    // boundary even if the new device reports less available memory.
+    let mut resident_filter = false;
     crate::recovery::run(metal, "video rendering", delivery.is_some_and(|d| d.json), |attempt| {
         render_clip_once(
-            scene, input, width, height, mode, vopts, device, view, exposure, sampling, out_path, delivery, attempt,
+            scene,
+            input,
+            width,
+            height,
+            mode,
+            vopts,
+            device,
+            view,
+            exposure,
+            sampling,
+            out_path,
+            delivery,
+            attempt,
+            &mut resident_filter,
         )
     })
 }
@@ -1018,6 +1034,7 @@ fn render_clip_once(
     out_path: &Path,
     delivery: Option<Delivery>,
     attempt: &mut crate::recovery::Attempt,
+    resident_filter: &mut bool,
 ) -> Result<AnimRenderStats, String> {
     let mut device = sampling.device(device);
     let first_index = input.first_index;
@@ -1307,7 +1324,15 @@ fn render_clip_once(
                 renderer
             };
             let mut renderer = make_renderer();
-            let failover = device != RenderDevice::Gpu || delivery.is_some_and(|p| p.allow_cpu_fallback);
+            if !attempt.retrying {
+                *resident_filter = renderer.stats.used_gpu && renderer.uses_movie_oidn();
+            }
+            let replay_oidn = attempt.retrying && *resident_filter;
+            if replay_oidn && !renderer.uses_movie_oidn() {
+                return encoder.finish(stdin, Err("Metal OIDN unavailable on video replay".into()), anim_stats);
+            }
+            let failover =
+                !replay_oidn && (device != RenderDevice::Gpu || delivery.is_some_and(|p| p.allow_cpu_fallback));
             if let Err(error) = attempt.check() {
                 return encoder.finish(stdin, Err(error), anim_stats);
             }
@@ -1567,14 +1592,15 @@ fn render_clip_once(
                             // Fail before either the single-frame renderer or the CPU
                             // shutter can retry a failed submission. Drain previously
                             // queued frames before handing the error to Encoder::finish.
-                            match renderer.try_gpu_frame(
-                                scene,
-                                fr,
-                                cam_end_owned.as_ref(),
-                                &subframes,
-                                sample_index,
-                                pipeline,
-                            ) {
+                            match renderer
+                                .try_gpu_frame(scene, fr, cam_end_owned.as_ref(), &subframes, sample_index, pipeline)
+                                .and_then(|pending| {
+                                    if replay_oidn && renderer.stats.denoiser != "oidn-balanced-metal" {
+                                        Err("Metal OIDN changed during video replay".into())
+                                    } else {
+                                        Ok(pending)
+                                    }
+                                }) {
                                 Ok(pending) => {
                                     // A successful native frame supersedes the previous CPU filter.
                                     if let Some(denoiser) = after_fallback.take() {

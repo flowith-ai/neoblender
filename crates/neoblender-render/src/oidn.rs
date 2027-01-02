@@ -1249,6 +1249,10 @@ unsafe fn execute_plan(
             worker.device_error(message);
         }
         out.and_then(|pixels| {
+            // Place the test notification after a real filter has finished
+            // but before any cross-reset pixels could escape this plan.
+            #[cfg(test)]
+            crate::metal_work::oidn_completed();
             epoch.check().map_err(PlanError::Device)?;
             crate::metal_work::checked_rgb(pixels).map_err(PlanError::Device)
         })

@@ -35,7 +35,9 @@ For a normal denoised, path-traced Metal movie with temporal stability enabled, 
 
 Set `NB_METAL_VIDEO_OIDN=0` to keep the previous video path. Explicit denoisers, special animation modes and the CPU retain their own paths. When memory or Metal OIDN is unavailable at setup the renderer keeps the old video filter. For an A/B comparison, render the full shot with the same frame range and exposure each time.
 
-For stills with alpha traversal, including the default glass presets, `NB_METAL_ALPHA_QUEUE=1` opts into the same larger queue as other quality stills when memory permits. The standard setting is off. Unset it or set it to `0` to disable it. The queue can hold up to 1,048,576 paths instead of 262,144 for a large tiled render. It reuses storage between strips and leaves the sample order, initial transmission grant, pressure checks and command time limit in place. This opt-in needs verification on each device.
+The first large trace strip in a resident movie starts in smaller, aligned pieces. Subsequent strips use the regular budget. After a GPU reset, recovery discards the interrupted output and the preceding frame. A resident movie must recover with the same Metal filter. If it cannot, rendering stops before publishing the movie.
+
+Stills with alpha traversal, including the default glass presets, now use the larger queue when memory permits. Set `NB_METAL_ALPHA_QUEUE=0` to disable it. Unset the variable or set it to `1` to restore automatic selection. A large tiled render can hold up to 1,048,576 paths in place of 262,144. Strips reuse storage. The renderer checks memory and system pressure again after scene upload. Sample order, the initial transmission grant and the command time limit are unchanged.
 
 ## Earlier quality measurements
 

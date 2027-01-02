@@ -8,6 +8,8 @@ thread_local! {
     #[cfg(target_os = "macos")]
     static RESETS: Cell<usize> = const { Cell::new(0) };
     #[cfg(target_os = "macos")]
+    static FILTER_RESETS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(target_os = "macos")]
     static INTERRUPT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -24,6 +26,10 @@ pub fn inject_at_frame(i: usize) {
     if i == 3 && RESETS.get() != 0 {
         RESETS.set(RESETS.get() - 1);
         crate::metal_work::RESET_ON_SUBMIT.set(true);
+    }
+    if i == 3 && FILTER_RESETS.get() != 0 {
+        FILTER_RESETS.set(FILTER_RESETS.get() - 1);
+        crate::metal_work::RESET_ON_OIDN.set(true);
     }
     if INTERRUPT.get() {
         crate::metal_pt::movie::FAULTS.with(|f| {
@@ -170,9 +176,30 @@ fn gpu_matches_cpu_movie_restart_and_isolated_fallback() {
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_device_loss_rewinds_history_even_when_fallback_is_allowed() {
+    reset_at_frame_four(false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_movie_oidn_reset_replays_with_the_same_filter() {
+    if !crate::metal_pt::still_memory_available(512 * 512)
+        || !crate::oidn::resident_metal_available(true)
+        || neoblender_ir::envvar::var("METAL_VIDEO_OIDN").as_deref() == Ok("0")
+        || neoblender_ir::envvar::var("METAL_QUALITY").as_deref() == Ok("0")
+        || neoblender_ir::envvar::var_os("DENOISER").is_some()
+    {
+        return;
+    }
+    reset_at_frame_four(true);
+}
+
+#[cfg(target_os = "macos")]
+fn reset_at_frame_four(oidn: bool) {
     if crate::metal_pt::device_name().is_none() || Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
+    let (w, h, samples) = if oidn { (512, 512, 32) } else { (96, 64, 8) };
+    let resets = if oidn { &FILTER_RESETS } else { &RESETS };
     let mut session = neoblender_dsl::SceneSession::new();
     session
         .eval_script(
@@ -181,21 +208,18 @@ fn metal_device_loss_rewinds_history_even_when_fallback_is_allowed() {
         )
         .unwrap();
     let scene = &session.scene;
-    let dir = std::env::temp_dir().join(format!("nb-rollback-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nb-rollback-{oidn}-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("clip.mp4");
     let render = || {
         render_timeline_with_delivery(
             scene,
             VideoRange::on_timeline(&scene.timeline, 1..=6).unwrap(),
-            96,
-            64,
-            VideoMode::PathTrace {
-                samples: 8,
-                denoise: true,
-            },
+            w,
+            h,
+            VideoMode::PathTrace { samples, denoise: true },
             VideoOptions {
-                shutter: 0.5,
+                shutter: if oidn { 0. } else { 0.5 },
                 motion_steps: 4,
                 temporal_stability: true,
             },
@@ -218,26 +242,32 @@ fn metal_device_loss_rewinds_history_even_when_fallback_is_allowed() {
             .output()
             .unwrap();
         assert!(decoded.status.success());
-        assert_eq!(decoded.stdout.len(), 6 * 96 * 64 * 3);
+        assert_eq!(decoded.stdout.len(), 6 * w as usize * h as usize * 3);
         decoded.stdout
     };
     let clean = render().unwrap();
     assert_eq!(clean.cpu_frames, 0);
+    if oidn {
+        assert_eq!(clean.denoiser, "oidn-balanced-metal");
+    }
     let expected = pixels();
     fs::remove_file(&path).unwrap();
     // A host-only notification during frame four invalidates frame three.
-    RESETS.set(1);
+    resets.set(1);
     let retried = render().unwrap();
     assert_eq!(retried.resumed_frames, 2);
     assert_eq!(retried.cpu_frames, 0);
+    assert_eq!(retried.denoiser, clean.denoiser);
+    assert!(retried.fallback_frames.is_empty());
+    assert!(!crate::metal_work::RESET_ON_OIDN.get());
     assert!(expected == pixels());
     fs::remove_file(&path).unwrap();
 
     // Lose the same frame on the retry too. No third attempt, no partial
     // movie, no CPU substitution, and a later invocation can still resume.
-    RESETS.set(2);
+    resets.set(2);
     let error = render().unwrap_err();
-    assert_eq!(RESETS.get(), 0);
+    assert_eq!(resets.get(), 0);
     assert!(
         error.contains("macOS reset the GPU") && error.contains("run the render again"),
         "{error}"
@@ -247,6 +277,8 @@ fn metal_device_loss_rewinds_history_even_when_fallback_is_allowed() {
     let resumed = render().unwrap();
     assert_eq!(resumed.resumed_frames, 2);
     assert_eq!(resumed.cpu_frames, 0);
+    assert_eq!(resumed.denoiser, clean.denoiser);
+    assert!(resumed.fallback_frames.is_empty());
     assert!(expected == pixels());
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();

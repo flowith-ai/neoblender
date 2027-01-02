@@ -3569,18 +3569,20 @@ fn gpu() -> Result<&'static Gpu, String> {
 // earned the same grant. Budget::wave and pressure still cap each strip.
 const QUALITY_QUEUE_PATHS: usize = 1 << 20;
 
-// Opt in only on the regular still route. Alpha traversal still starts at
+// On the regular still route alpha traversal still starts at
 // the *smaller* wave grant. The scheduler, not the allocation, sets the
 // path count of each command. Check memory again after scene upload.
 fn alpha_queue_enabled(value: Option<&str>, fits: impl FnOnce() -> bool) -> bool {
-    value == Some("1") && fits()
+    matches!(value, None | Some("1")) && fits()
 }
 
 #[test]
-fn alpha_queue_requires_explicit_opt_in_and_headroom() {
-    for v in [None, Some("0"), Some(""), Some("true")] {
+fn alpha_queue_defaults_on_only_with_headroom() {
+    for v in [Some("0"), Some(""), Some("true")] {
         assert!(!alpha_queue_enabled(v, || panic!("unexpected device check")));
     }
+    assert!(alpha_queue_enabled(None, || true));
+    assert!(!alpha_queue_enabled(None, || false));
     assert!(!alpha_queue_enabled(Some("1"), || false));
     assert!(alpha_queue_enabled(Some("1"), || true));
 }
