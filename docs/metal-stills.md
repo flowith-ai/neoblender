@@ -31,9 +31,11 @@ The previous sampling and denoising path remains available with `NB_METAL_QUALIT
 
 ## Animation and transparent surfaces
 
-For a normal denoised, path-traced Metal movie with temporal stability enabled, 32 to 1,048,576 samples and 262,144 to 2,097,152 pixels, the renderer can reuse the Metal OIDN device and film sampler. The movie uses one balanced colour pass on fresh, noisy albedo and normal guides. The JSON denoiser is `oidn-balanced-metal`. Stills keep their two orientations and auxiliary prefilters. This can change the grain and highlights of existing shots.
+For a normal denoised, path-traced Metal movie with temporal stability enabled, 32 to 1,048,576 samples and 262,144 to 8,388,608 pixels, the renderer can reuse the Metal OIDN device and film sampler. The movie uses one balanced colour pass on fresh, noisy albedo and normal guides. The JSON denoiser is `oidn-balanced-metal`. Stills keep their two orientations and auxiliary prefilters. This can change the grain and highlights of existing shots.
 
-Set `NB_METAL_VIDEO_OIDN=0` to keep the previous video path. Explicit denoisers, special animation modes and the CPU retain their own paths. When memory or Metal OIDN is unavailable at setup the renderer keeps the old video filter. For an A/B comparison, render the full shot with the same frame range and exposure each time.
+The default Metal movie filter reuses sample locations across frames, with fresh rays and guides at every frame. An explicit seed still wins. Above 2,097,152 pixels the admission check reserves three times the per-pixel budget to cover film, history and encoding. The UHD network uses a 384 MiB working memory target. This target does not cover the entire process.
+
+Set `NB_METAL_VIDEO_OIDN=0` to keep the previous video path. Explicit denoisers, special animation modes and the CPU retain their own paths. If the new path is off or unavailable, the default keeps the previous animation network up to its 4,665,600-pixel limit. Larger images keep Metal tracing and pass the HDR and guides to the existing output filter, which can denoise on CPU. For an A/B comparison, render the full shot with the same frame range and exposure each time.
 
 The first large trace strip in a resident movie starts in smaller, aligned pieces. Subsequent strips use the regular budget. After a GPU reset, recovery discards the interrupted output and the preceding frame. A resident movie must recover with the same Metal filter. If it cannot, rendering stops before publishing the movie.
 

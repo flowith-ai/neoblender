@@ -8009,19 +8009,39 @@ fn resident_metal_still(
 }
 
 // Validate the full film before allocating either device. Only use the
-// resident path in the tested HD range. A packed sample index leaves
+// resident path through UHD when the entire plan fits. A packed sample index leaves
 // 21 low bits for the current sample and 11 for the previous receiver.
 #[cfg(any(test, target_os = "macos"))]
-fn resident_movie(samples: u32, pixels: usize, switch: Option<&str>, ready: impl FnOnce() -> bool) -> bool {
+pub(crate) fn resident_movie(samples: u32, pixels: usize, switch: Option<&str>, ready: impl FnOnce() -> bool) -> bool {
     matches!(switch, None | Some("1"))
         && (32..=1 << 20).contains(&samples)
-        && (262_144..=2_097_152).contains(&pixels)
+        && (262_144..=8_388_608).contains(&pixels)
         && ready()
+}
+
+// If the resident pass was declined, keep tracing on the GPU. An
+// oversized film cannot enter the fused animation NN. Read back its
+// HDR and guides and use the existing size-aware output policy instead.
+#[cfg(any(test, target_os = "macos"))]
+fn separate_movie_filter(output: Output, denoise: bool, pixels: usize, name: Option<&str>) -> bool {
+    output == Output::MetalOidnMovie
+        || (denoise && (explicit_video_filter(name) || (name.is_none() && pixels > NN_MAX_PIXELS)))
+}
+
+#[test]
+fn oversized_movie_bypasses_the_fused_nn_before_tracing() {
+    let uhd = 3840 * 2160;
+    assert!(separate_movie_filter(Output::Still, true, uhd, None));
+    assert!(!separate_movie_filter(Output::Still, false, uhd, None));
+    assert!(!separate_movie_filter(Output::Still, true, NN_MAX_PIXELS, None));
+    assert!(separate_movie_filter(Output::Still, true, NN_MAX_PIXELS + 1, None));
+    assert!(separate_movie_filter(Output::Still, true, 640 * 480, Some("quality")));
+    assert!(!separate_movie_filter(Output::Still, true, 640 * 480, Some("metal-nn")));
 }
 
 #[test]
 fn metal_movie_respects_filter_limits_before_opening_a_device() {
-    for pixels in [1280 * 720, 1920 * 1080] {
+    for pixels in [1280 * 720, 1920 * 1080, 3840 * 2160, 8_388_608] {
         assert!(resident_movie(32, pixels, None, || true));
         assert!(resident_movie(64, pixels, Some("1"), || true));
         assert!(!resident_movie(64, pixels, None, || false));
@@ -8033,7 +8053,7 @@ fn metal_movie_respects_filter_limits_before_opening_a_device() {
         (16, 1280 * 720),
         (1_048_577, 1280 * 720),
         (64, 320 * 200),
-        (32, 3840 * 2160),
+        (32, 8_388_609),
     ] {
         assert!(!resident_movie(samples, pixels, None, || unreachable!()));
     }
@@ -9899,7 +9919,7 @@ impl AnimSequenceRenderer {
                 w as usize * h as usize,
                 neoblender_ir::envvar::var("METAL_VIDEO_OIDN").ok().as_deref(),
                 || {
-                    crate::metal_pt::still_memory_available(w as usize * h as usize)
+                    crate::metal_pt::movie_memory_available(w as usize * h as usize)
                         && crate::oidn::resident_metal_available(true)
                 },
             ) {
@@ -9908,8 +9928,12 @@ impl AnimSequenceRenderer {
             Output::Still
         };
         #[cfg(target_os = "macos")]
-        let separate_filter = movie_output == Output::MetalOidnMovie
-            || (denoise && explicit_video_filter(neoblender_ir::envvar::var("DENOISER").as_deref().ok()));
+        let separate_filter = separate_movie_filter(
+            movie_output,
+            denoise,
+            w as usize * h as usize,
+            neoblender_ir::envvar::var("DENOISER").as_deref().ok(),
+        );
         #[cfg(target_os = "macos")]
         let (gpu, secondary) = if resident {
             let mut textures = TextureLoader::default().with_scene(scene);
@@ -10656,6 +10680,12 @@ impl AnimSequenceRenderer {
     pub(crate) fn frame_seed(&self, frame_index: usize) -> u32 {
         if let Some(seed) = self.locked_seed {
             return seed;
+        }
+        // Correlate the sample locations, never the rendered pixels. Switching
+        // noise patterns as a highlight crosses the glass can turn one small
+        // difference in the guides into a large change after filtering.
+        if self.uses_movie_oidn() {
+            return 42;
         }
         // The default four-phase cycle preserves the established movie sequence.
         if self.temporal_enabled {
