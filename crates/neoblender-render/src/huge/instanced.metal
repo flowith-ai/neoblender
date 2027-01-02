@@ -2059,6 +2059,15 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
     float L=max(1.00001f,rsqrt(1.f-pow(a,2.44294f-.0215813f*a+.578637f/a)));
     float logRatio=log((L+1.f)/(L-1.f));
     float3 origin=p;
+#ifdef NB_PROJECT_CAPTURE
+    uint bounds=as_type<uint>(b.cam[15].w);
+    float3 lo=-INFINITY,hi=INFINITY;
+    if(bounds){
+        device const float *bb=b.tables+bounds+6u*source.instance_id;
+        lo=float3(bb[0],bb[1],bb[2]);
+        hi=float3(bb[3],bb[4],bb[5]);
+    }
+#endif
     for(uint step=0;step<256u;++step){
         bool guide=false;
         float stretch=1.f,relative=1.f;
@@ -2095,19 +2104,37 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
         float rate=c<mixture.x?extinction.x:c<mixture.x+mixture.y?extinction.y:extinction.z;
         float flight=-log(1.f-random_f(seed))/(rate*(guide?stretch:1.f));
         ray segment(origin,dir,0.f,flight);
-        intersection_params params;
-        params.force_opacity(forced_opacity::non_opaque);
-        intersection_query<triangle_data,instancing,curve_data> query;
-        query.reset(segment,as,63u,params);
-        while(query.next()){
-            if(query.get_candidate_intersection_type()!=intersection_type::triangle)continue;
-            uint2 key=source_ids(b,query.get_candidate_instance_id(),query.get_candidate_primitive_id());
-            if(!same_placement(b,source.instance_id,key.x))continue;
-            if(!step && key.x==source.instance_id && key.y==source.primitive_id)continue;
-            query.commit_triangle_intersection();
+        ProjectHit hit={};
+        bool exit=false;
+        float t=flight;
+#ifdef NB_PROJECT_CAPTURE
+        // Only skip a query if the complete flight lies beyond one face
+        // of the owner's conservative bounds. Still integrate the flight.
+        float3 end=origin+dir*flight;
+        if(!(any(min(origin,end)>hi)||any(max(origin,end)<lo)))
+#endif
+        {
+            intersection_params params;
+            params.force_opacity(forced_opacity::non_opaque);
+            intersection_query<triangle_data,instancing,curve_data> query;
+            query.reset(segment,as,63u,params);
+            while(query.next()){
+                if(query.get_candidate_intersection_type()!=intersection_type::triangle)continue;
+                uint2 key=source_ids(b,query.get_candidate_instance_id(),query.get_candidate_primitive_id());
+                if(!same_placement(b,source.instance_id,key.x))continue;
+                if(!step && key.x==source.instance_id && key.y==source.primitive_id)continue;
+                query.commit_triangle_intersection();
+            }
+            exit=query.get_committed_intersection_type()==intersection_type::triangle;
+            if(exit){
+                t=query.get_committed_distance();
+                hit.type=intersection_type::triangle;
+                uint2 key=source_ids(b,query.get_committed_instance_id(),query.get_committed_primitive_id());
+                hit.instance_id=key.x;
+                hit.primitive_id=key.y;
+                hit.triangle_barycentric_coord=query.get_committed_triangle_barycentric_coord();
+            }
         }
-        bool exit=query.get_committed_intersection_type()==intersection_type::triangle;
-        float t=exit?query.get_committed_distance():flight;
         float3 tr=exp(-t*extinction);
         if(!exit)tr*=extinction;
         float pdf=dot(mixture,tr);
@@ -2123,12 +2150,6 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
         if(!(pdf>0.f))return false;
         weight*=tr/pdf;
         if(exit){
-            ProjectHit hit={};
-            hit.type=intersection_type::triangle;
-            uint2 key=source_ids(b,query.get_committed_instance_id(),query.get_committed_primitive_id());
-            hit.instance_id=key.x;
-            hit.primitive_id=key.y;
-            hit.triangle_barycentric_coord=query.get_committed_triangle_barycentric_coord();
             // Approach from the outside, including when evaluating a bump map.
             hit.distance=t;
             ray outgoing(origin+(2.f*t)*dir,-dir,0.f,2.f*t);
@@ -3114,7 +3135,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         if(camera && h.type==intersection_type::triangle && (mesh.flags&4u) && scatter.w==0.f){
             bool reflective=true;
             for(uint j=0;j<cl.n;j++)reflective&=cl.lobes[j].kind<K_GLASS;
-            if(reflective && contact_shadow(as,b,h,p,ng,q.back))break;
+            if(reflective && !(mesh.flags&16384u) && contact_shadow(as,b,h,p,ng,q.back))break;
         }
 #endif
         // A BSDF hit on an emitter precedes termination. For a continuation

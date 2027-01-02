@@ -27,6 +27,7 @@ mod rectangle_test;
 mod registers;
 mod ribbons;
 mod shared;
+mod walk_bounds;
 mod world;
 
 const CAMERA_SPP: std::ops::RangeInclusive<u32> = 1..=8192;
@@ -1416,6 +1417,11 @@ fn render_inner<'scope>(
         }
         descriptors.push(inst);
     }
+    // The capture assigns one nonzero owner ID per object, shared by
+    // all of its material slots. Contact rays only accept other owners.
+    let single_owner = spec.project
+        && (c.placements == 1
+            || (data[60..64] == 1f32.to_le_bytes() && data.chunks_exact(64).all(|p| p[60..64] == data[60..64])));
     let [lamp_share, inv_area, mesh_table] = area_lights.rebuild(
         &spec.assets,
         &can_draw,
@@ -1423,6 +1429,23 @@ fn render_inner<'scope>(
         region(&mut corners, 0, c.corners, 32)?,
         &mut shading,
     )?;
+    // Limit the extra CPU scan and table memory. Larger or live scenes
+    // keep the original intersection query on every flight.
+    let mut walk_bounds = 0.;
+    if spec.project
+        && features.legacy_walk
+        && !live
+        && !staged
+        && std::env::var_os("NB_FRAME_UPDATES").is_none()
+        && c.placements <= 131072
+        && c.corners <= 2_000_000
+        && c.points == 0
+    {
+        if let Some(bounds) = walk_bounds::build(&spec.assets, data, region(&mut corners, 0, c.corners, 32)?) {
+            walk_bounds = f32::from_bits(shading.len() as u32);
+            shading.extend(bounds);
+        }
+    }
     if profile {
         let mut uses = vec![0; spec.assets.len()];
         for i in &descriptors {
@@ -1522,7 +1545,7 @@ fn render_inner<'scope>(
             || u32::from(spec.materials[s.mat]["channels"][0][0] == "uv"),
             ribbons::Channels::packed,
         );
-        let mut flags = flags;
+        let mut flags = flags | (u32::from(single_owner) << 14);
         if spec.project_mattes != 0 {
             let selected = spec.materials[s.mat]["matte_mask"].as_u64().unwrap_or(0);
             if selected >= 1u64 << spec.project_mattes {
@@ -1638,6 +1661,10 @@ fn render_inner<'scope>(
     if let Some([bounces, distance, gain]) = spec.fast_gi {
         camera.resize(15, [0.; 4]);
         camera.push([bounces, distance, gain, 0.]);
+    }
+    if spec.project {
+        camera.resize(16, [0.; 4]);
+        camera[15][3] = walk_bounds;
     }
     let mut cam = buf_with(d, &camera).ok_or("camera")?;
     let output_size = (w * h) as usize * film_stride;
