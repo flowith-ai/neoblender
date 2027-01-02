@@ -158,6 +158,9 @@ pub struct PathTraceOptions {
     pub glass_samples: u32,
     /// Total bounce limit (Cycles "Total", default 12).
     pub max_bounces: u32,
+    /// Use the higher quality sampler on OptiX stills. With the OptiX denoiser
+    /// this also averages two orientations of the same noisy frame.
+    pub optix_quality: bool,
     pub denoise: bool,
     pub seed: u64,
     pub view: ViewTransform,
@@ -279,6 +282,10 @@ pub fn quality_samples(name: &str) -> Option<u32> {
 pub const FINAL_SPP: u32 = 128;
 
 impl PathTraceOptions {
+    pub(crate) fn use_optix_quality(&self) -> bool {
+        self.optix_quality || neoblender_ir::envvar::var("OPTIX_QUALITY").as_deref() == Ok("1")
+    }
+
     pub(crate) fn trace_device(&self) -> Result<RenderDevice, String> {
         if self.glass_samples > self.samples.max(1) && self.device != RenderDevice::Gpu {
             Ok(RenderDevice::Cpu)
@@ -321,6 +328,7 @@ impl Default for PathTraceOptions {
             samples: PREVIEW_SPP,
             glass_samples: 0,
             max_bounces: 12,
+            optix_quality: false,
             denoise: true,
             seed: 42,
             view: ViewTransform::AgX,
@@ -6073,6 +6081,7 @@ fn try_trace(
             ((!denoise || gpu_denoise) && scene.environment.bloom.is_none() && !post_wanted)
                 .then_some((opts.view, opts.exposure)),
             adaptive,
+            opts.use_optix_quality(),
         ) {
             Ok(g) => {
                 if let Some(rgba) = g.rgba {
