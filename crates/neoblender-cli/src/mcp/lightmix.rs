@@ -29,6 +29,9 @@ impl Capture {
             samples,
             glass_samples,
             max_bounces,
+            optix_quality,
+            optix_passes,
+            optix_narrow_halo,
             seed,
             device,
             denoise,
@@ -43,6 +46,9 @@ impl Capture {
             && samples == opts.samples
             && glass_samples == opts.glass_samples
             && max_bounces == opts.max_bounces
+            && optix_quality == opts.optix_quality
+            && optix_passes == opts.optix_passes
+            && optix_narrow_halo == opts.optix_narrow_halo
             && seed == opts.seed
             && device == opts.device
             && denoise == opts.denoise

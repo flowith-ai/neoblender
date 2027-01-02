@@ -126,6 +126,9 @@ impl Frame {
 /// Preserve the static transparent-last ordering across all frame updates.
 pub(super) struct AreaLights {
     direct: bool,
+    // Optional proposal weights for mesh-lit projects. Keep the unweighted
+    // reference density for the MIS heuristic on both sides.
+    pub(super) strength: Vec<f64>,
     prefix: usize,
     opaque: Vec<u32>,
     transparent: Vec<u32>,
@@ -135,6 +138,7 @@ impl AreaLights {
     pub fn new(direct: bool, prefix: usize) -> Self {
         Self {
             direct,
+            strength: Vec::new(),
             prefix,
             opaque: Vec::new(),
             transparent: Vec::new(),
@@ -188,11 +192,12 @@ impl AreaLights {
                 .get(base..base + asset.count as usize * 96)
                 .ok_or("invalid emitter span")?;
             let draw = self.direct && emitters.accepts(f(13) as u32) && can_draw[asset.mat];
+            let power = self.strength.get(asset.mat).copied().unwrap_or(1.);
             let mut area = 0.;
             for (triangle, size) in triangle_light_areas(points, basis).enumerate() {
                 area += size;
                 if draw {
-                    emitters.push(slot, triangle as u32, size);
+                    emitters.push(slot, triangle as u32, size * power);
                 }
             }
             emitter_area += area;
@@ -211,7 +216,12 @@ impl AreaLights {
         }
         let table = if self.direct {
             tables.truncate(self.prefix);
-            emitters.append(tables, inv_area)
+            let scale = if self.strength.is_empty() || emitters.area == 0. {
+                inv_area
+            } else {
+                (0.5 / emitters.area) as f32
+            };
+            emitters.append(tables, scale)
         } else {
             0.
         };

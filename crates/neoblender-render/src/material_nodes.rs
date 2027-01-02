@@ -55,6 +55,7 @@ pub(crate) const TEXTURE_MAX_SIDE: usize = 16384;
 
 /// A node image that the instanced renderer samples through a Metal texture.
 /// It is read from its own file and takes no atlas rows.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct NodeTexture {
     pub path: std::path::PathBuf,
     pub width: usize,
@@ -323,7 +324,7 @@ impl Program {
         Self::read_impl(root, desc, atlas, false, None)
     }
 
-    #[cfg(any(test, feature = "huge-scenes"))]
+    #[cfg(any(test, feature = "huge-scenes", feature = "cuda"))]
     pub(crate) fn read_instanced(root: &Path, desc: &Value, atlas: &mut Atlas) -> Result<Self, String> {
         Self::read_impl(root, desc, atlas, true, None)
     }
@@ -351,7 +352,7 @@ impl Program {
         let ops = list(&graph["ops"])?;
         let leaves = list(&graph["leaves"])?;
         if (graph["version"] != 1 && graph["version"] != 2)
-            || !(1..=if instanced { 384 } else { 64 }).contains(&ops.len())
+            || !(1..=if instanced { 1024 } else { 64 }).contains(&ops.len())
             || !(1..=8).contains(&leaves.len())
         {
             return Err("invalid node program size or version".into());
@@ -414,6 +415,16 @@ impl Program {
                 Some("window") if instanced => (41, 0),
                 Some("channel_data") if instanced => (42, 0),
                 Some("hosek_sky") if instanced => (43, 1),
+                Some("ridged") if instanced => (44, 8),
+                Some("smooth_voronoi") if instanced => (45, 4),
+                Some("rotate") if instanced => (46, 4),
+                Some("sphere_uv") if instanced => (47, 1),
+                Some("noise4_factor") if instanced => (48, 7),
+                Some("to_hue") if instanced => (49, 1),
+                Some("from_hue") if instanced => (50, 3),
+                Some("white4") if instanced => (51, 2),
+                Some("voronoi4") if instanced => (52, 4),
+                Some("raycast") if instanced => (53, 3),
                 _ => return Err("unknown node operation".into()),
             };
             let packed = op[0] == "image8";
@@ -447,6 +458,12 @@ impl Program {
                     .is_some_and(|width| width >= 0.0 && (width as f32).is_finite()),
                 24 | 31 | 39 => payload == 257,
                 43 => mode == 0 && payload == 11,
+                44 | 49..=51 => mode <= 1 && payload == 0,
+                48 | 52 => mode <= 3 && payload == 0,
+                53 => (mode < 16 || matches!(mode, 16 | 20 | 24 | 28)) && payload == 0,
+                45 => matches!(mode, 0..=2 | 4..=6) && payload == 0,
+                46 => mode <= 3 && payload == 0,
+                47 => mode == 0 && payload == 0,
                 10 => (2..=64).contains(&payload) && payload % 2 == 0,
                 _ => payload == 0,
             };
@@ -493,7 +510,9 @@ impl Program {
         }
         let bump_reference = match graph.get("bump_reference") {
             None => 0,
-            Some(id) if instanced && graph["version"] == 2 && leaves.len() == 1 => {
+            // Displacement supplies a common reference normal before the
+            // surface is split into closures. Every leaf header stores it.
+            Some(id) if instanced && graph["version"] == 2 => {
                 let slot = index(id, ops.len())?;
                 if ops[slot][0] != "bump" {
                     return Err("invalid displacement normal".into());
@@ -586,7 +605,7 @@ impl Program {
             medium: leaves
                 .iter()
                 .any(|l| l[0].as_u64().is_some_and(|v| (11..=13).contains(&v))),
-            queries: ops.iter().any(|op| op[0] == "occlusion"),
+            queries: ops.iter().any(|op| op[0] == "occlusion" || op[0] == "raycast"),
         })
     }
 }

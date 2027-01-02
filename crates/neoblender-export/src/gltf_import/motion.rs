@@ -392,7 +392,7 @@ fn verify_cameras<'s>(doc: &Doc<'_>, scene: &'s Scene, check: &mut Verifier<'s>)
     for (index, cam) in scene.cameras.iter().enumerate() {
         let shot = camera::Shot::new(scene, cam, &plan)?;
         if shot.moving {
-            let times = shot.pose_times(&plan, timeline)?;
+            let times = shot.pose_times(&plan, scene, &mut frames)?;
             let keys = || Keys {
                 values: Vec::with_capacity(times.len()),
                 step: false,

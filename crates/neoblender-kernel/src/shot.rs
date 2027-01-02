@@ -184,6 +184,14 @@ pub fn presets() -> &'static [ShotPreset] {
         OVER,
         SIDE,
     ];
+    const WHITE_STUDIO: &[ShotLight] = &[
+        light("key", -48., 46., 3.2, (3.6, 4.2), 0.),
+        light("top", 162., 55., 3., (4.6, 2.6), -0.65),
+        light("strip_l", -128., 22., 3., (0.35, 3.8), -1.4),
+        light("strip_r", 117., 28., 3., (0.55, 4.), -0.95),
+        OVER,
+        SIDE,
+    ];
     const FLOAT_LIGHT: &[ShotLight] = &[
         // Directly overhead so the shadow lands under the floating subject.
         light("top", 0.0, 88.0, 3.5, (3.0, 3.0), 0.0),
@@ -321,6 +329,32 @@ pub fn presets() -> &'static [ShotPreset] {
                 view: "neutral",
                 exposure: 0.0,
                 bloom: 0.0,
+                look: NO_LOOK,
+            },
+            ShotPreset {
+                name: "white_studio",
+                summary: "white sweep, broad key, strip lights and reflection cards for polished products",
+                angle: (30., 23.),
+                lens_mm: 85.,
+                fill: 0.78,
+                dof_blur_px: 0.,
+                backdrop: Backdrop::Cyc,
+                backdrop_color: [0.93, 0.93, 0.94],
+                backdrop_roughness: 0.9,
+                backdrop_coat: 0.,
+                backdrop_ior: 1.05,
+                backdrop_glow: 0.36,
+                frame_below: 0.,
+                wall_dist: 4.,
+                floor_drop: 0.,
+                key_irradiance: 1.14,
+                lights: WHITE_STUDIO,
+                env: EnvPreset::Solid,
+                env_strength: 0.34,
+                env_color: [1.; 3],
+                view: "neutral",
+                exposure: 0.,
+                bloom: 0.,
                 look: NO_LOOK,
             },
             ShotPreset {
@@ -967,7 +1001,10 @@ pub fn resolve_shot(scene: &Scene, ev: &EvaluatedFrame, spec: &ShotSpec) -> Resu
                 // (what a product photographer does), so its shading reads against the background.
                 let bc = p.backdrop_color;
                 // (Not on a packshot: its sweep is lit past white on purpose, so a white subject still reads.)
-                if p.name != "packshot" && luminance(bc) > 0.5 && subject_albedo(scene, &spec.subject, ev) > 0.55 {
+                if !matches!(p.name, "packshot" | "white_studio")
+                    && luminance(bc) > 0.5
+                    && subject_albedo(scene, &spec.subject, ev) > 0.55
+                {
                     [0.6, 0.605, 0.615]
                 } else {
                     bc

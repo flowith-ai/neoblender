@@ -1332,7 +1332,7 @@ impl AdaptiveGpu {
             }
             blit.endEncoding();
         }
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         attempt.wait(&cb, "adaptive", (p.sample_start + p.sample_count) as usize)?;
         let n = self.active_count(p)?;
         if let Some(dst) = &self.index_readback {
@@ -1917,6 +1917,7 @@ fn metal_refit_preserves_shared_corners() {
 }
 
 struct SceneGpuCache {
+    epoch: crate::metal_work::Epoch,
     overlay_scan: bool,
     large_geometry: bool,
     key: u128,
@@ -3123,7 +3124,7 @@ fn core_metal_bounded_guide_drains_and_never_replays() {
                             crate::metal_still::fail_next_traces(1);
                         }
                         passes.before_commit();
-                        cb.commit();
+                        crate::metal_work::commit(&cb).unwrap();
                         submitted += 1;
                         passes.submitted_guide(cb.clone(), 1)?;
                         assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
@@ -3424,7 +3425,7 @@ fn enqueue_ideal_guides(
             }
         }
         enc2.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         return Ok(cb);
     }
     let enc = trace_encoder()?;
@@ -3465,7 +3466,7 @@ fn enqueue_ideal_guides(
         },
     );
     enc.endEncoding();
-    cb.commit();
+    crate::metal_work::commit(&cb)?;
     Ok(cb)
 }
 
@@ -3819,7 +3820,7 @@ fn filter_plane(
             },
         );
         enc.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         wait_auxiliary(&cb, "residual filter", &mut crate::metal_budget::Pressure::default())?;
         // SAFETY: one write per dispatched pixel, including borders and
         // rejected patches. The command completed and the allocation is shared.
@@ -4439,7 +4440,7 @@ fn material_buffer(
         },
     );
     enc.endEncoding();
-    cb.commit();
+    crate::metal_work::commit(&cb)?;
     cb.waitUntilCompleted();
     if cb.status() != MTLCommandBufferStatus::Completed {
         return Err(format!("reference layer means failed: {:?}", cb.error()));
@@ -5371,6 +5372,7 @@ pub(crate) fn render(
     plan: Option<&crate::lightmix::GroupPlan>,
     mut still: Option<&mut StillBuffers>,
 ) -> Result<GpuImage, String> {
+    let epoch = crate::metal_work::Epoch::current();
     let core = plan.is_some() || crate::renderer_core_enabled();
     let mut progress = ReferenceProgress::new(
         core && spp >= 1024 && plan.is_none() && adaptive.is_none() && outputs != StillOutputs::MetalNn,
@@ -5396,6 +5398,7 @@ pub(crate) fn render(
                 )
             })
         })?;
+        epoch.check()?;
         if let Some(frame) = frame {
             let [traversal, shadow, bounce] = progress.limits;
             if progress.limits != [0; 3] || neoblender_ir::envvar::var_os("DEBUG").is_some() {
@@ -5998,7 +6001,8 @@ fn render_attempt(
     };
     let mut resident = g.scene_cache.lock().map_err(|_| "scene cache lock")?;
     // Publish only a completed scene. All early exits leave the cache empty.
-    let mut sc_guard = resident.take();
+    let epoch = crate::metal_work::Epoch::current();
+    let mut sc_guard = resident.take().filter(|sc| sc.epoch == epoch);
     let mut cache_hit = false;
     if let Some(sc) = sc_guard
         .as_mut()
@@ -6199,7 +6203,7 @@ fn render_attempt(
                 vbufs.extend([points, starts]);
             }
             ae.endEncoding();
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             attempt.wait(&cb, "AS build/refit", 1)?;
             progress
                 .pressure
@@ -6209,6 +6213,7 @@ fn render_attempt(
         let has_transparent = !ids[1].is_empty();
         let has_transmission = classes.iter().any(|c| c & (THIN_SHEET | SOLID_GLASS) != 0);
         sc_guard = Some(SceneGpuCache {
+            epoch,
             overlay_scan,
             large_geometry,
             key: scene_key,
@@ -8224,7 +8229,7 @@ fn render_attempt(
                         }
                         enc.endEncoding();
                         if !stage_encoders {
-                            cb.commit();
+                            crate::metal_work::commit(&cb)?;
                             passes.submitted_grid(cb, soft_ms, paths)?;
                             if profile_passes {
                                 pass_labels.push($label);
@@ -8267,7 +8272,7 @@ fn render_attempt(
                             );
                             enc.endEncoding();
                             passes.before_commit();
-                            cb.commit();
+                            crate::metal_work::commit(&cb)?;
                             passes.submitted_grid(cb, soft_ms, paths)?;
                             if profile_passes {
                                 pass_labels.push(2);
@@ -8279,7 +8284,7 @@ fn render_attempt(
                             b.resolve(&enc, &params, first, npx);
                             enc.endEncoding();
                             passes.before_commit();
-                            cb.commit();
+                            crate::metal_work::commit(&cb)?;
                             passes.submitted_grid(cb, soft_ms, paths)?;
                             if profile_passes {
                                 pass_labels.push(2);
@@ -8714,7 +8719,7 @@ fn render_attempt(
                 start: s0,
             };
             let saved = film.save(&mut backup, &passes, recoverable_grid && !coherent);
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             if let Some(t) = begin_commit {
                 commit_ms += t.elapsed().as_secs_f64() * 1000.;
             }
@@ -8793,7 +8798,7 @@ fn render_attempt(
                     );
                     enc.endEncoding();
                     passes.before_commit();
-                    cb.commit();
+                    crate::metal_work::commit(&cb)?;
                     passes.submitted(cb)?;
                 }
                 // A later dilation may revive individual pixels. No pixel
@@ -9118,7 +9123,7 @@ fn render_attempt(
                     start: params.sample_start,
                 };
                 let saved = film.save(&mut backup, &passes, recoverable_film && params.replay_offset == 0);
-                cb.commit();
+                crate::metal_work::commit(&cb)?;
                 let paths = stride * rows as usize;
                 let soft_ms = if texture_bands {
                     crate::metal_still::GLASS_SOFT_MS
@@ -9292,6 +9297,8 @@ fn render_attempt(
     };
     // Reject a failed trace before downstream work acquires the shared NN plan.
     passes.finish()?;
+    epoch.check()?;
+    validate_film(acc_ref, npx, (inv > 0.).then_some(spp))?;
     if dbg {
         if let Some(c) = &camera {
             c.verify(&params, &acc_a)?;
@@ -9614,11 +9621,13 @@ unsafe impl Send for SendBuffer {}
 /// `metal_nn` + `post_frame_gpu` ran on the animation queue, and only the
 /// display RGBA8 buffer (`w * h * 4`) is read on the CPU writer thread.
 pub(crate) struct DeferredRgbaFrame {
+    epoch: crate::metal_work::Epoch,
     cbs: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     pending_as: Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, bool)>,
     nn: Option<crate::metal_nn::AnimPending>,
     post_cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
-    _acc: AnimAcc,
+    acc: AnimAcc,
+    fixed_samples: Option<u32>,
     rgba: Option<Buffer>,
     stage_dump: Option<(std::path::PathBuf, usize)>,
     rgba_pool: Arc<Mutex<Vec<SendBuffer>>>,
@@ -9645,13 +9654,16 @@ fn wait_anim_trace(
     cbs: &[Retained<ProtocolObject<dyn MTLCommandBuffer>>],
     pending_as: &Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, bool)>,
 ) -> Result<(), String> {
+    // Retire all writers on error as well. No buffer can go back to a
+    // different frame until both the refit and the trace are finished.
+    let mut result = Ok(());
     if let Some((cb, _)) = pending_as {
-        wait_anim_command(cb, "build/refit")?;
+        result = wait_anim_command(cb, "build/refit");
     }
     for cb in cbs {
-        wait_anim_command(cb, "trace")?;
+        result = result.and(wait_anim_command(cb, "trace"));
     }
-    Ok(())
+    result
 }
 
 impl DeferredRgbaFrame {
@@ -9676,7 +9688,10 @@ impl DeferredRgbaFrame {
         if let Ok(mut all) = self.profile.lock() {
             all.add(&local);
         }
-        let len = (self.w as usize) * (self.h as usize) * 4;
+        self.epoch.check()?;
+        let npx = (self.w as usize) * (self.h as usize);
+        validate_film(self.acc.acc.as_ref().unwrap(), npx, self.fixed_samples)?;
+        let len = npx * 4;
         let rgba = self.rgba.as_ref().unwrap();
         let ptr = rgba.contents().as_ptr() as *const u8;
         if let Some((dir, index)) = self.stage_dump.take() {
@@ -9724,9 +9739,7 @@ impl Drop for DeferredRgbaFrame {
         if let Some(cb) = self.post_cb.take() {
             cb.waitUntilCompleted();
         }
-        for cb in &self.cbs {
-            cb.waitUntilCompleted();
-        }
+        let _ = wait_anim_trace(&self.cbs, &self.pending_as);
         if let Some(buf) = self.rgba.take() {
             if let Ok(mut pool) = self.rgba_pool.lock() {
                 if pool.len() < 4 {
@@ -9803,9 +9816,11 @@ impl From<&str> for TraceFailure {
     }
 }
 
-// A failed dispatch may have updated any subset of its pixels. Replaying
-// just that sample can count it twice. Rewind the shutter, including scene
-// updates, and let sample zero overwrite all three accumulated planes.
+pub(crate) mod movie;
+
+// Fixed-rate commands recover in movie::Film. Keep the one clean replay
+// only for an unverified film (e.g. a failed independent ray-grid check)
+// where no prefix can be trusted.
 pub(crate) fn trace_shutter<T>(
     samples: u32,
     steps: usize,
@@ -9836,9 +9851,47 @@ pub(crate) fn trace_shutter<T>(
     Err("missing shutter output".into())
 }
 
+// A driver can report completion of later buffers even if an earlier
+// dispatch didn't fill the film. Fixed exposures have an exact ledger.
+// Adaptive and history weights must be positive but need not equal spp.
+fn validate_film(acc: &AccPool, npx: usize, fixed: Option<u32>) -> Result<(), String> {
+    // SAFETY: the caller holds the accumulator lease through readback,
+    // after all writers have retired. The three planes cover npx float4s.
+    let counts = unsafe { std::slice::from_raw_parts(acc.acc_a.contents().as_ptr().cast::<[f32; 4]>(), npx) };
+    validate_counts(counts, fixed)
+}
+
+fn validate_counts(counts: &[[f32; 4]], fixed: Option<u32>) -> Result<(), String> {
+    if let Some(samples) = fixed {
+        return check_shutter_counts(counts, samples);
+    }
+    let valid = |p: &[f32; 4]| p[3].is_finite() & (p[3] > 0.);
+    if counts.iter().fold(true, |ok, p| ok & valid(p)) {
+        return Ok(());
+    }
+    let i = counts.iter().position(|p| !valid(p)).unwrap();
+    Err(format!("incomplete Metal film at pixel {i}, weight {}", counts[i][3]))
+}
+
+#[test]
+fn incomplete_film_cannot_reach_readback() {
+    let mut film = [[1., 1., 1., 8.]; 17];
+    validate_counts(&film, Some(8)).unwrap();
+    for bad in [0., 7., 9., f32::NAN, f32::INFINITY] {
+        film[16][3] = bad;
+        assert!(validate_counts(&film, Some(8)).is_err());
+        assert_eq!(validate_counts(&film, None).is_ok(), bad.is_finite() && bad > 0.);
+    }
+}
+
 // Fixed-rate shutter passes store the exact integer sample count in albedo.w.
 // A skipped first dispatch can leave the previous frame there (counts > spp).
 fn check_shutter_counts(albedo: &[[f32; 4]], spp: u32) -> Result<(), String> {
+    // Vectorize the all-good case on every band. Scan for the index only
+    // on failure, preserving the exact per-pixel test and diagnostic.
+    if albedo.iter().fold(true, |ok, a| ok & (a[3] == spp as f32)) {
+        return Ok(());
+    }
     if let Some((i, a)) = albedo.iter().enumerate().find(|(_, a)| a[3] != spp as f32) {
         return Err(format!(
             "shutter pixel {i} accumulated {} samples, expected {spp}",
@@ -9892,6 +9945,7 @@ impl ShutterGrid {
 }
 
 pub(crate) struct DeferredGpuFrame {
+    epoch: crate::metal_work::Epoch,
     cbs: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     pending_as: Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, bool)>,
     nn: Option<crate::metal_nn::AnimPending>,
@@ -9899,6 +9953,7 @@ pub(crate) struct DeferredGpuFrame {
     profile: Arc<Mutex<GpuAnimProfile>>,
     npx: usize,
     inv: f32,
+    fixed_samples: Option<u32>,
     need_temporal_aovs: bool,
 }
 
@@ -9910,7 +9965,7 @@ unsafe impl Send for DeferredGpuFrame {}
 impl DeferredGpuFrame {
     fn wait_trace(&self) -> Result<(), String> {
         wait_anim_trace(&self.cbs, &self.pending_as)?;
-        Ok(())
+        self.epoch.check()
     }
 
     fn finish(&mut self) -> Result<AnimFrameGpu, String> {
@@ -9935,6 +9990,8 @@ impl DeferredGpuFrame {
         // once under readback, separately from command completion.
         local.deferred_wait_ms = (start.elapsed().as_secs_f64() * 1e3 - local.readback_cpu_ms).max(0.0);
         let read_start = std::time::Instant::now();
+        self.epoch.check()?;
+        validate_film(self.acc.acc.as_ref().unwrap(), self.npx, self.fixed_samples)?;
         let frame = read_anim_acc(
             self.acc.acc.as_ref().unwrap(),
             self.npx,
@@ -9955,9 +10012,7 @@ impl Drop for DeferredGpuFrame {
         // An early video error may drop an unread frame. Wait before returning
         // buffers to the caches (explicit cross-queue lifetime boundary).
         drop(self.nn.take());
-        for cb in &self.cbs {
-            cb.waitUntilCompleted();
-        }
+        let _ = wait_anim_trace(&self.cbs, &self.pending_as);
     }
 }
 
@@ -10080,6 +10135,7 @@ fn material_program(mats: &[MatG], lights: &[LightG], no_mesh_lights: bool, soli
 /// and uploads static buffers ONCE, then incrementally patches only dirty object triangle ranges
 /// and refits the AS in-place per frame / motion-blur sub-step.
 pub(crate) struct GpuAnimSession {
+    epoch: crate::metal_work::Epoch,
     g: &'static Gpu,
     light_inputs: Option<crate::pathtracer::AnimLightInputs>,
     accels: Vec<Retained<ProtocolObject<dyn MTLAccelerationStructure>>>,
@@ -10144,6 +10200,7 @@ pub(crate) struct GpuAnimSession {
     deferred_profile: Arc<Mutex<GpuAnimProfile>>,
     deferred_accs: Arc<Mutex<Vec<AccPool>>>,
     shutter_acc: Option<AnimAcc>,
+    movie_film: movie::Film,
     stable: Option<stable::State>,
     rgba_pool: Arc<Mutex<Vec<SendBuffer>>>,
     deferred_event: Option<Retained<ProtocolObject<dyn MTLEvent>>>,
@@ -10225,6 +10282,19 @@ fn profile_trace_commands(
 }
 
 unsafe impl Send for GpuAnimSession {}
+
+impl Drop for GpuAnimSession {
+    fn drop(&mut self) {
+        // An encoder can fail after update_dirty committed a refit but
+        // before any trace was handed to a deferred frame.
+        if let Some((cb, _)) = self.pending_as.take() {
+            cb.waitUntilCompleted();
+        }
+        if let Some(cb) = self.last_trace.take() {
+            cb.waitUntilCompleted();
+        }
+    }
+}
 
 #[inline]
 fn pack_triangle(t: &crate::bvh::PackedTri, flag: f32, meta: [f32; 3]) -> (TriG, TriV, [[f32; 3]; 3]) {
@@ -10425,6 +10495,7 @@ impl GpuAnimSession {
     }
 
     pub(crate) fn new(ctx: &Ctx, had_opaque_ties: bool, quality: bool) -> Result<Self, String> {
+        let epoch = crate::metal_work::Epoch::current();
         if ctx.mats.iter().any(|m| m.m.anisotropic > 0.0 || m.m.graph.is_some()) {
             return Err("anisotropic / node-graph materials render on the CPU path tracer".into());
         }
@@ -10566,12 +10637,14 @@ impl GpuAnimSession {
                 vbufs.push(vb);
             }
             ae.endEncoding();
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             wait_anim_command(&cb, "initial build")?;
             initial_build_ms = gpu_elapsed(std::slice::from_ref(&cb), 0.0);
         }
 
+        epoch.check()?;
         Ok(Self {
+            epoch,
             g,
             light_inputs: crate::pathtracer::AnimLightInputs::new(&ctx.mats, &ctx.env, ctx.raster_emission_visible),
             accels,
@@ -10663,6 +10736,7 @@ impl GpuAnimSession {
             deferred_profile: Arc::new(Mutex::new(GpuAnimProfile::default())),
             deferred_accs: Arc::new(Mutex::new(Vec::new())),
             shutter_acc: None,
+            movie_film: movie::Film::default(),
             stable: stable::State::requested(),
             rgba_pool: Arc::new(Mutex::new(Vec::new())),
             deferred_event: None,
@@ -10775,6 +10849,10 @@ impl GpuAnimSession {
         obj_inv: &[[[f32; 4]; 3]],
         dirty_ranges: &[std::ops::Range<usize>],
     ) -> Result<(), String> {
+        self.epoch.check()?;
+        if let Some((cb, _)) = self.pending_as.take() {
+            wait_anim_command(&cb, "previous refit")?;
+        }
         // The preceding trace and this contact pass only read the old
         // vertices and materials. Overlap them, then fence before writing
         // any shared buffers (including on a frame without dirty geometry).
@@ -10954,7 +11032,7 @@ impl GpuAnimSession {
             }
         }
         ae.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         self.pending_as = Some((cb, do_rebuild));
         Ok(())
     }
@@ -10977,6 +11055,7 @@ impl GpuAnimSession {
         for cb in cbs.iter() {
             completed(cb).map_err(TraceFailure::Incomplete)?;
         }
+        self.epoch.check()?;
         Ok(())
     }
 
@@ -11121,6 +11200,7 @@ impl GpuAnimSession {
             usize,
         )>,
     ) -> Result<Option<PendingGpuFrame>, TraceFailure> {
+        self.epoch.check()?;
         let (w, h) = (win.w, win.h);
         let use_nn = denoise && !separate_filter && w >= 4 && h >= 4;
         if use_nn {
@@ -11233,6 +11313,18 @@ impl GpuAnimSession {
             }
             params.adaptive_threshold = 0.;
         }
+        // Prepare parameters and encode the first trace on the CPU while
+        // the refit runs. Never submit a ray against an unchecked refit:
+        // even a miss against a broken AS can increment the sample count.
+        let mut refit = self.pending_as.as_ref();
+        let epoch = self.epoch;
+        let mut before_trace = || -> Result<(), String> {
+            if let Some((cb, _)) = refit.take() {
+                wait_anim_command(cb, "build/refit")?;
+                epoch.check()?;
+            }
+            Ok(())
+        };
         let mut cbs = TraceCommands::default();
         let moving = !self.moving_glass.swept.is_empty();
         let eligible = self.allow_sample_reuse
@@ -11315,6 +11407,11 @@ impl GpuAnimSession {
                 eprintln!("nb: moving glass: fresh-only samples, base={pass1_spp}/{total_spp}, guarded={has_prev}");
             }
         }
+        let recover =
+            repair.is_none() && (!defer || zero_copy) && !ordered && self.stable.is_none() && anim_adaptive == 0.;
+        if recover && sample_start == 0 {
+            self.movie_film.start(h as usize);
+        }
         let mut _wf_guard_hold = None;
         let mut pending_mega_cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
         let paced = neoblender_ir::envvar::var("CORE_PACED").as_deref() == Ok("1");
@@ -11387,10 +11484,16 @@ impl GpuAnimSession {
             // Never allocate extra space or expose stale lanes from a different image.
             let available = need_paths.max(wf.cap_paths.min(npx));
             let compact_limit = if paced { batch } else { u32::MAX };
-            for step in temporal::batches(plan, npx, pass1_spp, batch, full_batch, available, compact_limit) {
+            let mut batches =
+                temporal::batches(plan, npx, pass1_spp, batch, full_batch, available, compact_limit).peekable();
+            while let Some(step) = batches.peek() {
                 params.sample_start = sample_start + step.start;
                 params.sample_count = step.samples;
-                let rows = if step.live == 0 {
+                let rows = if recover {
+                    let (row, rows) = self.movie_film.band(&params, true);
+                    params.replay_offset = row as u32;
+                    rows
+                } else if step.live == 0 {
                     h as usize
                 } else {
                     // Importance-sample the pixel filter only at silhouette
@@ -11607,9 +11710,21 @@ impl GpuAnimSession {
                     },
                 );
                 enc.endEncoding();
-                cb.commit();
-                cbs.push(cb);
+                if recover {
+                    if !self
+                        .movie_film
+                        .submit(&mut cbs, cb, acc_ref, &params, rows, true, None, &mut before_trace)?
+                    {
+                        continue;
+                    }
+                } else {
+                    before_trace()?;
+                    crate::metal_work::commit(&cb)?;
+                    cbs.push(cb);
+                }
+                batches.next();
             }
+            params.replay_offset = 0;
             _wf_guard_hold = Some(wf_guard);
         } else {
             if check_grid && total_spp == 64 {
@@ -11668,7 +11783,21 @@ impl GpuAnimSession {
                 params.sample_start = sample_start + done;
                 let limit = if anim_adaptive > 0. { 4 } else { pass1_spp };
                 params.sample_count = (pass1_spp - done).min(animation_batch_limit(paced, anim_adaptive > 0., limit));
-                done += params.sample_count;
+                let (row, rows) = if recover {
+                    self.movie_film.band(&params, false)
+                } else {
+                    (0, h as usize)
+                };
+                if recover {
+                    params.sample_group = row as u32;
+                }
+                let replay = if !check_grid {
+                    None
+                } else if recover {
+                    grid.probes(params, row, rows)
+                } else {
+                    Some(grid.params(params))
+                };
                 let cb = g.queue.commandBuffer().ok_or("command buffer")?;
                 if paced {
                     cb.setLabel(Some(&NSString::from_str("nb.anim.trace")));
@@ -11723,7 +11852,7 @@ impl GpuAnimSession {
                 enc.dispatchThreads_threadsPerThreadgroup(
                     MTLSize {
                         width: w as usize,
-                        height: h as usize,
+                        height: rows,
                         depth: 1,
                     },
                     MTLSize {
@@ -11732,8 +11861,7 @@ impl GpuAnimSession {
                         depth: 1,
                     },
                 );
-                if check_grid {
-                    let check = grid.params(params);
+                if let Some(check) = replay {
                     unsafe {
                         enc.setBytes_length_atIndex(NonNull::from(&check).cast(), std::mem::size_of::<Params>(), 1);
                     }
@@ -11751,12 +11879,32 @@ impl GpuAnimSession {
                     );
                 }
                 enc.endEncoding();
-                if history_on && done >= pass1_spp {
-                    pending_mega_cb = Some(cb);
+                if recover {
+                    if !self.movie_film.submit(
+                        &mut cbs,
+                        cb,
+                        acc_ref,
+                        &params,
+                        rows,
+                        false,
+                        replay.as_ref(),
+                        &mut before_trace,
+                    )? {
+                        continue;
+                    }
                 } else {
-                    cb.commit();
-                    cbs.push(cb);
+                    before_trace()?;
+                    if history_on && done + params.sample_count >= pass1_spp {
+                        pending_mega_cb = Some(cb);
+                    } else {
+                        crate::metal_work::commit(&cb)?;
+                        cbs.push(cb);
+                    }
                 }
+                done += params.sample_count;
+            }
+            if recover {
+                params.sample_group = 0;
             }
         }
 
@@ -12038,7 +12186,7 @@ impl GpuAnimSession {
                 }
                 blit.endEncoding();
             }
-            cb_hist.commit();
+            crate::metal_work::commit(&cb_hist)?;
             if neoblender_ir::envvar::var_os("HISTORY_STATS").is_some() {
                 wait_anim_command(&cb_hist, "history")?;
                 let n_ref = unsafe { *(hist.refine_ctrl.contents().as_ptr() as *const u32) };
@@ -12292,7 +12440,7 @@ impl GpuAnimSession {
                         }
                         blit.endEncoding();
                     }
-                    cb.commit();
+                    crate::metal_work::commit(&cb)?;
                     cbs.push(cb);
                 }
             }
@@ -12422,7 +12570,7 @@ impl GpuAnimSession {
                 self.event_value += 1;
                 let signal = g.queue.commandBuffer().ok_or("animation signal command")?;
                 signal.encodeSignalEvent_value(event, self.event_value);
-                signal.commit();
+                crate::metal_work::commit(&signal)?;
                 // A failed signal must never leave a consumer blocked in a
                 // different queue. The next trace can still overlap this NN.
                 wait_anim_command(&signal, "signal")?;
@@ -12482,15 +12630,17 @@ impl GpuAnimSession {
                     stage_dump.is_some(),
                     &rgba_buf,
                 )?;
-                cb.commit();
+                crate::metal_work::commit(&cb)?;
                 (None, Some(cb))
             };
             return Ok(Some(PendingGpuFrame::Rgba(Box::new(DeferredRgbaFrame {
+                epoch: self.epoch,
                 cbs: std::mem::take(&mut cbs.0),
                 pending_as: self.pending_as.take(),
                 nn: nn_pending,
                 post_cb,
-                _acc: acc,
+                acc,
+                fixed_samples: (inv > 0.).then_some(total_spp),
                 rgba: Some(rgba_buf),
                 stage_dump,
                 rgba_pool: self.rgba_pool.clone(),
@@ -12504,6 +12654,7 @@ impl GpuAnimSession {
             // after all trace/guide commands; NN queue waits on the event.
             // No CPU wait here; later frames use a different geometry slot.
             let mut pending = DeferredGpuFrame {
+                epoch: self.epoch,
                 cbs: std::mem::take(&mut cbs.0),
                 pending_as: self.pending_as.take(),
                 nn: None,
@@ -12511,6 +12662,7 @@ impl GpuAnimSession {
                 profile: self.deferred_profile.clone(),
                 npx,
                 inv,
+                fixed_samples: (inv > 0.).then_some(total_spp),
                 need_temporal_aovs,
             };
             self.last_trace = pending.cbs.last().cloned();
@@ -12527,7 +12679,7 @@ impl GpuAnimSession {
                     self.event_value += 1;
                     let signal = g.queue.commandBuffer().ok_or("animation signal command")?;
                     signal.encodeSignalEvent_value(event, self.event_value);
-                    signal.commit();
+                    crate::metal_work::commit(&signal)?;
                     wait_anim_command(&signal, "signal")?;
                     Some((&**event, self.event_value))
                 } else {
@@ -12550,8 +12702,10 @@ impl GpuAnimSession {
                         // The regular queue submission is behind the trace.
                         eprintln!("nb: animation NN overlap unavailable ({e}), using the shared Metal queue");
                         pending.wait_trace()?;
-                        let nn =
-                            animation_filter("submission", crate::metal_nn::submit(w as usize, h as usize, &inputs))?;
+                        let nn = animation_filter(
+                            "submission",
+                            crate::metal_nn::submit_video(w as usize, h as usize, &inputs),
+                        )?;
                         let trace_end = pending.cbs.last().map_or(0.0, |cb| cb.GPUEndTime());
                         let (v, gpu_ms, read_ms, _) = animation_filter("completion", nn.wait_profiled(trace_end))?;
                         let mut deferred = pending.finish()?;
@@ -12569,12 +12723,11 @@ impl GpuAnimSession {
         if let Some(gather) = repair.as_ref().and_then(|r| r.gather.as_ref()) {
             cbs.push(gather.encode(g, acc_ref)?);
         }
-        // A silently undenoised anchor contaminates every recovered segment.
-        // Ordinary film exports retain their usual fallback policy.
-        let strict = neoblender_ir::envvar::var_os("ANIM_SHOT_STORE").is_some();
         self.finish_trace(&cbs)?;
         check_replay()?;
-        if sample_start != 0 {
+        if sample_start == 0 {
+            validate_film(acc_ref, npx, (inv > 0.).then_some(total_spp))?;
+        } else {
             // Full shutter weight, including any validated history. The
             // fresh-path ledger is separate from these normalization weights.
             let counts = unsafe { std::slice::from_raw_parts(acc_a.contents().as_ptr().cast::<[f32; 4]>(), npx) };
@@ -12613,7 +12766,7 @@ impl GpuAnimSession {
             // OIDN pass here, so never report that result as a denoised film.
             Some(animation_filter(
                 "submission",
-                crate::metal_nn::submit(w as usize, h as usize, &inputs),
+                crate::metal_nn::submit_video(w as usize, h as usize, &inputs),
             )?)
         } else {
             None
@@ -12629,15 +12782,6 @@ impl GpuAnimSession {
         };
 
         let read_start = std::time::Instant::now();
-        if strict && inv > 0. && neoblender_ir::envvar::var("ANIM_SHOT_VERIFY").is_ok_and(|v| v == "1" || v == "counts")
-        {
-            // SAFETY: trace and NN writers have completed. This is the same
-            // shared buffer and length consumed by read_anim_acc below.
-            let counts = unsafe { std::slice::from_raw_parts(acc_a.contents().as_ptr().cast::<[f32; 4]>(), npx) };
-            if let Some(index) = counts.iter().position(|x| x[3] != total_spp as f32) {
-                return Err(format!("incomplete shot pixel {index}: {} of {total_spp}", counts[index][3]).into());
-            }
-        }
         let out = read_anim_acc(acc_ref, npx, inv, need_temporal_aovs, denoised_opt);
         self.profile.readback_cpu_ms += read_start.elapsed().as_secs_f64() * 1e3;
         if check_grid && total_spp == 64 {
@@ -12645,6 +12789,7 @@ impl GpuAnimSession {
                 state.finish(params, acc)?;
             }
         }
+        self.epoch.check()?;
         Ok(Some(PendingGpuFrame::Ready(out)))
     }
 }

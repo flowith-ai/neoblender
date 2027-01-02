@@ -16,6 +16,10 @@ def inspect_plate(diameters):
     bpy.context.view_layer.update()
     plate = bpy.data.objects["plate"]
     evaluated = plate.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.data
+    for face in mesh.polygons:
+        if abs(face.normal.z) > 0.99999:
+            assert all(mesh.corner_normals[i].vector.dot(face.normal) > 0.99999 for i in face.loop_indices)
     bm = bmesh.new()
     try:
         bm.from_mesh(evaluated.data)
@@ -70,8 +74,9 @@ def sample_tip(path):
 def check(out):
     bpy.ops.wm.open_mainfile(filepath=str(out / "editable.blend"), load_ui=False)
     plate = bpy.data.objects["plate"]
-    assert len(plate.modifiers) == 4
-    for mod in plate.modifiers:
+    *cuts, shading = plate.modifiers
+    assert len(cuts) == 4 and shading.type == "NODES"
+    for mod in cuts:
         assert mod.type == "BOOLEAN" and mod.operation == "DIFFERENCE"
         assert mod.object.parent == plate and mod.object.hide_render and mod.object.hide_get()
     report = dict(before=inspect_plate([8] * 4))

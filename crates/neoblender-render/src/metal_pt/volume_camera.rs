@@ -202,7 +202,7 @@ fn camera_mask_matches_half_buffer_error_and_separable_dilation() {
                 camera.encode(&enc, &p, rows, &color, &counts, &mask, direct.then_some(&beam));
             }
             enc.endEncoding();
-            cb.commit();
+            crate::metal_work::commit(&cb).unwrap();
             cb.waitUntilCompleted();
             assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
             let elapsed = (cb.GPUEndTime() - cb.GPUStartTime()) * 1000.;

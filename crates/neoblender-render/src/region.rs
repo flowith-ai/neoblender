@@ -228,6 +228,7 @@ fn settings(scene: &Scene, frame: &EvaluatedFrame, opts: &PathTraceOptions, back
     let (eye, target, up, cam) = resolve_camera(scene, frame, aspect, None);
     let denoise = opts.denoise && w >= 4 && h >= 4 && !crate::pathtracer::denoise_disabled_by_env();
     let spp = opts.samples.max(1);
+    let optix = opts.optix_still(scene);
     json!({
         "width": w,
         "height": h,
@@ -242,6 +243,9 @@ fn settings(scene: &Scene, frame: &EvaluatedFrame, opts: &PathTraceOptions, back
         "render_settings": (scene.cycles.is_none() && !scene.render_settings.is_default())
             .then_some(scene.render_settings),
         "denoise": denoise,
+        "optix_quality": opts.use_optix_quality(),
+        "optix_plan": optix,
+        "optix_adaptive": optix.adaptive(spp, denoise).map(|a| [a.threshold, a.min_samples as f32]),
         // A later process may have unset the flag when it opens this still.
         "guided_chroma": guided_chroma_requested().then_some(true),
         "view": format!("{:?}", opts.view),
@@ -343,6 +347,8 @@ pub fn remember_with_background(
     rec["device"] = json!(st.device);
     rec["denoiser"] = json!(st.denoiser);
     rec["denoise_scale"] = json!(st.denoise_scale);
+    rec["optix_passes"] = json!(st.optix_passes);
+    rec["optix_narrow_halo"] = json!(st.optix_narrow_halo);
     save_record(pixel_hash(img), &rec);
 }
 
@@ -376,6 +382,16 @@ fn same_value(a: Option<&Value>, b: Option<&Value>) -> bool {
 /// Differences between the last render's settings and this render's (empty when they agree).
 fn setting_mismatches(last: &Value, now: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    // Older records predate per-render sampler selection.
+    if last["device"] == "optix" {
+        if (last["optix_quality"] == true) != (now["optix_quality"] == true) {
+            out.push("OptiX sampler (--optix-quality or NB_OPTIX_QUALITY=0)".to_string());
+        } else if last["optix_quality"] == true
+            && (last["optix_plan"] != now["optix_plan"] || last["optix_adaptive"] != now["optix_adaptive"])
+        {
+            out.push("OptiX still sampling plan".to_string());
+        }
+    }
     if last["device"] == "cpu"
         && (now["has_bump"] == true || last["has_bump"] == true)
         && last["bump_revision"] != now["bump_revision"]
@@ -640,16 +656,22 @@ pub fn render_over_with_background(
         .map_or(0, |l| crate::look::region_margin(l, w, h));
     let border = background.border(scene, denoise).saturating_add(look);
     let symmetric = denoiser == "oidn-symmetric-metal";
-    let checks = adaptive_checks(opts.samples.max(1), denoise);
+    let spp = opts.samples.max(1);
+    let mut checks = adaptive_checks(spp, denoise);
     #[cfg(target_os = "macos")]
-    let checks = if symmetric {
+    if symmetric {
         // Allow for the earlier opaque convergence checks, including
         // schedules that have no checks at this cap on the legacy path.
-        let early = crate::metal_pt::quality_adaptive(opts.samples.max(1), None);
-        checks.max(early.map_or(0, |a| a.checks_before(opts.samples)))
-    } else {
-        checks
-    };
+        let early = crate::metal_pt::quality_adaptive(spp, None);
+        checks = checks.max(early.map_or(0, |a| a.checks_before(opts.samples)));
+    }
+    // Without a record, cover either backend. A crop must include the
+    // neighbourhood of every extra OptiX convergence check.
+    if record.as_ref().is_none_or(|r| r["device"] == "optix") {
+        if let Some(a) = opts.optix_still(scene).adaptive(spp, denoise) {
+            checks = checks.max(a.checks_before(spp));
+        }
+    }
     let defocus = if !now["defocus_revision"].is_null() && matches!(denoiser.as_str(), "atrous" | "guided") {
         crate::pathtracer::defocus::SUPPORT
     } else {
@@ -658,9 +680,20 @@ pub fn render_over_with_background(
     let margin = margin_for(&denoiser, checks)
         .saturating_add(defocus)
         .saturating_add(border);
-    let window = aligned_window(region, margin, w, h, symmetric);
+    let mut window = aligned_window(region, margin, w, h, symmetric);
+    // The second network invocation starts at the opposite corner. Align
+    // its pooling grid too, even when a film side is not a multiple of 16.
+    if record.as_ref().is_some_and(|r| r["optix_passes"] == 2) {
+        window.w += (w - window.x - window.w) % ALIGN;
+        window.h += (h - window.y - window.h) % ALIGN;
+    }
     let ropts = PathTraceOptions {
         window: Some(window),
+        optix_narrow_halo: record.as_ref().and_then(|r| r["optix_narrow_halo"].as_bool()),
+        optix_passes: record
+            .as_ref()
+            .and_then(|r| r["optix_passes"].as_u64())
+            .and_then(|p| u32::try_from(p).ok()),
         denoise_scale: record
             .as_ref()
             .and_then(|r| r["denoise_scale"].as_f64())
@@ -727,6 +760,8 @@ pub fn render_over_with_background(
         r["device"] = json!(stats.device);
         r["denoiser"] = json!(stats.denoiser);
         r["denoise_scale"] = Value::Null;
+        r["optix_passes"] = json!(stats.optix_passes);
+        r["optix_narrow_halo"] = json!(stats.optix_narrow_halo);
         r
     });
     save_record(composite_hash, &rec);
@@ -790,6 +825,57 @@ pub fn revert(out: &Path) -> Result<PixelRect, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_same_optix_sampler_for_region() {
+        let legacy = json!({"device": "optix"});
+        let standard = json!({"device": "optix", "optix_quality": false});
+        let quality = json!({"device": "optix", "optix_quality": true});
+        assert!(setting_mismatches(&legacy, &standard).is_empty());
+        assert!(setting_mismatches(&quality, &quality).is_empty());
+        for (a, b) in [(&legacy, &quality), (&quality, &standard), (&standard, &quality)] {
+            assert_eq!(
+                setting_mismatches(a, b),
+                ["OptiX sampler (--optix-quality or NB_OPTIX_QUALITY=0)"]
+            );
+        }
+        assert!(setting_mismatches(&json!({"device": "cpu"}), &quality).is_empty());
+        let mut fresh = quality.clone();
+        fresh["optix_plan"] = json!("Uniform");
+        assert_eq!(setting_mismatches(&quality, &fresh), ["OptiX still sampling plan"]);
+        assert_eq!(setting_mismatches(&fresh, &quality), ["OptiX still sampling plan"]);
+        let mut other = fresh.clone();
+        other["optix_adaptive"] = json!([0.05, 8]);
+        assert_eq!(setting_mismatches(&fresh, &other), ["OptiX still sampling plan"]);
+    }
+
+    #[test]
+    fn optix_policy_uses_whole_film_and_not_seed_or_patch_size() {
+        use crate::pathtracer::OptixStill;
+        let mut scene = Scene::default();
+        scene.environment.preset = neoblender_ir::EnvPreset::Solid;
+        let mut opts = PathTraceOptions {
+            optix_quality: true,
+            width: 1920,
+            height: 1080,
+            samples: 16,
+            ..Default::default()
+        };
+        assert_eq!(opts.optix_still(&scene), OptixStill::Compact);
+        opts.width *= 2;
+        opts.height *= 2;
+        assert_eq!(opts.optix_still(&scene), OptixStill::Uniform);
+        scene.environment.hdri_path = Some("environment.exr".into());
+        assert_eq!(opts.optix_still(&scene), OptixStill::Ordered);
+        opts.window = Some(PixelRect {
+            x: 1,
+            y: 2,
+            w: 100,
+            h: 100,
+        });
+        opts.seed = u64::MAX;
+        assert_eq!(opts.optix_still(&scene), OptixStill::Ordered);
+    }
 
     fn img(w: u32, h: u32, seed: u8) -> ImageBuffer {
         let mut i = ImageBuffer::new(w, h, [0, 0, 0, 255]);

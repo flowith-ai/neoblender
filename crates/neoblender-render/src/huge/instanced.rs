@@ -9,6 +9,8 @@ mod adaptive;
 mod archive;
 mod bands;
 mod build_budget;
+mod exposure;
+pub use exposure::Exposure;
 mod features;
 mod footprint;
 mod guides;
@@ -25,6 +27,7 @@ mod rectangle_test;
 mod registers;
 mod ribbons;
 mod shared;
+mod walk_bounds;
 mod world;
 
 const CAMERA_SPP: std::ops::RangeInclusive<u32> = 1..=8192;
@@ -145,6 +148,31 @@ fn depth_pass(has_passes: bool, threshold: Option<f32>) -> Result<Option<f32>> {
 
 #[derive(Deserialize)]
 struct Spec {
+    /// Direct .blend captures opt into project transport separately from saved benchmark scenes.
+    #[serde(default)]
+    project: bool,
+    #[serde(default)]
+    project_denoise: bool,
+    #[serde(default)]
+    project_guides: bool,
+    #[serde(default)]
+    project_normal: bool,
+    #[serde(default)]
+    project_mattes: u32,
+    #[serde(default)]
+    orthographic: bool,
+    #[serde(default)]
+    equidistant: bool,
+    #[serde(default)]
+    round_strands: bool,
+    #[serde(default)]
+    light_links: bool,
+    #[serde(default)]
+    camera_medium: Option<usize>,
+    #[serde(default)]
+    camera_environment: Option<[u32; 3]>,
+    #[serde(default)]
+    fast_gi: Option<[f32; 3]>,
     basis: String,
     width: u32,
     height: u32,
@@ -250,6 +278,16 @@ impl Shape {
     }
 }
 
+fn material_error(m: &Value, reason: &str) -> String {
+    if let Some(object) = m["project_object"].as_str() {
+        let name = m["name"].as_str().unwrap_or("Material");
+        let node = m["surface_node"].as_str().unwrap_or("Material Output");
+        format!("{object} / {name} / {node}: {reason}")
+    } else {
+        format!("{}: {reason}", m["name"])
+    }
+}
+
 #[derive(Deserialize)]
 struct Counts {
     corners: u32,
@@ -271,9 +309,20 @@ fn homogeneous(m: &Value) -> bool {
     })
 }
 
+// One 32-byte corner record per triangle vertex. The source stream
+// and its Metal allocation must each fit. BLAS partitions have their own
+// independent build limits in build_budget::Meshes.
+const MAX_STREAM_BYTES: usize = 3 << 30;
+
+fn stream_fits(count: u32, stride: u32, device_limit: usize) -> bool {
+    (count as usize)
+        .checked_mul(stride as usize)
+        .is_some_and(|n| n <= device_limit.min(MAX_STREAM_BYTES))
+}
+
 fn read_stream(d: &Device, dir: &Path, name: &str, count: u32, stride: u32) -> Result<Buffer> {
     let n = count as usize * stride as usize;
-    if n > 3 << 30 {
+    if !stream_fits(count, stride, d.maxBufferLength()) {
         return Err(format!("invalid stream {name}"));
     }
     let mut file: Box<dyn Read> = match File::open(dir.join(name)) {
@@ -358,6 +407,38 @@ fn triangle_light_areas(corners: &[u8], basis: [[f32; 3]; 3]) -> impl Iterator<I
 // The light draw knows the surface point and incoming direction, but
 // not the path history. One transparent closure may gate the emission.
 // Scattering mixtures, ray queries and media keep the hit estimator.
+fn principled_emitter(material: &Value) -> bool {
+    // Direct draws construct a new shading point. Only accept opaque
+    // surfaces whose inputs need no path history or intersection queries.
+    let g = &material["node_graph"];
+    material["node_transparent"] != true
+        && material.get("medium_index").is_none()
+        && g["leaves"].as_array().is_some_and(|v| v.len() == 1 && v[0][0] == 0)
+        && g["ops"].as_array().is_some_and(|ops| {
+            ops.iter().all(|op| match op[0].as_str() {
+                Some("coord") => matches!(op[1].as_u64(), Some(0..=3)),
+                Some(
+                    "constant" | "image8" | "image" | "normal" | "mix" | "math" | "scalar" | "mapping" | "ramp"
+                    | "channel" | "combine" | "to_hue" | "from_hue",
+                ) => true,
+                _ => false,
+            })
+        })
+}
+
+fn emitter_strength(material: &Value) -> f64 {
+    let graph = &material["node_graph"];
+    let Some(index) = graph["leaves"][0][2][24].as_u64() else {
+        return 1.;
+    };
+    let op = &graph["ops"][index as usize];
+    if op[0] == "constant" {
+        op[3][0][0].as_f64().unwrap_or(1.).clamp(0.001, 1e6)
+    } else {
+        1.
+    }
+}
+
 fn emitter_program(material: &Value) -> bool {
     let g = &material["node_graph"];
     let Some(leaves) = g["leaves"].as_array() else {
@@ -522,9 +603,17 @@ impl Shadows {
                     && density[0] == "constant"
                     && density[3][0][0].as_f64() == Some(0.)
             });
+            let spatial_emission = m["integrate_emission"] == true;
+            let clear = clear && !spatial_emission;
             self.scattering |= !clear;
             self.varying_medium |= !homogeneous(m);
-            return if clear { 8 } else { 0 };
+            return if clear {
+                8
+            } else if spatial_emission {
+                8192
+            } else {
+                0
+            };
         }
         if !program.transparent || opaque_for_shadow(m) {
             return 4;
@@ -668,11 +757,24 @@ fn wave_rows(w: u32, h: u32, lanes: u32, expensive: bool) -> u32 {
     (budget / w / lanes).clamp(1, h)
 }
 
+// A cone with half-angle a covers (1 - cos(a)) of a hemisphere.
+// An extra camera-segment proposal is worthwhile only for a small
+// solid angle. Broad spots should keep the ordinary free-flight draw.
+const BEAM_COS: f32 = 1. - 1. / 16.;
+fn needs_beam_sampling(lamps: &[[[f32; 4]; 6]]) -> bool {
+    lamps
+        .iter()
+        .any(|l| l[0][3] == 5. && l[1][0] >= BEAM_COS && l[4][3] as u32 & 32 != 0)
+}
+
 /// Specialize only properties shared by every emitter after live edits.
 /// A variable count avoids unrolling long lists or keying the pipeline
 /// archive by arbitrary scene sizes. Position, color and power stay dynamic.
 fn lamp_defines(lamps: &[[[f32; 4]; 6]]) -> String {
     let mut code = String::new();
+    if lamps.iter().any(|l| l[0][3] == 5.) {
+        code.push_str("#define NB_SPOT_CONES 1\n");
+    }
     if lamps.iter().any(|l| l[4][3] >= 64.) {
         code.push_str("#define NB_LAMP_POLICY 1\n");
     }
@@ -733,7 +835,7 @@ pub fn precompile(dir: &Path, spp: u32) -> Result<Value> {
             debug: "#define NB_BORDER 0\n",
         };
         let plan = generator.plan_snapshot(dir)?;
-        let (_, mut stats) = archive::compile(&dev, &plan.source, &plan.entries)?;
+        let (_, mut stats) = archive::compile(&dev, &plan.source, &plan.entries, false)?;
         if stats["fallback"] != false
             || stats["bytes"].as_u64().unwrap_or_default() == 0
             || stats["errors"] != json!([])
@@ -754,7 +856,7 @@ pub fn render(dir: &Path, spp: u32, seed: u32, runs: u32, tag: &str) -> Result<V
     {
         return Err("invalid render request".into());
     }
-    std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, runs, tag)))
+    std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, runs, tag, None)))
 }
 fn render_inner<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
@@ -763,6 +865,7 @@ fn render_inner<'scope>(
     seed: u32,
     runs: u32,
     tag: &str,
+    mut exposure: Option<&mut Exposure>,
 ) -> Result<Value> {
     let launch = Instant::now();
     let staged = std::env::var("NB_PROJECT_STAGED").as_deref() == Ok("1");
@@ -798,13 +901,13 @@ fn render_inner<'scope>(
         launch
     };
     let bootstrap_ms = (start - launch).as_secs_f64() * 1e3;
-    let compile = |source: String, entries: Vec<&'static str>| {
+    let compile = |source: String, entries: Vec<&'static str>, project| {
         let device = dev.clone();
         std::thread::Builder::new()
             .name("scene-pipeline".into())
             .spawn_scoped(scope, move || {
                 autoreleasepool(|_| {
-                    let (pipes, stats) = archive::compile(&device, &source, &entries)?;
+                    let (pipes, stats) = archive::compile(&device, &source, &entries, project)?;
                     Ok::<_, String>((pipes, stats, start.elapsed().as_secs_f64() * 1e3))
                 })
             })
@@ -821,7 +924,7 @@ fn render_inner<'scope>(
         let prediction = generator.predict(dir);
         let worker = match prediction {
             Ok(p) => {
-                let task = compile(p.source.clone(), p.entries.clone())?;
+                let task = compile(p.source.clone(), p.entries.clone(), false)?;
                 Some(((p.source, p.entries), task))
             }
             Err(reason) => {
@@ -834,10 +937,22 @@ fn render_inner<'scope>(
     } else {
         None
     };
-    let mut spec: Spec = serde_json::from_reader(BufReader::new(
-        File::open(dir.join("native.json")).map_err(|e| e.to_string())?,
-    ))
-    .map_err(|e| e.to_string())?;
+    let shared = exposure.is_some() && dir.join("shutter-cache").is_file();
+    let snapshot = exposure.as_deref_mut().and_then(|film| film.capture.take());
+    let step = exposure.as_ref().map_or(0, |film| film.step);
+    let (mut spec, change) = if let Some((folder, mut spec)) = snapshot {
+        if !shared || folder != dir {
+            return Err("inconsistent shutter capture".into());
+        }
+        let change = exposure::Step::load(dir, step, &mut spec)?;
+        (spec, Some(change))
+    } else {
+        let spec: Spec = serde_json::from_reader(BufReader::new(
+            File::open(dir.join("native.json")).map_err(|e| e.to_string())?,
+        ))
+        .map_err(|e| e.to_string())?;
+        (spec, None)
+    };
     let delta = dir.join("delta.json");
     let locations = if delta.try_exists().map_err(|e| e.to_string())? {
         let patch: Delta = serde_json::from_reader(BufReader::new(File::open(delta).map_err(|e| e.to_string())?))
@@ -871,6 +986,46 @@ fn render_inner<'scope>(
     }
     let debug_interval = std::env::var("NB_DEBUG_INTERVAL").as_deref() == Ok("1");
     let mut debug = format!("{debug}#define NB_BORDER {}\n", u8::from(spec.border.is_some()));
+    if spec.project {
+        debug.push_str(&format!(
+            "#define NB_PROJECT_CAPTURE 1\n#define NB_CONTACT_BASE {WALK_WORDS}u\n"
+        ));
+    }
+    if spec.project && spec.light_tree && spec.lamps.iter().any(|l| l[0][3] == 0.) {
+        debug.push_str("#define NB_TREE_RECTANGLES 1\n");
+    }
+    if let Some(id) = spec.camera_medium {
+        if !spec.project || id >= spec.stats.placements as usize {
+            return Err("invalid camera medium placement".into());
+        }
+        debug.push_str(&format!("#define NB_CAMERA_MEDIUM {id}u\n"));
+    }
+    let linked = spec.project && spec.light_links;
+    if linked {
+        debug.push_str("#define NB_LIGHT_LINKS 1\n");
+    }
+    let round_strands = spec.project && spec.round_strands && spec.stats.strands > 0;
+    if round_strands {
+        debug.push_str("#define NB_CYLINDERS 1\n");
+    }
+    if spec.project && spec.equidistant {
+        debug.push_str("#define NB_EQUIDISTANT 1\n");
+    }
+    if spec.project && spec.orthographic {
+        debug.push_str("#define NB_ORTHOGRAPHIC 1\n");
+    }
+    if let Some([bounces, distance, gain]) = spec.fast_gi {
+        if !spec.project || bounces < 1. || bounces.fract() != 0. || distance < 0. || gain < 0. {
+            return Err("invalid Fast GI settings".into());
+        }
+        debug.push_str("#define NB_FAST_GI 1\n");
+    }
+    if spec.camera_environment.is_some() {
+        if !spec.project || spec.environment.is_none() {
+            return Err("camera environment requires a lighting environment".into());
+        }
+        debug.push_str("#define NB_CAMERA_WORLD 1\n");
+    }
     if debug_interval {
         debug.push_str("#define NB_DEBUG_INTERVAL 1\n");
     }
@@ -883,9 +1038,36 @@ fn render_inner<'scope>(
         Err(std::env::VarError::NotPresent) => spec.camera_passes.map_or(spec.camera[5][3] > 0., |v| v[3] > 0.),
         _ => return Err("invalid film AO request".into()),
     };
-    let debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
-    let with_guides = std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
-    if with_guides && (profile || staged || std::env::var_os("NB_DENOISED_FD").is_none()) {
+    let mut debug = format!("{debug}#define NB_FILM_AO {}\n", u8::from(ao_pass));
+    let project_denoise = spec.project && spec.project_denoise;
+    let pass_guides = spec.project && spec.project_guides;
+    if spec.project_mattes > 16
+        || ((spec.project_mattes > 0 || spec.project_normal) && !(spec.project && extended_film))
+    {
+        return Err("invalid project pass layout".into());
+    }
+    let planes = spec.project_mattes.div_ceil(4) + u32::from(spec.project_normal);
+    let film_stride = if extended_film { 64 + 16 * planes as usize } else { 48 };
+    debug.push_str(&format!(
+        "#define NB_EXTRA_PLANES {planes}\n#define NB_MATTES {}\n#define NB_NORMAL_PASS {}\n",
+        spec.project_mattes,
+        u8::from(spec.project_normal)
+    ));
+    if exposure.is_some()
+        && (!spec.project || staged || profile || runs != 1 || std::env::var_os("NB_FILM_FD").is_some())
+    {
+        return Err("shutter integration requires an independent project film".into());
+    }
+    // OIDN assumes independent pixel noise. Keep the saved camera filter
+    // but draw from its inverse CDF, so a noisy path never enters neighbouring
+    // pixels. Keep the per-group film and its interruption recovery.
+    if project_denoise {
+        debug.push_str("#define NB_PROJECT_DENOISE 1\n");
+    }
+    let with_guides = project_denoise || pass_guides || std::env::var("NB_INSTANCED_GUIDES").as_deref() == Ok("1");
+    if with_guides
+        && (profile || staged || (!project_denoise && !pass_guides && std::env::var_os("NB_DENOISED_FD").is_none()))
+    {
         return Err("camera guides require in-frame denoising".into());
     }
     let live = std::env::var("NB_LIVE_FILM").as_deref() == Ok("1");
@@ -911,6 +1093,12 @@ fn render_inner<'scope>(
     };
     let light_code = lamp_defines(&spec.lamps);
     let mut debug = format!("{debug}{light_code}");
+    if spec.project && needs_beam_sampling(&spec.lamps) {
+        debug.push_str(&format!("#define NB_BEAM_COS {BEAM_COS}f\n"));
+    }
+    if spec.project && spec.materials.iter().any(|m| m["integrate_emission"] == true) {
+        debug.push_str("#define NB_RADIANT_MEDIA 1\n");
+    }
     let non_tree_clamp = !spec.light_tree
         && !spec.lamps.is_empty()
         && spec.environment.is_none()
@@ -919,20 +1107,36 @@ fn render_inner<'scope>(
         debug.push_str("#define NB_CLAMP_LAMPS 1\n");
     }
     let ranged = !spec.lamp_ranges.is_empty();
+    let mut profiles = spec.lamp_ranges.clone();
     if ranged
         && (spec.lamp_ranges.len() != spec.lamps.len()
             || spec.lamp_ranges.iter().any(|v| {
-                !v.iter().all(|x| x.is_finite()) || (v[1] < 0. && (v[0] < 0. || ![-1., -2., -3.].contains(&v[1])))
+                !v.iter().all(|x| x.is_finite()) || (v[1] < 0. && (v[0] < 0. || ![-1., -2., -3., -4.].contains(&v[1])))
             }))
     {
         return Err("invalid light distance ranges".into());
+    }
+    if profiles.iter().any(|v| v[1] == -4.) {
+        if !spec.project || profiles.iter().filter(|v| v[1] == -4.).count() > 256 {
+            return Err("invalid directional light map budget".into());
+        }
+        debug.push_str("#define NB_LAMP_MAP 1\n");
+        for (i, p) in profiles.iter_mut().enumerate().filter(|(_, p)| p[1] == -4.) {
+            p[0] = world::append_map(&dir.join(format!("lamp-{i}.rgb")), 128 * 64, &mut shading)? as f32;
+        }
     }
     let debug = if ranged {
         format!("{debug}#define NB_LAMP_RANGE 1\n")
     } else {
         debug
     };
-    let world = world::append(dir, spec.environment, spec.environment_bsdf_only, &mut shading)?;
+    let sampled_world = change
+        .as_ref()
+        .filter(|v| v.world_map)
+        .map(|_| dir.join(format!("world-{step}")));
+    let sky = sampled_world.as_deref().unwrap_or(dir);
+    let world = world::append(sky, spec.environment, spec.environment_bsdf_only, &mut shading)?;
+    let visible_world = world::camera(sky, spec.camera_environment, &mut shading)?;
     let c = &spec.stats;
     if spec.basis != "catmull_rom"
         || w == 0
@@ -941,12 +1145,12 @@ fn render_inner<'scope>(
         || spec.assets.is_empty()
         || spec.assets.len() > 32768
         || spec.lamps.len() > 4096
-        || c.corners > 60000000
+        || !stream_fits(c.corners, 32, d.maxBufferLength())
         || c.points > 44000000
         || c.placements > 2000000
         || c.placements == 0
         || c.strands > 10000000
-        || c.extra > 64000000
+        || (c.extra > 64000000 && (!spec.project || !stream_fits(c.extra, 16, d.maxBufferLength())))
     {
         return Err("asset budget".into());
     }
@@ -956,8 +1160,8 @@ fn render_inner<'scope>(
         .filter_map(|m| m["node_graph"]["ops"].as_array().map(Vec::len))
         .max()
         .unwrap_or(0);
-    if !(1..=384).contains(&registers) {
-        return Err("register count".into());
+    if !(1..=if spec.project { 1024 } else { 384 }).contains(&registers) {
+        return Err("node instruction count".into());
     }
     // Node images are also uploaded as Metal textures and filtered by the
     // sampler hardware. NB_INSTANCED_TEXTURES=0 keeps the software filter.
@@ -972,7 +1176,10 @@ fn render_inner<'scope>(
     let mut max_regs = 0;
     let mut layouts = Layouts::default();
     let mut shadows = Shadows::default();
-    let mut features = features::Features::default();
+    let mut features = features::Features {
+        project: spec.project,
+        ..Default::default()
+    };
     // A fresh exporter may still be computing MikkTSpace and decoding
     // image data. Only the immutable graph and indexed mesh counts are needed
     // to specialize the pipeline. Never submit a ray before the final fence.
@@ -991,7 +1198,7 @@ fn render_inner<'scope>(
         } else {
             Program::read_instanced(dir, m, &mut atlas)
         }
-        .map_err(|e| format!("{}: {e}", m["name"]))?;
+        .map_err(|e| material_error(m, &e))?;
         features.observe(m);
         let n = code.len();
         offsets.push((
@@ -1011,7 +1218,13 @@ fn render_inner<'scope>(
             program.rows[11][3] as u32,
         ));
         // Shadow slicing above relies on the original DAG numbering.
-        max_regs = max_regs.max(registers::compact(&mut program));
+        // Bump derivatives can triple the instruction count. The Metal
+        // array only needs space for values that are live together.
+        let live = registers::compact(&mut program);
+        if live > 384 {
+            return Err(format!("{} exceeds 384 live node registers", m["name"]));
+        }
+        max_regs = max_regs.max(live);
         layouts.observe(&mut program);
         code.extend(program.rows);
         if pending {
@@ -1049,6 +1262,21 @@ fn render_inner<'scope>(
     if noise_target.is_some() && (profile || !with_guides) {
         return Err("adaptive trace requires the guided camera path".into());
     }
+    // In projects lit entirely by emissive geometry and the world,
+    // include small emitters in the direct proposal. Keep the complete
+    // BSDF estimator for materials that cannot be sampled directly.
+    let mesh_only = spec.project
+        && spec.lamps.is_empty()
+        && !shadows.scattering
+        && spec
+            .materials
+            .iter()
+            .any(|m| mesh_emission(m) && (emitter_program(m) || principled_emitter(m)));
+    let debug = if mesh_only {
+        format!("{debug}#define NB_MESH_LIGHTS 1\n")
+    } else {
+        debug
+    };
     let generator = pipeline::Generator {
         layer_offset,
         spp,
@@ -1061,6 +1289,7 @@ fn render_inner<'scope>(
     // Studio R5 is a transport probe, isolated from the scoring build.
     // Never run two reconstructions over the same Combined pass.
     let optical_tree = cfg!(feature = "huge-optical-probe")
+        && !linked
         && !detail
         && noise_target.is_some()
         && plan.wave
@@ -1097,15 +1326,25 @@ fn render_inner<'scope>(
         source,
         entries,
     } = plan;
-    let compile = match preview {
-        Some((_, worker)) if predicted => worker,
-        other => {
-            // Discard a bad prediction. Never run stale code, and never
-            // overlap two heavy compiler jobs in a single guarded process.
-            if let Some((_, worker)) = other {
-                let _ = worker.join();
+    let reusable = exposure
+        .as_ref()
+        .and_then(|film| film.pipelines.as_ref())
+        .filter(|(text, names, _)| *text == source && *names == entries);
+    let cached = reusable.map(|(_, _, pipes)| pipes.clone());
+    let pipeline_key = (exposure.is_some() && cached.is_none()).then(|| (source.clone(), entries.clone()));
+    let compile = if let Some(pipes) = cached {
+        scope.spawn(move || Ok((pipes, json!({"shutter_reuse":true}), 0.0)))
+    } else {
+        match preview {
+            Some((_, worker)) if predicted => worker,
+            other => {
+                // Discard a bad prediction. Never run stale code, and never
+                // overlap two heavy compiler jobs in a single guarded process.
+                if let Some((_, worker)) = other {
+                    let _ = worker.join();
+                }
+                compile(source, entries, spec.project)?
             }
-            compile(source, entries)?
         }
     };
     // The compiler only consumes source. Wait for Batch to finish writing
@@ -1115,16 +1354,40 @@ fn render_inner<'scope>(
         wait_for("layout")?;
     }
     let geometry_wait_ms = pending_geometry.elapsed().as_secs_f64() * 1e3;
-    let stream = |name, count, stride| read_stream(d, dir, name, count, stride);
+    // The base snapshot is immutable. Read a private copy of a stream
+    // only when this time step actually deforms it or moves an instance.
+    let mut stream = |name, count, stride| {
+        let writable =
+            name == "instances.bin" || (name == "corners.bin" && change.as_ref().is_some_and(|c| !c.meshes.is_empty()));
+        if shared && !writable {
+            exposure
+                .as_deref_mut()
+                .ok_or("missing exposure")?
+                .stream(d, dir, name, count, stride)
+        } else {
+            read_stream(d, dir, name, count, stride)
+        }
+    };
     let mut corners = stream("corners.bin", c.corners, 32)?;
     let mut points = stream("points.bin", c.points, 16)?;
     let mut roots = stream("roots.bin", c.strands, 32)?;
     let mut arcs = stream("arcs.bin", c.points, 4)?;
     let mut channels = stream("channels.bin", c.extra, 16)?;
     let mut placements = stream("instances.bin", c.placements, 64)?;
-    let draw_mesh = non_tree_clamp && wave && !shadows.scattering && !optical_tree;
+    if let Some(change) = &change {
+        change.update(dir, step, &spec, &mut placements, &mut corners)?;
+    }
+    let area_distribution = non_tree_clamp || mesh_only;
+    let draw_mesh = (mesh_only || (non_tree_clamp && wave)) && !shadows.scattering && !optical_tree;
     let mut area_lights = motion::AreaLights::new(draw_mesh, shading.len());
-    let can_draw: Vec<_> = spec.materials.iter().map(|m| draw_mesh && emitter_program(m)).collect();
+    if mesh_only {
+        area_lights.strength = spec.materials.iter().map(emitter_strength).collect();
+    }
+    let can_draw: Vec<_> = spec
+        .materials
+        .iter()
+        .map(|m| draw_mesh && (emitter_program(m) || (mesh_only && principled_emitter(m))))
+        .collect();
     let mut descriptors = Vec::new();
     let data = region(&mut placements, 0, c.placements, 64)?;
     for (idx, xyz) in locations {
@@ -1133,15 +1396,29 @@ fn render_inner<'scope>(
             out.copy_from_slice(&value.to_le_bytes());
         }
     }
-    for item in data.chunks_exact(64) {
+    // Six visibility bits followed by 16 optional light-link exclusions.
+    let mask_end = if linked { 4194304. } else { 64. };
+    for (index, item) in data.chunks_exact(64).enumerate() {
         let f = |i: usize| f32::from_le_bytes(item[i * 4..i * 4 + 4].try_into().unwrap());
         let v = |i| [f(i), f(i + 1), f(i + 2)];
-        if !(0.0..spec.assets.len() as f32).contains(&f(12)) || f(12).fract() != 0. || !(0.0..64.).contains(&f(13)) {
+        if !(0.0..spec.assets.len() as f32).contains(&f(12)) || f(12).fract() != 0. || !(0.0..mask_end).contains(&f(13))
+        {
             return Err("bad instanced geometry index".into());
         }
+        if spec.camera_medium == Some(index) {
+            let asset = &spec.assets[f(12) as usize];
+            if !matches!(offsets.get(asset.mat), Some((_, flags, _)) if flags & 2 != 0)
+                && !spec
+                    .materials
+                    .get(asset.mat)
+                    .is_some_and(|m| m.get("medium_index").is_some())
+            {
+                return Err("camera medium is not a volume".into());
+            }
+        }
         let mut inst = instance(f(12) as u32, v(9), [v(0), v(3), v(6)]);
-        inst.mask = f(13) as u32;
-        if non_tree_clamp && inst.mask & 46 != 0 {
+        inst.mask = f(13) as u32 & 63;
+        if area_distribution && inst.mask & 46 != 0 {
             let asset = &spec.assets[f(12) as usize];
             let material = spec.materials.get(asset.mat).ok_or("material index")?;
             if asset.stride == 0 && mesh_emission(material) {
@@ -1153,6 +1430,11 @@ fn render_inner<'scope>(
         }
         descriptors.push(inst);
     }
+    // The capture assigns one nonzero owner ID per object, shared by
+    // all of its material slots. Contact rays only accept other owners.
+    let single_owner = spec.project
+        && (c.placements == 1
+            || (data[60..64] == 1f32.to_le_bytes() && data.chunks_exact(64).all(|p| p[60..64] == data[60..64])));
     let [lamp_share, inv_area, mesh_table] = area_lights.rebuild(
         &spec.assets,
         &can_draw,
@@ -1160,6 +1442,23 @@ fn render_inner<'scope>(
         region(&mut corners, 0, c.corners, 32)?,
         &mut shading,
     )?;
+    // Limit the extra CPU scan and table memory. Larger or live scenes
+    // keep the original intersection query on every flight.
+    let mut walk_bounds = 0.;
+    if spec.project
+        && features.legacy_walk
+        && !live
+        && !staged
+        && std::env::var_os("NB_FRAME_UPDATES").is_none()
+        && c.placements <= 131072
+        && c.corners <= 2_000_000
+        && c.points == 0
+    {
+        if let Some(bounds) = walk_bounds::build(&spec.assets, data, region(&mut corners, 0, c.corners, 32)?) {
+            walk_bounds = f32::from_bits(shading.len() as u32);
+            shading.extend(bounds);
+        }
+    }
     if profile {
         let mut uses = vec![0; spec.assets.len()];
         for i in &descriptors {
@@ -1175,8 +1474,28 @@ fn render_inner<'scope>(
     let parts = ribbons::partition(&mut spec.assets)?;
     let meshes = build_budget::Meshes::new(&spec.assets)?;
     let mut copies = Vec::new();
+    let root_inputs = spec
+        .assets
+        .iter()
+        .map(|s| {
+            if spec.project && s.stride > 0 {
+                let material = spec.materials.get(s.mat).ok_or("strand material index")?;
+                ribbons::Channels::read(s, material, c.extra).map_err(|e| material_error(material, &e))
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
     if !parts.is_empty() {
-        ribbons::cluster(&spec.assets, &parts, &mut points, &mut arcs, &mut roots)?;
+        ribbons::cluster(
+            &spec.assets,
+            &parts,
+            &mut points,
+            &mut arcs,
+            &mut roots,
+            &mut channels,
+            &root_inputs,
+        )?;
     }
     if !parts.is_empty() || !meshes.extra.is_empty() {
         let mut expanded = ribbons::expand(&parts, &mut descriptors, data, &mut copies)?;
@@ -1197,11 +1516,21 @@ fn render_inner<'scope>(
     } else {
         u32::MAX
     };
+    // Project visibility, contact queries and optional camera guides add
+    // work per path even on small meshes. Preserve the single-row minimum
+    // on wide images and leave the existing hard limits above in effect.
+    let row_limit = if spec.project {
+        let rays = if dense_scene { 4096 } else { 8192 };
+        row_limit.min((rays / w / dispatch_lanes).max(1))
+    } else {
+        row_limit
+    };
+    let serial_bands = dense_scene || spec.project;
     let mut instances = buf_with(d, &descriptors).ok_or("instances")?;
     drop(descriptors);
     let mut meta = vec![];
     let mut index = vec![];
-    for s in &spec.assets {
+    for (s, root_input) in spec.assets.iter().zip(root_inputs) {
         let &(offset, flags, attrs) = offsets.get(s.mat).ok_or("material index")?;
         let base = s.base as u64;
         let count = s.count as u64;
@@ -1211,7 +1540,7 @@ fn render_inner<'scope>(
             || nch > 8
             || if stride > 0 {
                 stride < 4
-                    || nch > 1
+                    || (nch > 1 && root_input.is_none())
                     || base + stride * count > c.points as u64
                     || s.channel as u64 + count > c.strands as u64
                     || !matches!(attrs, 0)
@@ -1221,13 +1550,23 @@ fn render_inner<'scope>(
                     || (attrs != 0 && attrs as u64 != 3 * count)
             }
         {
-            return Err("invalid geometry span".into());
+            return Err(material_error(&spec.materials[s.mat], "invalid geometry span"));
         }
         // Hair uses the last lane for root UVs. A solid triangle can
         // instead reference the interior shader on the same physical hit.
-        let mut extra = u32::from(spec.materials[s.mat]["channels"][0][0] == "uv");
-        let mut flags = flags;
-        if non_tree_clamp && stride == 0 && mesh_emission(&spec.materials[s.mat]) {
+        let mut extra = root_input.map_or_else(
+            || u32::from(spec.materials[s.mat]["channels"][0][0] == "uv"),
+            ribbons::Channels::packed,
+        );
+        let mut flags = flags | (u32::from(single_owner) << 14);
+        if spec.project_mattes != 0 {
+            let selected = spec.materials[s.mat]["matte_mask"].as_u64().unwrap_or(0);
+            if selected >= 1u64 << spec.project_mattes {
+                return Err("invalid Cryptomatte selection".into());
+            }
+            flags |= (selected as u32) << 16;
+        }
+        if area_distribution && stride == 0 && mesh_emission(&spec.materials[s.mat]) {
             if can_draw[s.mat] {
                 flags |= 4096;
             }
@@ -1254,7 +1593,7 @@ fn render_inner<'scope>(
             {
                 return Err("invalid interior shader".into());
             }
-            flags |= 256 | (u32::from(homogeneous(&spec.materials[id])) << 9);
+            flags |= 256 | (u32::from(homogeneous(&spec.materials[id])) << 9) | (domain & 8192);
             extra = u32::try_from(start).map_err(|_| "interior offset")?;
         } else if flags & 2 != 0 && homogeneous(&spec.materials[s.mat]) {
             flags |= 512;
@@ -1293,7 +1632,8 @@ fn render_inner<'scope>(
         .collect();
     // Independent inverse-CDF camera samples allow each pixel to stop
     // without tracing a halo or correlating the inputs to the denoiser.
-    let filter = if noise_target.is_some() {
+    let independent = noise_target.is_some() || project_denoise;
+    let filter = if independent {
         buf_with(d, &spec.pixel_filter.inverse())
     } else if reconstruct && spec.pixel_filter == footprint::Filter::Gaussian {
         buf_with(d, &footprint::gaussian(radius))
@@ -1311,7 +1651,7 @@ fn render_inner<'scope>(
     }
     let lamps = if ranged {
         let mut rows = Vec::with_capacity(lights.len() * 7);
-        for (lamp, range) in lights.iter().zip(&spec.lamp_ranges) {
+        for (lamp, range) in lights.iter().zip(&profiles) {
             rows.extend_from_slice(lamp);
             rows.push(*range);
         }
@@ -1324,11 +1664,23 @@ fn render_inner<'scope>(
     camera.push([left as f32, top as f32, full.0 as f32, full.1 as f32]);
     camera.push(world);
     camera.push(spec.camera_passes.unwrap_or_default());
-    if depth_cutoff.is_some() || non_tree_clamp {
+    if depth_cutoff.is_some() || area_distribution {
         camera.push([depth_cutoff.unwrap_or_default(), lamp_share, inv_area, mesh_table]);
     }
+    if let Some(meta) = visible_world {
+        camera.resize(14, [0.; 4]);
+        camera.push(meta);
+    }
+    if let Some([bounces, distance, gain]) = spec.fast_gi {
+        camera.resize(15, [0.; 4]);
+        camera.push([bounces, distance, gain, 0.]);
+    }
+    if spec.project {
+        camera.resize(16, [0.; 4]);
+        camera[15][3] = walk_bounds;
+    }
     let mut cam = buf_with(d, &camera).ok_or("camera")?;
-    let output_size = (w * h) as usize * if extended_film { 64 } else { 48 };
+    let output_size = (w * h) as usize * film_stride;
     let film = d
         .newBufferWithLength_options(output_size * group as usize, MTLResourceOptions::StorageModeShared)
         .ok_or("film")?;
@@ -1358,7 +1710,7 @@ fn render_inner<'scope>(
     // A shared footprint can spread one outlier to adjacent pixels.
     // The adaptive inverse-CDF path has independent footprints instead.
     let scattered_guides = with_guides && reconstruct && wave && shadows.scattering;
-    let shared_scatter = scattered_guides && noise_target.is_none();
+    let shared_scatter = scattered_guides && !independent;
     let post_filter = !optical_tree && (noise_target.is_none() || detail);
     let primary_match = post_filter && scattered_guides && noise_target.is_some() && !extended_film;
     let mut peak = d.currentAllocatedSize();
@@ -1396,7 +1748,7 @@ fn render_inner<'scope>(
         Ok(times)
     };
     let complete = |cb: &ProtocolObject<dyn MTLCommandBuffer>| {
-        cb.commit();
+        crate::metal_work::commit(cb)?;
         retire(cb, false)
     };
     let mut intervals = vec![];
@@ -1442,7 +1794,32 @@ fn render_inner<'scope>(
             Ok(())
         })
     };
+    // The first snapshot owns the base BLAS set. Only rebuild physical
+    // slices whose corner interval overlaps a changed, logical mesh.
+    let query_geometry = query || features.queries;
+    let base_blas = exposure
+        .as_ref()
+        .and_then(|film| film.geometry.as_ref())
+        .filter(|(flag, set)| {
+            shared && updates.is_none() && *flag == query_geometry && set.len() == meshes.shapes.len()
+        });
     for (id, s) in meshes.shapes.iter().enumerate() {
+        if let Some((_, set)) = base_blas {
+            let deformed = change.as_ref().is_some_and(|patch| {
+                patch.meshes.iter().any(|&i| {
+                    let source = &spec.assets[i];
+                    s.base < source.base + 3 * source.count && source.base < s.base + 3 * s.count
+                })
+            });
+            if !deformed {
+                if !batch.is_empty() {
+                    submit(&mut batch, load, &mut blas, &mut peak)?;
+                    load = build_budget::Batch::default();
+                }
+                blas.push(set[id].clone());
+                continue;
+            }
+        }
         let geo: Retained<MTLAccelerationStructureGeometryDescriptor> = if s.stride == 0 {
             let tri = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
             tri.setVertexBuffer(Some(&corners));
@@ -1454,7 +1831,11 @@ fn render_inner<'scope>(
             Retained::into_super(tri)
         } else {
             let curve = MTLAccelerationStructureCurveGeometryDescriptor::descriptor();
-            curve.setCurveType(MTLCurveType::Flat);
+            curve.setCurveType(if round_strands {
+                MTLCurveType::Round
+            } else {
+                MTLCurveType::Flat
+            });
             curve.setCurveBasis(MTLCurveBasis::CatmullRom);
             curve.setCurveEndCaps(MTLCurveEndCaps::None);
             curve.setIndexType(MTLIndexType::UInt32);
@@ -1499,6 +1880,11 @@ fn render_inner<'scope>(
     }
     if !batch.is_empty() {
         submit(&mut batch, load, &mut blas, &mut peak)?;
+    }
+    if shared && step == 0 && updates.is_none() {
+        if let Some(film) = exposure.as_deref_mut() {
+            film.geometry = Some((query_geometry, blas.clone()));
+        }
     }
     let desc = MTLInstanceAccelerationStructureDescriptor::descriptor();
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&blas)));
@@ -1569,8 +1955,12 @@ fn render_inner<'scope>(
     // buffer. Its handle goes into the table at the start of the atlas.
     // Decoding stays in the shader after filtering.
     let upload_start = Instant::now();
-    let mut node_textures = Vec::with_capacity(atlas.textures().len());
-    if !atlas.textures().is_empty() {
+    let existing = exposure
+        .as_ref()
+        .and_then(|film| film.textures.as_ref())
+        .filter(|(images, _)| shared && images == atlas.textures());
+    let mut node_textures = existing.map(|(_, textures)| textures.clone()).unwrap_or_default();
+    if node_textures.is_empty() && !atlas.textures().is_empty() {
         use rayon::prelude::*;
         const STAGING: usize = build_budget::UPLOAD;
         let mut groups: Vec<(Vec<&NodeTexture>, usize)> = vec![];
@@ -1684,6 +2074,13 @@ fn render_inner<'scope>(
             cb.setLabel(Some(&NSString::from_str(&format!("instanced-texture-{batch}-end"))));
             complete(&cb)?;
         }
+        if shared {
+            if let Some(film) = exposure.as_deref_mut() {
+                film.textures = Some((atlas.textures().to_owned(), node_textures.clone()));
+            }
+        }
+    }
+    if !node_textures.is_empty() {
         let table = unsafe {
             program_buffer
                 .contents()
@@ -1705,6 +2102,9 @@ fn render_inner<'scope>(
     drop(atlas);
     drop(code);
     let (mut pipes, mut cache, pipeline_ms) = compile.join().map_err(|_| "Metal pipeline worker panicked")??;
+    if let (Some((text, entries)), Some(film)) = (pipeline_key, exposure.as_deref_mut()) {
+        film.pipelines = Some((text, entries, pipes.clone()));
+    }
     cache["matched_preview"] = json!(predicted);
     let mut pipe = |name: &str| pipes.remove(name).ok_or_else(|| format!("missing pipeline {name}"));
     let pso = pipe("trace_instanced")?;
@@ -1776,6 +2176,7 @@ fn render_inner<'scope>(
         with_guides && clean.is_some() && ao_pass,
     )?;
     let mut denoise_ms = Vec::new();
+    let mut project_denoiser = None;
     let path_stats = if with_guides && reconstruct {
         Some(
             d.newBufferWithLength_options(
@@ -1807,11 +2208,7 @@ fn render_inner<'scope>(
         None
     };
     let reconstruction = if reconstruct {
-        let weight_bytes = if estimate.is_some() {
-            8
-        } else {
-            (w * h * group) as usize * 8
-        };
+        let weight_bytes = if independent { 8 } else { (w * h * group) as usize * 8 };
         let weights = d
             .newBufferWithLength_options(weight_bytes, MTLResourceOptions::StorageModePrivate)
             .ok_or("filter weights")?;
@@ -1890,10 +2287,16 @@ fn render_inner<'scope>(
     let mut stream_counts = vec![];
     // A shader guard trips only on an invalid or exhausted walk.
     // The frame must fail closed rather than publish incomplete lighting.
-    let words = if debug_interval { WALK_WORDS } else { 1 };
+    let words = if spec.project {
+        WALK_WORDS + spec.assets.len()
+    } else if debug_interval {
+        WALK_WORDS
+    } else {
+        1
+    };
     // The host may retire a band while the next one writes its guard.
     // Match the two counter slots. Interval diagnostics stay serial.
-    let status = || buf_with(d, &[0u32; WALK_WORDS][..words]).ok_or("walk status");
+    let status = || buf_with(d, &vec![0u32; words]).ok_or("walk status");
     let faults = [status()?, status()?];
     let diagnostics = || {
         if debug_interval {
@@ -1913,10 +2316,13 @@ fn render_inner<'scope>(
     // queue scan / permutation, each path stage and the final film filter.
     // Separate command buffers add overhead; never mix these with timings.
     let split = std::env::var_os("NB_INSTANCED_TIMESTAMPS").is_some();
-    // NB_FOOTPRINT keeps per-lane trace results separate from history.
-    // Only this adaptive production path has a verified replay boundary.
+    // In a standalone project NB_FOOTPRINT gives every camera lane a
+    // fresh weight, film and guide slot. Only reconstruction updates the
+    // accumulated frame. As in adaptive mode we can discard an interrupted
+    // group up to that boundary, even after earlier groups have completed.
+    let private_project_film = spec.project && mapped.is_none() && !extended_film;
     let replayable = reconstruction.is_some()
-        && estimate.is_some()
+        && (estimate.is_some() || private_project_film)
         && !profile
         && !split
         && !debug_interval
@@ -2092,7 +2498,7 @@ fn render_inner<'scope>(
             // previous one, so the GPU never idles while this thread wakes,
             // reads counts and encodes. Sizing lags by one measured band.
             let pipelined =
-                wave && !deferred && !split && !profile && !debug_interval && !dense_scene && continuations.is_some();
+                wave && !deferred && !split && !profile && !debug_interval && !serial_bands && continuations.is_some();
             let mut serial_tail = false;
             let mut inflight: Option<QueuedBand> = None;
             let mut sequence = 0usize;
@@ -2210,6 +2616,7 @@ fn render_inner<'scope>(
                                     *cb = queue.commandBuffer().ok_or("timestamp")?;
                                     Ok(())
                                 };
+                            let mut batch_steps = if spec.project { steps.min(2) } else { steps };
                             for stage in 0..steps {
                                 // Replay and adaptive mode are mutually exclusive.
                                 // Band origins are independent of the packed job count.
@@ -2389,13 +2796,40 @@ fn render_inner<'scope>(
                                 enc.endEncoding();
                                 encoded.set(encoded.get() + 1);
                                 let more_stages = stage + 1 < steps;
-                                let limit = retry.limit(throttle.get().trace(stage_capacity, steps, dense_scene));
+                                // Even a two-row band with several inline visibility walks
+                                // can impede desktop interaction. Split at stage fences so
+                                // the sample IDs, continuation order and filter stay intact.
+                                let sparse_tail = spec.project && batch_steps > 2 && !throttle.get().active();
+                                let limit = retry.limit(throttle.get().trace(
+                                    stage_capacity,
+                                    if spec.project && !sparse_tail {
+                                        batch_steps.min(2)
+                                    } else {
+                                        batch_steps
+                                    },
+                                    serial_bands && !sparse_tail,
+                                ));
                                 if (more_stages || has_film)
                                     && (split
                                         || (more_stages && encoded.get() >= limit.stages)
-                                        || (!more_stages && (replayable || dense_scene || throttle.get().active())))
+                                        || (!more_stages && (replayable || serial_bands || throttle.get().active())))
                                 {
                                     boundary(&mut cb, if phase == 1 { "visibility" } else { "trace_shade" }, stage)?;
+                                    if spec.project && more_stages && !split && !debug_interval {
+                                        // SAFETY: boundary waited for this stage. Project bands
+                                        // are serial and use a disjoint, zeroed counter block.
+                                        let active = &continuations.as_ref().unwrap().0[slot];
+                                        let alive =
+                                            unsafe { active.contents().as_ptr().cast::<u32>().add(stage + 1).read() };
+                                        batch_steps = bands::tail_stages(pixels * group, alive, steps - stage - 1);
+                                        if batch_steps == 0 {
+                                            // The last band still owes the complete film pass.
+                                            if !has_film {
+                                                return Ok((None, subtotal));
+                                            }
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             // Neighbouring filter footprints can straddle a band edge.
@@ -2515,7 +2949,7 @@ fn render_inner<'scope>(
                             };
                             label(&cb, end_name, steps);
                             if overlap {
-                                cb.commit();
+                                crate::metal_work::commit(&cb)?;
                                 return Ok((Some(cb), subtotal));
                             }
                             let span = finish(&cb)?;
@@ -2694,15 +3128,17 @@ fn render_inner<'scope>(
                     );
                 }
             }
+        } else if let Some(acc) = exposure.as_deref_mut() {
+            acc.add(w, h, spp, pixels, project_denoise, pass_guides)?;
         } else {
             File::create(dir.join(format!("{tag}-{i}.film")))
                 .and_then(|mut f| f.write_all(pixels))
                 .map_err(|e| e.to_string())?;
         }
         handoff.push(write_start.elapsed().as_secs_f64() * 1e3);
-        if let Some(slot) = &clean {
+        if project_denoise || pass_guides || clean.is_some() {
             let start = Instant::now();
-            if crate::oidn::device_kind() != Some("metal") {
+            if !project_denoise && !pass_guides && crate::oidn::device_kind() != Some("metal") {
                 return Err("instanced denoising requires Metal OIDN".into());
             }
             let inv = 1.0 / spp as f32;
@@ -2719,10 +3155,21 @@ fn render_inner<'scope>(
             } else {
                 None
             };
-            for (offset, buffer) in [(0, Some(slot)), (32, clean_ao.as_ref())] {
-                let Some(buffer) = buffer else { continue };
+            if let Some(acc) = exposure.as_deref_mut() {
+                acc.add_guides(spp, aux.as_ref().ok_or("missing shutter guides")?)?;
+            } else if pass_guides {
+                let (albedo, normal) = aux.as_ref().ok_or("missing project guides")?;
+                exposure::write_guides(dir, albedo, normal)?;
+            }
+            for (offset, buffer) in [(0, clean.as_ref()), (32, clean_ao.as_ref())] {
+                if exposure.is_some() {
+                    break;
+                }
+                if buffer.is_none() && !(project_denoise && offset == 0) {
+                    continue;
+                }
                 let color: Vec<[f32; 3]> = pixels
-                    .par_chunks_exact(if extended_film { 64 } else { 48 })
+                    .par_chunks_exact(film_stride)
                     .map(|p| {
                         std::array::from_fn(|i| {
                             let start = offset + 4 * i;
@@ -2730,6 +3177,22 @@ fn render_inner<'scope>(
                         })
                     })
                     .collect();
+                if project_denoise {
+                    // The standalone command owns the complete film and both
+                    // guides. Keep alpha and the raw input separate from OIDN.
+                    let (albedo, normal) = aux.as_ref().ok_or("missing project camera guides")?;
+                    let (rgb, device) =
+                        crate::oidn::denoise_camera_film(w as usize, h as usize, &color, albedo, normal)
+                            .ok_or("project denoising failed, check OIDN or pass --no-denoise")?;
+                    if rgb.len() != color.len() || !rgb.iter().flatten().all(|v| v.is_finite()) {
+                        return Err("invalid project denoiser output".into());
+                    }
+                    let bytes: Vec<_> = rgb.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                    std::fs::write(dir.join("denoised.rgb"), bytes).map_err(|e| e.to_string())?;
+                    project_denoiser = Some(format!("oidn_{device}"));
+                    break;
+                }
+                let buffer = buffer.ok_or("missing denoised output mapping")?;
                 // Camera statistics are available only with a reconstructed,
                 // guided Combined. Never use them on compositor data passes.
                 let stats = path_stats.as_ref().filter(|_| offset == 0).map(|buffer| {
@@ -2833,7 +3296,22 @@ fn render_inner<'scope>(
     } else {
         Value::Null
     };
-    let mut report = json!({"geometry_wait_ms":geometry_wait_ms,"bootstrap_ms":bootstrap_ms,"setup_ms":setup_ms,"timestamps":timestamps,"archive":cache,"staged":staged,"attribute_wait_ms":wait_ms,"texture_ms":texture_ms,"shared_filter":reconstruct && estimate.is_none(),"effective_controls":effective,"specialized_layouts":if specialize {layouts.bodies.len()} else {0},"sample_group":group,"compact":!features.extended,"lobe_slots":features.slots(),"border":spec.border,"continuations":stream_counts,"stages":stages,"ribbon":round,"query":query,"resolve_ms":shadows_ms,"shadow_variants":shadows.bodies.len(),"shadow_vm":shadows.fallback,"scattering":shadows.scattering,"device":d.name().to_string(),"metal_rt":d.supportsRaytracing(),"apple9":d.supportsFamily(MTLGPUFamily::Apple9),"replay":diagnostic,"handoff_ms":handoff,"spp":spp,"seed":seed,"width":w,"height":h,"prep_ms":prep,"load_ms":ready,"pipeline_ready_ms":pipeline_ms,"bvh_ready_ms":bvh_done,"intervals":intervals,"ms":times,"trace_ms":gpu,"metal":peak,"max_registers":max_regs});
+    let mut report = json!({"geometry_wait_ms":geometry_wait_ms,"bootstrap_ms":bootstrap_ms,"setup_ms":setup_ms,"timestamps":timestamps,"archive":cache,"staged":staged,"attribute_wait_ms":wait_ms,"texture_ms":texture_ms,"shared_filter":reconstruct && !independent,"effective_controls":effective,"specialized_layouts":if specialize {layouts.bodies.len()} else {0},"sample_group":group,"compact":!features.extended,"lobe_slots":features.slots(),"border":spec.border,"continuations":stream_counts,"stages":stages,"ribbon":round,"query":query,"resolve_ms":shadows_ms,"shadow_variants":shadows.bodies.len(),"shadow_vm":shadows.fallback,"scattering":shadows.scattering,"device":d.name().to_string(),"metal_rt":d.supportsRaytracing(),"apple9":d.supportsFamily(MTLGPUFamily::Apple9),"replay":diagnostic,"handoff_ms":handoff,"spp":spp,"seed":seed,"width":w,"height":h,"prep_ms":prep,"load_ms":ready,"pipeline_ready_ms":pipeline_ms,"bvh_ready_ms":bvh_done,"intervals":intervals,"ms":times,"trace_ms":gpu,"metal":peak,"max_registers":max_regs});
+    if spec.project {
+        let mut contacts = std::collections::BTreeSet::new();
+        for slot in &faults {
+            // SAFETY: all command buffers are fenced. Each project status
+            // buffer has one additional word per validated source mesh.
+            let status = unsafe { std::slice::from_raw_parts(slot.contents().as_ptr().cast::<u32>(), words) };
+            for (id, &partner) in status[WALK_WORDS..].iter().enumerate() {
+                if let Some(other) = partner.checked_sub(1) {
+                    let other = other as usize;
+                    contacts.insert([id.min(other), id.max(other)]);
+                }
+            }
+        }
+        report["surface_contacts"] = json!(contacts);
+    }
     report["texture_upload_ms"] = json!(texture_upload_ms);
     report["node_textures"] = json!(node_textures.len());
     diagnostics();
@@ -2862,7 +3340,9 @@ fn render_inner<'scope>(
     let (count, max_ms, valid) = metal_commands.get();
     report["metal_commands"] = json!({"count":count,"max_ms":max_ms,"valid":valid});
     report["film_ao"] = json!(ao_pass);
-    if clean.is_some() {
+    if let Some(name) = project_denoiser {
+        report["denoiser"] = json!(name);
+    } else if clean.is_some() {
         report["denoise_ao"] = json!(clean_ao.is_some());
         report["denoise_ms"] = json!(denoise_ms);
         report["denoiser"] = json!("metal_oidn");
@@ -2901,6 +3381,12 @@ fn render_inner<'scope>(
     }
     report["cycles_directional"] = json!(!reference);
     report["shared_film"] = json!(mapped.is_some());
+    if let Some(film) = exposure {
+        if shared {
+            film.capture = Some((dir.to_owned(), spec));
+            film.step += 1;
+        }
+    }
     Ok(report)
 }
 
@@ -2910,6 +3396,40 @@ mod beckmann_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_corner_streams_respect_device_and_stream_limits() {
+        assert!(stream_fits(84_268_380, 32, MAX_STREAM_BYTES));
+        assert!(!stream_fits(84_268_380, 32, 2 << 30));
+        assert!(!stream_fits(100_663_297, 32, usize::MAX));
+        assert!(!stream_fits(u32::MAX, 32, usize::MAX));
+    }
+
+    #[test]
+    fn spot_cones_are_specific_to_new_captures() {
+        let mut lamp = [[0.; 4]; 6];
+        lamp[0][3] = 3.;
+        assert!(!lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
+        lamp[0][3] = 5.;
+        assert!(lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
+    }
+
+    #[test]
+    fn beam_sampling_requires_a_narrow_spot_affecting_volume() {
+        let mut wide = [[0.; 4]; 6];
+        wide[0][3] = 5.;
+        wide[1][0] = 0.7;
+        wide[4][3] = 62.;
+        let mut narrow = wide;
+        narrow[1][0] = BEAM_COS;
+        assert!(!needs_beam_sampling(&[wide]));
+        assert!(needs_beam_sampling(&[wide, narrow]));
+        narrow[4][3] = 30.;
+        assert!(!needs_beam_sampling(&[wide, narrow]));
+        narrow[4][3] = 62.;
+        narrow[0][3] = 1.;
+        assert!(!needs_beam_sampling(&[narrow]));
+    }
 
     #[test]
     fn shadow_terminator_offset_is_per_mesh_and_keeps_curve_indices() {
@@ -3385,6 +3905,18 @@ mod tests {
     fn delta_must_preserve_bindings_and_indices() {
         let m = material(0);
         let mut spec = Spec {
+            project: false,
+            project_denoise: false,
+            project_guides: false,
+            project_normal: false,
+            project_mattes: 0,
+            orthographic: false,
+            equidistant: false,
+            round_strands: false,
+            light_links: false,
+            camera_medium: None,
+            camera_environment: None,
+            fast_gi: None,
             environment: None,
             environment_bsdf_only: false,
             camera_passes: None,

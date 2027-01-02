@@ -49,6 +49,7 @@ struct InParams {
   float inv;         // multiplier applied to the sources (1 / spp for raw accumulation buffers, else 1)
   float norm_scale;  // 1 / PU(65504)
   float rcp_norm;    // PU(65504)
+  int border;        // video only, in network pixels
 };
 
 static float3 load3(device const float* p, int i, int stride, float inv) {
@@ -101,14 +102,25 @@ kernel void ae_reduce(device const float* bins [[buffer(0)]], device float* scal
 }
 
 // --- input transform: 9 channels (color PU, albedo, normal) padded to 16 -----------------------------
+// Reflect the color and both guide planes together. A small image
+// may need more than one reflection to fill the rounded-up network.
+static int reflect_pixel(int x, int size) {
+  if (size <= 1) return 0;
+  const int period = 2 * (size - 1);
+  const int u = int(abs(x)) % period;
+  return min(u, period - u);
+}
+
 kernel void input_process(device const float* color [[buffer(0)]], device const float* albedo [[buffer(1)]], device const float* normal [[buffer(2)]],
                           device const float* scale [[buffer(3)]], device half* dst [[buffer(4)]], constant InParams& p [[buffer(5)]],
                           uint2 gid [[thread_position_in_grid]]) {
   const int x = int(gid.x), y = int(gid.y);
   if (x >= p.nw || y >= p.nh) return;
   float v[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-  if (x < p.w && y < p.h) {
-    const int i = y * p.w + x;
+  if (p.border || (x < p.w && y < p.h)) {
+    const int sx = p.border ? reflect_pixel(x - p.border, p.w) : x;
+    const int sy = p.border ? reflect_pixel(y - p.border, p.h) : y;
+    const int i = sy * p.w + sx;
     const float s = scale[0];
     const float inv = (p.inv > 0.0f) ? p.inv : (1.0f / max(albedo[i * p.stride + 3], 1.0f));
     const float3 c = load3(color, i, p.stride, inv) * s;
@@ -250,6 +262,7 @@ static void conv_out_impl(device half* src, device half* wts, device const float
   const int W = p.w, Wp = W + 2;
   const int y = int(tg.y), x0 = int(tg.x) * TM;
   if (y >= p.img_h) return;
+  src += ip.border * (Wp + 1) * CIN;
   Mm<TM, COUT, 3 * CIN, NSG> op;
   auto a0 = aview<3 * CIN, TM>(src, CIN);
   auto b0 = bview<3 * CIN, COUT>(wts);

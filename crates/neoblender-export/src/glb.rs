@@ -62,7 +62,7 @@ pub(crate) fn view_pose(position: [f64; 3], target: [f64; 3], up: [f64; 3]) -> [
     let mut up = Vec3::from_array(z_to_y(up));
     if up.length_sq() < 1e-12 || z.dot(up.normalized()).abs() > 0.999 {
         // The renderer falls back to NeoBlender +Y when looking down a pole.
-        up = if z.z.abs() < 0.999 { -Vec3::Z } else { Vec3::Y };
+        up = if z.z.abs() < 0.9 { -Vec3::Z } else { Vec3::X };
     }
     let x = up.cross(z).normalized();
     let y = z.cross(x).normalized();
@@ -1219,6 +1219,11 @@ fn build_glb(scene: &Scene, camera_specs: &BTreeMap<String, [f64; 3]>) -> Result
         let shot = camera::Shot::new(scene, camera, &clip)?;
         let spec = camera_specs.get(&camera.id).copied();
         cameras_json.push(shot.definition(&scene.timeline, unit_scale, spec)?);
+        let times = if shot.moving {
+            shot.pose_times(&clip, scene, &mut frames)?
+        } else {
+            Vec::new()
+        };
         let mut sample = |f| {
             let (p, q) = shot.pose(scene, &mut frames, f);
             (z_to_y(p).map(|v| v * unit_scale), q)
@@ -1231,7 +1236,6 @@ fn build_glb(scene: &Scene, camera_specs: &BTreeMap<String, [f64; 3]>) -> Result
         nodes_json.push(node);
         root_nodes.push(idx);
         if shot.moving {
-            let times = shot.pose_times(&clip, &scene.timeline)?;
             let mut translations = Vec::with_capacity(times.len());
             let mut rotations = Vec::with_capacity(times.len());
             for &(_, frame) in &times {

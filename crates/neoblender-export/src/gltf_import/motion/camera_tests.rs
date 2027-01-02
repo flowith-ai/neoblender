@@ -239,8 +239,16 @@ fn zoom_keeps_auto_framed_pose_and_roll_uses_animated_up() {
     {
         assert!((v.as_f64().unwrap() - expected).abs() < 1e-9);
     }
-    let (_, rotations) = samples(&doc, 2);
-    assert_ne!(rotations[..4], rotations[16..20]);
+    let (times, rotations) = samples(&doc, 2);
+    assert!(times.len() > 5, "a pose per integer frame loses roll between keys");
+    assert_ne!(rotations[..4], rotations[rotations.len() - 4..]);
+    for (time, q) in times.iter().zip(rotations.chunks_exact(4)) {
+        // Local +Y in glTF world = (t, 0, t - 1), normalized.
+        let t = time / 2.;
+        let len = t.hypot(1. - t);
+        assert!((2. * (q[0] * q[1] - q[2] * q[3]) - t / len).abs() < 1e-6);
+        assert!((2. * (q[1] * q[2] + q[0] * q[3]) - (t - 1.) / len).abs() < 1e-6);
+    }
     for pair in rotations.chunks_exact(4).collect::<Vec<_>>().windows(2) {
         let dot: f64 = pair[0].iter().zip(pair[1]).map(|(a, b)| a * b).sum();
         assert!(dot >= 0.);
@@ -267,4 +275,35 @@ fn zoom_keeps_auto_framed_pose_and_roll_uses_animated_up() {
             assert!((actual - expected).abs() < 1e-5);
         }
     }
+}
+
+#[test]
+fn camera_crosses_the_world_up_pole_between_keys() {
+    let mut s = scene();
+    s.cameras[0].target = [0.; 3];
+    let mut path = track(
+        "main",
+        AnimChannel::CameraPos,
+        &[(10., -1., Easing::Linear), (14., 2., Easing::Linear)],
+    );
+    for key in &mut path.keyframes {
+        key.value = [0., key.value[0], 2.];
+    }
+    s.animations.push(path);
+    let bytes = export_glb_bytes(&s).unwrap();
+    let doc = Doc::parse(&bytes, None).unwrap();
+    assert!(verify(&doc, &s).issues.is_empty());
+    let (times, values) = samples(&doc, 1);
+    // The reference changes sign abruptly. SLERP must not spread that
+    // half-turn over the entire frame containing the pole.
+    let up_y = |q: &[f64]| -2. * (q[1] * q[2] + q[0] * q[3]);
+    let mut flips = 0;
+    for (i, t) in times.windows(2).enumerate() {
+        let q = &values[4 * i..];
+        if up_y(q) * up_y(&q[4..]) < 0. {
+            flips += 1;
+            assert!(t[1] - t[0] < 1e-6);
+        }
+    }
+    assert_eq!(flips, 1);
 }

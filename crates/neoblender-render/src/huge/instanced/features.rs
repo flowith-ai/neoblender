@@ -5,14 +5,17 @@ use serde_json::Value;
 
 #[derive(Default, Debug)]
 pub(super) struct Features {
+    pub(super) project: bool,
     pub(super) extended: bool,
     pub(super) emitter: bool,
     pub(super) queries: bool,
+    pub(super) holdout: bool,
     pub(super) mixed: bool,
     pub(super) generated_shift: bool,
     pub(super) bump: bool,
     pub(super) hosek: bool,
     pub(super) legacy_walk: bool,
+    pub(super) mixed_profiles: bool,
     pub(super) beckmann: bool,
     pub(super) lobes: usize,
 }
@@ -31,7 +34,7 @@ impl Features {
             .any(|op| op[0] == "channel_data" && op[1].as_u64().is_some_and(|mode| matches!(mode % 8, 5 | 6)));
         self.hosek |= ops.iter().any(|op| op[0] == "hosek_sky");
         self.bump |= ops.iter().any(|op| op[0] == "bump");
-        self.queries |= ops.iter().any(|op| op[0] == "occlusion");
+        self.queries |= ops.iter().any(|op| op[0] == "occlusion" || op[0] == "raycast");
         let literal = |i: &Value| -> Option<f32> {
             let op = &ops[i.as_u64()? as usize];
             (op[0] == "constant")
@@ -39,10 +42,17 @@ impl Features {
                 .flatten()
         };
         let mut bound = 0;
-        for leaf in graph["leaves"].as_array().unwrap() {
+        let leaves = graph["leaves"].as_array().unwrap();
+        for leaf in leaves {
             let sockets = &leaf[2];
             let enabled = |i: usize| literal(&sockets[i]) != Some(0.);
             let kind = leaf[0].as_u64().unwrap();
+            if self.project && matches!(kind, 0 | 1) && enabled(27) {
+                // Even a single scattering profile needs its own frame
+                // if the next leaf can replace normal, roughness or IOR.
+                self.mixed_profiles |= leaves.len() > 1;
+            }
+            self.holdout |= self.project && kind == 10;
             self.beckmann |= kind == 2 && leaf[1] == 2;
             // This is a proposal hint. A linked color may be black at some
             // samples, but that must never cull a light or change its power.
@@ -53,6 +63,7 @@ impl Features {
             }
             match kind {
                 1 | 5 | 14 => {
+                    self.legacy_walk |= self.project && kind == 1 && enabled(27);
                     bound += 1;
                 }
                 6 | 7 | 10..=13 => (),
@@ -63,7 +74,8 @@ impl Features {
                     } else {
                         literal(&sockets[27])
                     };
-                    self.legacy_walk |= kind == 0 && mode.is_none_or(|x| x == 1.);
+                    self.legacy_walk |=
+                        kind == 0 && mode.is_none_or(|x| x == 1. || (self.project && (x == 2. || x == 3.)));
                     // Thin wall, sheen and iridescence require the full model.
                     if enabled(13) || enabled(21) || mode.is_none_or(|x| x == 4.) {
                         self.extended = true;
@@ -94,7 +106,12 @@ impl Features {
 
     pub(super) fn defines(&self) -> String {
         format!(
-            "{}{}{}#define NB_BUMP_FOOTPRINT {}\n#define NB_COMPACT {}\n#define NB_LOBES {}\n",
+            "{}{}{}{}#define NB_BUMP_FOOTPRINT {}\n#define NB_COMPACT {}\n#define NB_LOBES {}\n",
+            if self.mixed_profiles {
+                "#define NB_MIXED_PROFILES 1\n"
+            } else {
+                ""
+            },
             if self.beckmann { "#define NB_BECKMANN 1\n" } else { "" },
             if self.hosek { "#define NB_HOSEK 1\n" } else { "" },
             if self.legacy_walk {
@@ -149,6 +166,27 @@ mod tests {
     }
 
     #[test]
+    fn a_single_walk_profile_next_to_other_lobes_preserves_its_entry_frame() {
+        let mut m = program();
+        m["node_graph"]["ops"][2][3][0][0] = json!(1);
+        for project in [false, true] {
+            let mut f = Features {
+                project,
+                ..Default::default()
+            };
+            f.observe(&m);
+            assert_eq!(f.mixed_profiles, project);
+        }
+        m["node_graph"]["leaves"].as_array_mut().unwrap().truncate(1);
+        let mut f = Features {
+            project: true,
+            ..Default::default()
+        };
+        f.observe(&m);
+        assert!(!f.mixed_profiles);
+    }
+
+    #[test]
     fn diffusion_profile_is_taken_from_the_active_shader() {
         for (v, enabled) in [(0, false), (1, true), (2, false), (3, false), (4, false), (5, false)] {
             let mut m = program();
@@ -156,6 +194,12 @@ mod tests {
             let mut f = Features::default();
             f.observe(&m);
             assert_eq!(f.defines().contains("NB_LEGACY_WALK"), enabled);
+            let mut project = Features {
+                project: true,
+                ..Default::default()
+            };
+            project.observe(&m);
+            assert_eq!(project.legacy_walk, (1..=3).contains(&v));
         }
         let mut m = program();
         m["node_graph"]["ops"][3][2][0] = json!(1);

@@ -18,6 +18,30 @@ pub fn evaluate_frame(scene: &Scene, frame: f64) -> EvaluatedFrame {
     evaluate_frame_measured(scene, frame, None)
 }
 
+/// Sample a camera endpoint for a shutter whose geometry is evaluated
+/// separately. Object and bone maps are omitted unless framing needs them.
+/// Keep the same track selection, lens, and roll time as a full evaluation.
+pub fn evaluate_camera_endpoint(scene: &Scene, frame: f64) -> EvaluatedFrame {
+    let camera = scene.active_camera();
+    if camera.auto_frame.is_some() {
+        return evaluate_frame(scene, frame);
+    }
+    let (cam, camera_optics) = camera_pose(&scene.animations, camera, true, frame, |_| Aabb::EMPTY);
+    let direction = Vec3::from_array(cam.target) - Vec3::from_array(cam.position);
+    if direction.length_sq() > 1e-10 {
+        EvaluatedFrame {
+            frame,
+            camera_pos: cam.position,
+            camera_target: cam.target,
+            camera_optics,
+            ..Default::default()
+        }
+    } else {
+        // The renderer may need scene bounds to resolve a degenerate view.
+        evaluate_frame(scene, frame)
+    }
+}
+
 /// Evaluate a frame with optional local bounds from the same mesh versions.
 /// Only rigid bounds may be reused. Skinning and all world transforms are dynamic.
 pub fn evaluate_frame_measured(scene: &Scene, frame: f64, measured: Option<&SceneObservation>) -> EvaluatedFrame {

@@ -22,6 +22,7 @@ inline float maxc(float3 v){{return max(v.x,max(v.y,v.z));}}
 {}
 {}
 {}
+{}
 kernel void probe(constant LampData *l, device float4 *out, uint i [[thread_position_in_grid]]) {{
     // The centre is out of range at P1, but the near edge still emits.
     out[i]=float4(light_importance(l[i],float3(0,0,1),0u),
@@ -36,6 +37,7 @@ kernel void probe(constant LampData *l, device float4 *out, uint i [[thread_posi
             function("inline float lamp_range("),
             function("inline float3 receiver_dir("),
             function("inline uint lamp_kind("),
+            function("inline bool point_lamp("),
             function("inline float light_importance("),
             function("inline float draw_importance(")
         );
@@ -115,8 +117,13 @@ inline float light_importance(constant LampData &,float3,uint){{return 1.f;}}
 inline float pair_balance(float p,float q){{return p*p/(p*p+q*q);}}
 {polar}
 {}
+{}
+{}
 {};
 {}
+#if NB_VOLUME_SPOTS
+{}
+#endif
 {}
 {}
 {}
@@ -126,9 +133,12 @@ inline float pair_balance(float p,float q){{return p*p/(p*p+q*q);}}
 kernel void probe(constant LampData *l, device float4 *out, uint i [[thread_position_in_grid]]) {{
     {body}
 }}"#,
+        function("inline bool point_lamp("),
+        function("inline float cone_weight("),
         function("inline void make_frame("),
         function("struct SampledLamp{"),
         function("inline uint lamp_kind("),
+        function("inline bool volume_beam("),
         function("inline float draw_importance("),
         function("inline float2 lamp_add("),
         function("inline bool lamp_next("),
@@ -221,18 +231,81 @@ fn bounce_probe() -> String {
     )
 }
 
+fn spot_probe() -> String {
+    let mut lamp = [[0.; 4]; 6];
+    lamp[0][3] = 5.;
+    let defines = lamp_defines(&[lamp]);
+    assert!(defines.contains("#define NB_SPOT_CONES 1"));
+    lamp_probe_shader(
+        &defines,
+        r#"
+    SceneBuffers b={l+i};
+    SampledLamp direct=draw_lamp(b,1u,0.f,float3(.5f,0.f,0.f));
+    float3 hit=lamp_hits(b,1u,direct.total,0.f,float3(0,0,1),0.f,2.f,4u,0.f,false,0u,1u);
+    out[i]=float4(direct.le.x,hit.x,0.f,0.f);"#,
+    )
+}
+
+fn beam_probe() -> String {
+    lamp_probe_shader(
+        &format!("#define NB_SPOT_CONES 1\n#define NB_VOLUME_SPOTS 1\n#define NB_BEAM_COS {BEAM_COS}f"),
+        r#"
+    SceneBuffers b={l+i};
+    float3 u=float3(.5f,0.f,0.f);
+    SampledLamp surface=draw_lamp(b,1u,0.f,u);
+    SampledLamp fog=draw_lamp(b,1u,0.f,u,false,0u,false,-1.f,0u,false,0u,-2);
+    SampledLamp beam=draw_lamp(b,1u,0.f,u,false,0u,false,-1.f,0u,false,0u,0);
+    out[i]=float4(surface.le.x,fog.le.x,volume_beam(l[i])?beam.le.x:0.f,0.f);"#,
+    )
+}
+
+#[test]
+#[ignore = "requires the local Metal queue"]
+fn camera_fog_assigns_each_spot_to_exactly_one_proposal() {
+    let lights = [0.5, 0.99].map(|cosine| {
+        [
+            [0., 0., 1., 5.],
+            [cosine, 0., 0., 0.],
+            [0.; 4],
+            [0., 0., -1., 1.],
+            [4. * std::f32::consts::PI, 0., 0., 62.],
+        ]
+    });
+    check_lamp_probe(beam_probe(), &lights, &[[1., 1., 0., 0.], [1., 0., 1., 0.]]);
+}
+
 #[test]
 fn lamp_bounce_probe_compiles() {
-    let shader = bounce_probe();
-    autoreleasepool(|_| {
-        if let Some(d) = system_default_device() {
-            let _library = d
-                .newLibraryWithSource_options_error(&NSString::from_str(&shader), None)
-                .unwrap();
-        } else {
-            eprintln!("No Metal device. Checked lamp policy specialization only.");
-        }
+    for shader in [bounce_probe(), spot_probe(), beam_probe()] {
+        autoreleasepool(|_| {
+            if let Some(d) = system_default_device() {
+                let _library = d
+                    .newLibraryWithSource_options_error(&NSString::from_str(&shader), None)
+                    .unwrap();
+            } else {
+                eprintln!("No Metal device. Checked lamp policy specialization only.");
+            }
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires the local Metal queue"]
+fn spot_draws_and_mirror_hits_use_the_same_cone() {
+    // Unit projected area at distance one. Sample the axis, midpoint of
+    // the penumbra and outside the cone, keeping power and radius fixed.
+    let pi = std::f32::consts::PI;
+    let lights = [1.0_f32, 0.625, 0.].map(|cosine| {
+        [
+            [0., 0., 1., 5.],
+            [0.5, 0.25, 0., pi.sqrt().recip()],
+            [0.; 4],
+            [(1. - cosine * cosine).sqrt(), 0., -cosine, 1.],
+            [4. * pi, 0., 0., 62.],
+        ]
     });
+    let expected = [1., 0.5, 0.].map(|v| [v, v, 0., 0.]);
+    check_lamp_probe(spot_probe(), &lights, &expected);
 }
 
 #[test]
