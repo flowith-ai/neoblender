@@ -825,7 +825,7 @@ pub fn precompile(dir: &Path, spp: u32) -> Result<Value> {
             debug: "#define NB_BORDER 0\n",
         };
         let plan = generator.plan_snapshot(dir)?;
-        let (_, mut stats) = archive::compile(&dev, &plan.source, &plan.entries)?;
+        let (_, mut stats) = archive::compile(&dev, &plan.source, &plan.entries, false)?;
         if stats["fallback"] != false
             || stats["bytes"].as_u64().unwrap_or_default() == 0
             || stats["errors"] != json!([])
@@ -891,13 +891,13 @@ fn render_inner<'scope>(
         launch
     };
     let bootstrap_ms = (start - launch).as_secs_f64() * 1e3;
-    let compile = |source: String, entries: Vec<&'static str>| {
+    let compile = |source: String, entries: Vec<&'static str>, project| {
         let device = dev.clone();
         std::thread::Builder::new()
             .name("scene-pipeline".into())
             .spawn_scoped(scope, move || {
                 autoreleasepool(|_| {
-                    let (pipes, stats) = archive::compile(&device, &source, &entries)?;
+                    let (pipes, stats) = archive::compile(&device, &source, &entries, project)?;
                     Ok::<_, String>((pipes, stats, start.elapsed().as_secs_f64() * 1e3))
                 })
             })
@@ -914,7 +914,7 @@ fn render_inner<'scope>(
         let prediction = generator.predict(dir);
         let worker = match prediction {
             Ok(p) => {
-                let task = compile(p.source.clone(), p.entries.clone())?;
+                let task = compile(p.source.clone(), p.entries.clone(), false)?;
                 Some(((p.source, p.entries), task))
             }
             Err(reason) => {
@@ -1330,7 +1330,7 @@ fn render_inner<'scope>(
                 if let Some((_, worker)) = other {
                     let _ = worker.join();
                 }
-                compile(source, entries)?
+                compile(source, entries, spec.project)?
             }
         }
     };
