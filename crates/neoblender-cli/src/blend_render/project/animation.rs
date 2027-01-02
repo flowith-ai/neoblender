@@ -190,6 +190,20 @@ fn encode(output: &Path, dir: &Path, frames: &[i32], fps: f64) -> Result<(), Str
         "-i",
         "pipe:0",
         "-an",
+        // Convert the display PNGs with the same matrix the player will
+        // use. Tags alone would still leave the encoder's default 601 YUV.
+        "-vf",
+        // Some FFmpeg versions propagate unknown frame metadata despite
+        // explicit output options. Tag the converted frames as well.
+        "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
         "-c:v",
         "libx264",
         "-threads",
@@ -360,4 +374,89 @@ pub(super) fn run(output: &Path, mut job: Value) -> Result<(), String> {
         println!("Wrote {}", output.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movie_round_trips_png_bars_as_limited_bt709() {
+        if ["ffmpeg", "ffprobe"].iter().any(|name| {
+            Command::new(name)
+                .arg("-version")
+                .output()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        }) {
+            eprintln!("Skipping movie color test without FFmpeg and ffprobe");
+            return;
+        }
+        let scratch = Scratch::new(&env::temp_dir().join("bars.mp4")).unwrap();
+        let movie = scratch.0.join("bars.mp4");
+        // Cover the usual HD 4:2:0 path and the odd-size 4:4:4 fallback.
+        for (w, h) in [(1920_usize, 1080_usize), (321, 181)] {
+            let path = png(&scratch.0, 1);
+            let mut source = vec![0u8; w * h * 3];
+            for (i, pixel) in source.chunks_exact_mut(3).enumerate() {
+                let bar = i % w * 8 / w;
+                for (channel, value) in pixel.iter_mut().enumerate() {
+                    *value = if bar & (1 << channel) != 0 { 255 } else { 0 };
+                }
+            }
+            let mut encoder = png::Encoder::new(fs::File::create(&path).unwrap(), w as u32, h as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.write_header().unwrap().write_image_data(&source).unwrap();
+            encode(&movie, &scratch.0, &[1], 24.).unwrap();
+            let decoded = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&movie)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=in_color_matrix=bt709:in_range=tv",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+            assert_eq!(decoded.stdout.len(), source.len());
+            // Compare interiors. Chroma subsampling mixes colors at boundaries.
+            for bar in 0..8 {
+                let at = (h / 2 * w + (2 * bar + 1) * w / 16) * 3;
+                let a = &source[at..at + 3];
+                let b = &decoded.stdout[at..at + 3];
+                assert!(
+                    a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 2),
+                    "{w}x{h} bar {bar}: {a:?} -> {b:?}"
+                );
+            }
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=color_space,color_primaries,color_transfer,color_range",
+                    "-of",
+                    "json",
+                ])
+                .arg(&movie)
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            let info: Value = serde_json::from_slice(&probe.stdout).unwrap();
+            let stream = &info["streams"][0];
+            assert_eq!(stream["color_range"], "tv");
+            for key in ["color_space", "color_primaries", "color_transfer"] {
+                assert_eq!(stream[key], "bt709", "{key}");
+            }
+            fs::remove_file(&movie).unwrap();
+        }
+    }
 }
