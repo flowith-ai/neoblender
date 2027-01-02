@@ -15,6 +15,47 @@ import time
 import numpy as np
 
 
+class Curvature:
+    """Reuse welded pointiness in one evaluation, including linked copies."""
+
+    def __init__(self):
+        self.entries = {}
+        self.remaining = 48 << 20
+
+    def evaluate(self, compute, positions, normals, edges):
+        from hashlib import sha256
+
+        if len(positions) < 8192:
+            return compute(positions, normals, edges, project=True)
+        # The caller owns dense float32 position/normal triples and int32
+        # edge pairs. Key on the evaluated contents, never on Blender IDs.
+        key = tuple((a.shape, a.dtype.str, sha256(a).digest()) for a in (positions, normals, edges))
+        if key in self.entries:
+            return self.entries[key]
+        result = compute(positions, normals, edges, project=True)
+        if result.nbytes <= self.remaining:
+            self.entries[key] = result
+            self.remaining -= result.nbytes
+        return result
+
+
+def write_local(stream, points, corners, normals, loops, uv):
+    """Interleave dense triangles in bounded blocks without a second mesh copy.
+
+    Blender supplies signed indices. Keep numpy's bounds checks and the same
+    corner order as the ordinary displacement path, including split normals.
+    """
+    block = 3 * (1 << 17)
+    storage = np.empty((min(len(loops), block), 8), dtype="<f4")
+    for first in range(0, len(loops), block):
+        ix = loops[first : first + block]
+        rows = storage[:len(ix)]
+        rows[:, :3] = points.take(corners[ix], axis=0)
+        rows[:, 3:6] = normals.take(ix, axis=0)
+        rows[:, 6:] = uv[first : first + len(ix)]
+        rows.tofile(stream)
+
+
 class Span(ct.Structure):
     _fields_ = [(name, ct.c_void_p) for name in ("point", "corner", "normal", "uv", "tri")]
     _fields_ += [(name, ct.c_uint32) for name in ("points", "corners", "triangles", "first", "reverse", "local")]

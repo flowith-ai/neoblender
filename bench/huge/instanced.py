@@ -1,6 +1,7 @@
 """Blender RENDER dependencies to native two-level Metal buffers. No chart bake."""
 
 import json
+import os
 import sys
 import time
 import traceback
@@ -98,6 +99,7 @@ atlas = (
 )
 if project and not workers:
     atlas.async_raw = atlas.async_pack = True
+    atlas.native_png = req.get("native_png", False) and os.environ.get("NB_PACK_IMAGES") == "1"
 parts = {"triangulate_ms": 0.0, "write_ms": 0.0, "tangents_ms": 0.0}
 batch = None
 
@@ -413,7 +415,8 @@ def channel(mesh, kind, name, corners, ix, material):
                 f"{project.current_object} / {material['name']} / {name}: approximating edge values by vertex averages"
             )
         else:
-            a = raw[corners[ix] if layer.domain == "POINT" else ix]
+            indices = corners[ix] if layer.domain == "POINT" else ix
+            a = raw.take(indices, axis=0) if project else raw[indices]
         if kind == "uv":
             channel_bindings.append(
                 [mesh.name, kind, name, layer.domain, layer.data_type]
@@ -430,6 +433,12 @@ def channel(mesh, kind, name, corners, ix, material):
     result = np.zeros((len(ix), 4), np.float32)
     result[:, 3] = 1
     return result
+
+
+if project:
+    from bulk_mesh import Curvature
+
+    curvatures = Curvature()
 
 
 deferred_tangents = []
@@ -564,7 +573,7 @@ def mesh_object(o, mesh):
             if not project or uv.name != last_uv:
                 uv_data = data(uv.data, "uv", 2)
                 last_uv = uv.name
-            tex = uv_data[idx]
+            tex = uv_data.take(idx, axis=0) if project else uv_data[idx]
         else:
             tex = np.zeros((n, 2), np.float32)
         if project and tex is not None:
@@ -572,12 +581,8 @@ def mesh_object(o, mesh):
         attr = graph["attribute"]
         if attr == "__POINTINESS__":
             if curvature is None:
-                curvature = pointiness(
-                    p,
-                    data(mesh.vertices, "normal", 3),
-                    data(mesh.edges, "vertices", 2, np.int32),
-                    project=bool(project),
-                )
+                args = p, data(mesh.vertices, "normal", 3), data(mesh.edges, "vertices", 2, np.int32)
+                curvature = curvatures.evaluate(pointiness, *args) if project else pointiness(*args)
             values = np.ones((n, 4), np.float32)
             values[:, :3] = curvature[cn[idx], None]
         elif attr:
@@ -617,12 +622,21 @@ def mesh_object(o, mesh):
                 v = project.object_values(o, name, m, n)
             else:
                 v = rest[cn[idx]] if kind == "generated" else channel(mesh, kind, name, cn, idx, m)
-            rgba = np.zeros((n, 4), np.float32)
-            rgba[:, 3] = 1
-            rgba[:, : v.shape[1]] = project.finite_attribute(v, m, name) if project else v
-            rgba.tofile(extra)
+            if project:
+                v = project.finite_attribute(v, m, name)
+            if project and v.shape == (n, 4) and v.dtype == np.float32 and v.flags.c_contiguous:
+                v.tofile(extra)
+            else:
+                rgba = np.zeros((n, 4), np.float32)
+                rgba[:, 3] = 1
+                rgba[:, : v.shape[1]] = v
+                rgba.tofile(extra)
         if batch:
             batch.submit(record, loops, None, None, False, tex, local=True)
+        elif project and n >= 8192 and project.material_slot(mat).displacement_method == "BUMP":
+            from bulk_mesh import write_local
+
+            write_local(geom, p, cn, normals, idx, tex)
         else:
             vertices = np.column_stack([p[cn[idx]], normals[idx], tex]).astype("<f4", copy=False)
             if project:
@@ -1420,7 +1434,6 @@ if project and req.get("track_inputs"):
 # Only signal after closing the entire snapshot. No GPU work or project
 # scripts run here while the parent owns the film.
 if project and req.get("retain_writer"):
-    import os
     import runpy
 
     summary = json.loads((out / "summary.json").read_text())

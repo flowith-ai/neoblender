@@ -10,6 +10,8 @@ mod interrupt;
 #[cfg(target_os = "macos")]
 mod interrupt_macos;
 #[cfg(any(target_os = "macos", feature = "cuda", test))]
+mod packed;
+#[cfg(any(target_os = "macos", feature = "cuda", test))]
 mod snapshot;
 #[cfg(target_os = "macos")]
 use interrupt_macos as interrupt;
@@ -213,7 +215,12 @@ mod project {
 
     mod animation;
     use animation::Session;
-    struct Scratch(PathBuf, Option<std::process::Child>, Option<snapshot::Ticket>);
+    struct Scratch(
+        PathBuf,
+        Option<std::process::Child>,
+        Option<snapshot::Ticket>,
+        packed::Batch,
+    );
     impl Scratch {
         fn new(output: &Path) -> std::io::Result<Self> {
             let parent = output
@@ -232,7 +239,7 @@ mod project {
                     Ok(()) => {
                         #[cfg(target_os = "macos")]
                         interrupt::created(&dir)?;
-                        let scratch = Self(dir, None, None);
+                        let scratch = Self(dir, None, None, packed::Batch::default());
                         for (file, source) in MODULES {
                             fs::write(scratch.0.join(Path::new(file).file_name().unwrap()), source)?;
                         }
@@ -343,6 +350,7 @@ mod project {
             }
             let mut args = job.clone();
             args["retain_writer"] = json!(retain);
+            args["native_png"] = json!(job["native_png"] != false);
             let ready = if cfg!(target_os = "macos") {
                 args["compile_ahead"] = json!(true);
                 "program-ready"
@@ -402,6 +410,7 @@ mod project {
 
         fn await_reader(&mut self, ready: &Path) -> Result<(), String> {
             while !ready.try_exists().map_err(|e| e.to_string())? {
+                self.3.pump(&self.0, false).map_err(|e| format!("packed PNG: {e}"))?;
                 #[cfg(windows)]
                 interrupt::check()?;
                 if self
@@ -413,11 +422,13 @@ mod project {
                     .is_some()
                 {
                     let output = self.1.take().unwrap().wait_with_output().map_err(|e| e.to_string())?;
-                    return self.check("instanced.py", output);
+                    self.check("instanced.py", output)?;
+                    return self.3.pump(&self.0, true).map_err(|e| format!("packed PNG: {e}"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
-            Ok(())
+            let complete = ready.file_name().is_none_or(|name| name != "program-ready");
+            self.3.pump(&self.0, complete).map_err(|e| format!("packed PNG: {e}"))
         }
 
         // Overlap import of the display settings with a long exposure. The
@@ -488,6 +499,7 @@ mod project {
                 // and draining both logs before removing the scratch folder.
                 let _ = child.wait_with_output();
             }
+            drop(std::mem::take(&mut self.3));
             drop(self.2.take()); // join the export verifier before removing its scratch
                                  // On Windows a child can finish with its working directory
                                  // still held open briefly (notably after a Python exception).
@@ -887,9 +899,19 @@ mod project {
         session: &mut Option<Session>,
     ) -> Result<(Scratch, Value, Vec<String>), String> {
         let mut motion = None;
-        let saved = session.as_ref().is_some_and(Session::has_deltas).then(|| job.clone());
+        let original = job.clone();
+        let retry_frame = session.as_ref().is_some_and(Session::has_deltas);
         let mut result = private_layer(output, job, &mut motion, session);
-        if let (Err(reason), Some(mut fresh), Some(movie)) = (&result, saved, session.as_mut()) {
+        // Only the still reader delegates packed PNG decoding to the host.
+        if session.is_none() && result.as_ref().is_err_and(|e| e.contains("packed PNG: ")) {
+            #[cfg(windows)]
+            interrupt::check()?;
+            *job = original;
+            job["native_png"] = json!(false);
+            motion = None;
+            result = private_layer(output, job, &mut motion, session);
+        } else if let (Err(reason), true, Some(movie)) = (&result, retry_frame, session.as_mut()) {
+            let mut fresh = original;
             // A change detected by the native loader may need the complete
             // snapshot. Retry the same frame with all shutter samples intact.
             #[cfg(windows)]
