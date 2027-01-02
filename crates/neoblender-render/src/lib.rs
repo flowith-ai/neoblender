@@ -724,8 +724,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn native_cpu_coating_matches_explicit_transport_defaults() {
+    fn coated_scene() -> Scene {
         let mut scene = build_rich_test_scene();
         for mat in scene.materials.values_mut() {
             *mat = Material::preset("car_paint");
@@ -733,6 +732,13 @@ mod tests {
             mat.metallic = 0.;
             mat.roughness = 0.38;
         }
+        scene
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_cpu_coating_matches_explicit_transport_defaults() {
+        let mut scene = coated_scene();
         let opts = PathTraceOptions {
             width: 96,
             height: 64,
@@ -756,6 +762,122 @@ mod tests {
         assert_eq!(changed, 0, "pinning existing defaults changed the coat");
     }
 
+    // Compare the same camera, pose and sequence before temporal filtering,
+    // denoising or video encoding can introduce their own image differences.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compare_coated_movie(device: RenderDevice) -> ImageBuffer {
+        let mut scene = coated_scene();
+        let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+        let opts = PathTraceOptions {
+            width: 96,
+            height: 64,
+            // Give the independent, undenoised CPU/Metal comparison
+            // enough samples to resolve the glossy secondary paths.
+            samples: 128,
+            seed: 42,
+            device,
+            denoise: false,
+            ..Default::default()
+        };
+        let (still, stats) = render_pathtrace_with_stats(&scene, &frame, &opts);
+        let make_renderer = |s: &Scene| {
+            AnimSequenceRenderer::new_for_video(
+                s,
+                &frame,
+                opts.width,
+                opts.height,
+                opts.samples,
+                false,
+                false,
+                false,
+                false,
+                device,
+            )
+        };
+        let mut renderer = make_renderer(&scene);
+        let movie = renderer.render_frame(&scene, &frame, None, &[], 0);
+        if device == RenderDevice::Gpu {
+            assert_eq!(stats.device, "metal");
+            assert!(renderer.stats.used_gpu);
+            assert_eq!(renderer.stats.cpu_frames, 0);
+        } else {
+            assert_eq!(stats.device, "cpu");
+            assert_eq!(renderer.stats.cpu_frames, 1);
+        }
+        let check = |movie: &ImageBuffer| {
+            assert_eq!(still.rgba.len(), movie.rgba.len());
+            let mut worst = 0.;
+            for y in (0..opts.height as usize).step_by(16) {
+                for x in (0..opts.width as usize).step_by(16) {
+                    let mut delta = 0i32;
+                    for j in y..y + 16 {
+                        for i in x..x + 16 {
+                            for c in 0..3 {
+                                let k = (j * opts.width as usize + i) * 4 + c;
+                                delta += i32::from(movie.rgba[k]) - i32::from(still.rgba[k]);
+                            }
+                        }
+                    }
+                    worst = f64::max(worst, f64::from(delta.abs()) / (16. * 16. * 3.));
+                }
+            }
+            assert!(
+                worst < 1.,
+                "{device:?} coated movie differs by {worst:.3} levels in a 16x16 patch"
+            );
+        };
+        check(&movie);
+
+        if device == RenderDevice::Gpu {
+            // A movie without a resident session falls back to one GPU
+            // exposure at a time. Exercise it without inducing a GPU error.
+            let pending = renderer.trace_exposure(&scene, &frame, std::iter::empty(), 0);
+            let crate::pathtracer::PendingAnimFrame::Ready(image) = pending else {
+                panic!("expected a synchronous movie frame");
+            };
+            assert_eq!(renderer.stats.single_frame_gpu_frames, 1);
+            check(&image);
+        } else {
+            // Distinct poses take the streamed shutter path. Pinning the
+            // existing defaults should not change any pixel there either.
+            let mut poses = [frame.clone(), frame.clone()];
+            poses[1].camera_pos[0] += 0.1;
+            let shutter = renderer.render_frame(&scene, &frame, None, &poses, 0);
+            scene.render_settings.clamp_indirect = Some(10.);
+            scene.render_settings.filter_glossy = Some(1.);
+            let pinned = make_renderer(&scene).render_frame(&scene, &frame, None, &poses, 0);
+            assert!(shutter.rgba == pinned.rgba, "CPU shutter changed the coating");
+        }
+        movie
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cpu_coated_movie_matches_still_at_same_time() {
+        compare_coated_movie(RenderDevice::Cpu);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_matches_cpu_and_still_for_coated_movie() {
+        if crate::gpu_device_name().is_none() {
+            eprintln!("no Metal device for coated movie test");
+            return;
+        }
+        let gpu = compare_coated_movie(RenderDevice::Gpu);
+        let cpu = compare_coated_movie(RenderDevice::Cpu);
+        let error = cpu
+            .rgba
+            .chunks_exact(4)
+            .zip(gpu.rgba.chunks_exact(4))
+            .flat_map(|(a, b)| (0..3).map(move |c| f64::from(a[c].abs_diff(b[c])).powi(2)))
+            .sum::<f64>();
+        let mse = error / (cpu.rgba.len() / 4 * 3) as f64;
+        let psnr = 10. * (255. * 255. / mse.max(1e-12)).log10();
+        eprintln!("Coated movie CPU and Metal: {psnr:.2} dB");
+        assert!(psnr > 38., "coated movie differs between devices: {psnr:.2} dB");
+    }
+
     // Pinning the two existing defaults used to change the transport
     // convention on raw Metal stills, even with an identical camera,
     // mesh and sampling sequence. A coat makes this easy to detect.
@@ -767,13 +889,7 @@ mod tests {
         {
             return;
         }
-        let mut scene = build_rich_test_scene();
-        for mat in scene.materials.values_mut() {
-            *mat = Material::preset("car_paint");
-            mat.clearcoat = 1.;
-            mat.metallic = 0.;
-            mat.roughness = 0.38;
-        }
+        let mut scene = coated_scene();
         let opts = PathTraceOptions {
             width: 512,
             height: 512,

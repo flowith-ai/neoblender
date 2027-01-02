@@ -305,6 +305,9 @@ pub(super) fn render_poses<'f>(
         let index = ((2 * i as u64 + 1) * count as u64 / (2 * steps as u64)) as usize;
         let pose = take(index);
         let (ctx, rays, aperture, focus) = prepared.prepare(scene, pose, opts, true);
+        // Multi-pose exposures bypass try_trace. Resolve the same coating
+        // before tracing the pose, including when the BVH was rebuilt.
+        resolve_native_coat(ctx);
         pinhole &= aperture == 0.;
         prepare_cpu_tables(ctx);
         transmissive |= ctx.mats.iter().any(|m| m.m.transmission > 1e-4);

@@ -6033,9 +6033,9 @@ fn has_partial_coverage(ctx: &Ctx<'_>) -> bool {
 }
 
 // Transport is film-wide, including secondary rays. Keep the same coat
-// convention for native stills, regardless of denoiser and memory budget.
+// convention for native stills and movies across denoisers and memory budgets.
 // Preserve author settings under alpha traversal and in reference modes.
-fn resolve_still_coat(ctx: &mut Ctx<'_>) {
+fn resolve_native_coat(ctx: &mut Ctx<'_>) {
     if !cfg!(target_arch = "wasm32")
         && ctx.transport.directional == 0
         && !crate::renderer_core_enabled()
@@ -6059,7 +6059,7 @@ fn prepare_still(
     // must reproduce an ordinary still.
     let (mut ctx, rays, aperture, focus) =
         prepare_still_with_motion(scene, frame, opts, want_cpu_bvh, sample_emission_maps, lap, None);
-    resolve_still_coat(&mut ctx);
+    resolve_native_coat(&mut ctx);
     (ctx, rays, aperture, focus)
 }
 
@@ -6237,7 +6237,7 @@ fn try_trace(
         )
     } else {
         // This entry also serves movie samples and other GPU backends.
-        // Apply native still conventions only inside the relevant render
+        // Apply the native coating convention inside the relevant render
         // branch, including a CPU fallback after a failed GPU submission.
         let (built, rays, aperture, focus) = prepare_still_with_motion(
             scene,
@@ -6371,8 +6371,9 @@ fn try_trace(
         let original_directional = ctx.transport.directional;
         if directional_still && !partial_coverage {
             ctx.transport.directional = 1;
-        } else if pass.is_none() {
-            resolve_still_coat(ctx);
+        } else if !matches!(pass, Some(FilmPass::Mean(_))) {
+            // Includes movies using the one-frame Metal fallback.
+            resolve_native_coat(ctx);
         }
         let traced = crate::metal_pt::render(
             ctx,
@@ -6525,8 +6526,9 @@ fn try_trace(
         Some(g) => g,
         None if require_gpu => return Err("GPU tracing failed".into()),
         None => {
-            if single_frame {
-                resolve_still_coat(ctx);
+            if accumulator.is_none() {
+                // Includes the temporal CPU observation and a movie after GPU fallback.
+                resolve_native_coat(ctx);
             }
             // If GPU fallback occurred after skipping CPU BVH, build the CPU BVH and rebuild mesh light indices.
             if ctx.cpu_bvh.get().is_none() {
@@ -9839,7 +9841,7 @@ impl AnimSequenceRenderer {
             let radius = scene_radius_from_tris(&inc.tris);
             let lights = build_lights(scene, &inc.tris, radius, &mats, &env);
             let _ = tables();
-            let ctx = Ctx {
+            let mut ctx = Ctx {
                 tris: inc.tris.clone(),
                 cpu_bvh: OnceLock::new(),
                 bvh4: OnceLock::new(),
@@ -9898,6 +9900,8 @@ impl AnimSequenceRenderer {
                 fog_anisotropy: scene.environment.fog_anisotropy.clamp(-0.95, 0.95),
                 _p: std::marker::PhantomData,
             };
+            // Both in-flight slots copy transport when the session is built.
+            resolve_native_coat(&mut ctx);
             let gpu = match crate::metal_pt::GpuAnimSession::new(&ctx, inc.had_opaque_ties) {
                 Ok(gpu) => Some(gpu),
                 Err(e) => {
