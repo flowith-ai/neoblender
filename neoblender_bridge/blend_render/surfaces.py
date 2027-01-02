@@ -8,6 +8,25 @@ from compat_math import pair_coefficients
 from node_graph import Unsupported, enum, require
 
 
+def disconnect_muted(tree):
+    # RNA reports is_linked even for a disabled wire. Normalize the disposable
+    # tree before the compiler builds its link index or a fragment gets baked.
+    muted = [link for link in tree.links if link.is_muted]
+    if not muted:
+        return
+    outputs = [link.to_node for link in muted if link.to_node.type == "OUTPUT_MATERIAL"]
+    for link in muted:
+        tree.links.remove(link)
+    for output in outputs:
+        if any(socket.is_linked for socket in output.inputs[:2]):
+            continue
+        # A disabled last closure still covers the surface. Avoid the
+        # missing-material fallback, which would give it a gray diffuse BSDF.
+        black = tree.nodes.new("ShaderNodeEmission")
+        black.inputs["Strength"].default_value = 0.0
+        tree.links.new(black.outputs[0], output.inputs[0])
+
+
 def output_view(mat, output, part):
     # Both evaluators reference the original node links and values. This
     # read-only view presents one output domain to the single-domain compiler.
