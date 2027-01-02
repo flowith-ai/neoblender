@@ -2334,45 +2334,59 @@ inline float2 instance_ao(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
 // A shader raycast asks for the nearest matching surface, independent
 // of the camera path being shaded. Map partitioned triangles back to
 // their original IDs before local filtering and smooth interpolation.
-inline float3 material_raycast(SceneAS as, thread const SceneBuffers &b, ProjectHit h,
-        thread const NodePoint &q,float3 p,float3 direction,float limit,uint mode){
-    float3 d=node_unit(direction);
-    if(is_zero(d)||!(limit>0.f))return 0.f;
-    float3 start=(mode&8u)?p:surface_offset(q.p,q.ng,d);
+struct MaterialHit { float t; uint2 key; float2 uv; };
+
+inline MaterialHit cast_material_ray(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
+        float3 start,float3 d,float limit,uint mode){
+    MaterialHit result={INFINITY,uint2(0),float2(0)};
+    if(is_zero(d)||!(limit>0.f))return result;
     ray segment(start,d,0.f,limit);
+#if !NB_ROUND
+    // With a supplied origin and no local filter every triangle qualifies.
+    // Hardware nearest-hit traversal can prune the far subtree immediately.
+    if((mode&12u)==8u){
+        intersector<triangle_data,instancing,curve_data> tr;
+        tr.force_opacity(forced_opacity::opaque);
+        auto hit=source_hit(b,tr.intersect(segment,as,63u));
+        if(hit.type==intersection_type::triangle)
+            result={hit.distance,uint2(hit.instance_id,hit.primitive_id),hit.triangle_barycentric_coord};
+        return result;
+    }
+#endif
     intersection_params ip;
     ip.force_opacity(forced_opacity::non_opaque);
     intersection_query<triangle_data,instancing,curve_data> it;
     it.reset(segment,as,63u,ip);
-    float nearest=INFINITY;
-    bool self=false;
-    float3 normal=0.f;
     for(uint i=0;it.next();++i){
-        if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);return 0.f;}
+        if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);break;}
         if(it.get_candidate_intersection_type()!=intersection_type::triangle)continue;
         uint2 key=source_ids(b,it.get_candidate_instance_id(),it.get_candidate_primitive_id());
         if(!(mode&8u)&&key.x==h.instance_id&&key.y==h.primitive_id)continue;
         if((mode&4u)&&!same_placement(b,h.instance_id,key.x))continue;
         float t=it.get_candidate_triangle_distance();
-        if(t>=nearest)continue;
-        nearest=t;
-        if(mode&16u)self=same_placement(b,h.instance_id,key.x);
-        if((mode&3u)==2u){
-            ProjectPlacement inst=b.places[key.x];
-            uint k=b.mesh[uint(inst.mesh)].base+3u*key.y;
-            float2 uv=it.get_candidate_triangle_barycentric_coord();
-            float3 n=float3(b.corners[k].n)*(1.f-uv.x-uv.y)+float3(b.corners[k+1].n)*uv.x+float3(b.corners[k+2].n)*uv.y;
-            float3x3 model=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
-            normal=safe_normalize(covectors(model)*n);
-        }
+        if(t<result.t)result={t,key,it.get_candidate_triangle_barycentric_coord()};
     }
-    if(!isfinite(nearest))return 0.f;
-    if(mode&16u)return self?1.f:0.f;
+    return result;
+}
+inline float3 material_raycast(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
+        thread const NodePoint &q,float3 p,float3 direction,float limit,uint mode,thread MaterialHit &hit){
+    float3 d=node_unit(direction);
+    float3 start=(mode&8u)?p:surface_offset(q.p,q.ng,d);
+    if(!(mode&32u))hit=cast_material_ray(as,b,h,start,d,limit,mode);
+    if(!isfinite(hit.t))return 0.f;
+    if(mode&16u)return same_placement(b,h.instance_id,hit.key.x)?1.f:0.f;
     switch(mode&3u){
         case 0u:return 1.f;
-        case 1u:return nearest;
-        case 2u:return normal;
-        default:return start+nearest*d;
+        case 1u:return hit.t;
+        case 2u:{
+            ProjectPlacement inst=b.places[hit.key.x];
+            uint k=b.mesh[uint(inst.mesh)].base+3u*hit.key.y;
+            float2 uv=hit.uv;
+            float3 n=float3(b.corners[k].n)*(1.f-uv.x-uv.y)+float3(b.corners[k+1].n)*uv.x+float3(b.corners[k+2].n)*uv.y;
+            float3x3 model=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
+            return safe_normalize(covectors(model)*n);
+        }
+        default:return start+hit.t*d;
     }
 }
 
@@ -2382,12 +2396,13 @@ __attribute__((noinline)) device const float4 *eval_queries(SceneAS as,thread co
         thread const NodePoint &q,device const float4 *g,thread float4 *regs,
         Sampler stream,constant uint *net,float min_pdf){
     device const float4 *op=g+12;
+    MaterialHit recent={};
     float pairedAO=1.f;
     for(uint i=0;i<uint(g[11].x);i++){
         uint code=uint(op->x),mode=uint(op->y),len=uint(op->z),slot=uint(op->w);
         uint4 ids=uint4(op[1]);
         if(code==53u){
-            float3 value=material_raycast(as,b,h,q,regs[ids.x].xyz,regs[ids.y].xyz,regs[ids.z].x,mode);
+            float3 value=material_raycast(as,b,h,q,regs[ids.x].xyz,regs[ids.y].xyz,regs[ids.z].x,mode,recent);
             regs[slot]=float4(value,1);
         }else if(code==37u){
             float radius=regs[ids.x].x;

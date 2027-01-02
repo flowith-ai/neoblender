@@ -17,6 +17,7 @@ pub(super) fn compact(p: &mut Program) -> usize {
         ip += 4 + rows[ip][2] as usize;
     }
     let pairs = if p.queries {
+        share_ray_hits(rows, &offsets);
         ao_pairs(rows, &offsets)
     } else {
         Vec::new()
@@ -60,6 +61,24 @@ pub(super) fn compact(p: &mut Program) -> usize {
         rows[second + 3][3] = -1.;
     }
     until.len()
+}
+
+// A Raycast node exposes hit, distance, normal, position and object
+// identity. Compare producers before compaction can recycle their slots.
+// One per-invocation hit suffices, even across unrelated arithmetic.
+fn share_ray_hits(rows: &mut [[f32; 4]], offsets: &[usize]) {
+    let mut last = None;
+    for &at in offsets {
+        if rows[at][0] != 53. {
+            continue;
+        }
+        let mode = rows[at][1] as u32;
+        let key = (mode & 12, rows[at + 1]);
+        if last == Some(key) {
+            rows[at][1] = (mode | 32) as f32;
+        }
+        last = Some(key);
+    }
 }
 
 // The query sampler is passed by value, so matching instructions use the
@@ -222,6 +241,19 @@ mod tests {
             "software preview cannot match a texture-slot program"
         );
         assert_eq!(atlas.textures().len(), 2);
+    }
+
+    #[test]
+    fn ray_outputs_reuse_only_the_last_matching_intersection() {
+        let mut rows = vec![[0.; 4]; 32];
+        let offsets = [0, 4, 8, 12, 16, 20, 24, 28];
+        for (&at, mode) in offsets.iter().zip([9., 10., 24., 9., 13., 1., 9., 10.]) {
+            rows[at] = [53., mode, 0., 0.];
+            rows[at + 1] = [3., 4., 5., 0.];
+        }
+        rows[13][2] = 6.;
+        share_ray_hits(&mut rows, &offsets);
+        assert_eq!(offsets.map(|at| rows[at][1]), [9., 42., 56., 9., 13., 1., 9., 42.]);
     }
 
     #[test]
