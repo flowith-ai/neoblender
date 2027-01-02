@@ -633,10 +633,10 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     if (extended) film[3].w += 1.f;
     for (unsigned step = 0; step < 512; ++step) {
         ProjectHit hit = nearest(o, d, start, end, mask);
-        // Primary hits also diverge at fine silhouettes and transparent
-        // boundaries. Regroup every hit before entering the interpreter.
-        // The hint never changes the pixel, sample index or material.
-        unsigned key = hit.inst == ~0u ? 0u : 1u + (hash_u32(project_mesh(hit.inst).shader) & 127u);
+        // Group similarly sized interpreter loops, including primary rays
+        // through silhouettes and repeated materials with different constants.
+        // This scheduling hint never selects a shader or a random stream.
+        unsigned key = hit.inst == ~0u ? 0u : 1u + ((project_mesh(hit.inst).flags >> 8) & 255u);
         optixReorder(key, 8);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);

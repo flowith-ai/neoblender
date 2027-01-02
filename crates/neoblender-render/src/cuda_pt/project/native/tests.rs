@@ -109,6 +109,7 @@ fn shadow_and_light_dependencies_are_distinct_and_transitive() {
 fn unsupported_socket_reports_the_material_or_fails_in_strict_mode() {
     let m = json!({
         "name":"Procedural finish",
+        "matte_mask": 0x8055u32,
         "node_instance":vec![[0.;4];11],
         "node_graph":{
             "version":2,
@@ -126,7 +127,11 @@ fn unsupported_socket_reports_the_material_or_fails_in_strict_mode() {
             &mut notes,
             strict,
         )
-        .map(|_| notes)
+        .map(|mat| {
+            assert_eq!(mat.flags >> 16, 0x8055);
+            assert_eq!((mat.flags >> 8) & 255, 2);
+            notes
+        })
     };
     let notes = apply(false).unwrap();
     assert!(notes

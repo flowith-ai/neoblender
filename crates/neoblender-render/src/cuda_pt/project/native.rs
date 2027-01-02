@@ -467,7 +467,10 @@ fn material(
     let offset = u32::try_from(nodes.len()).map_err(|_| "node offset overflow")?;
     let attrs = program.rows[11][3] as usize;
     let channels = m["channels"].as_array().map_or(0, Vec::len);
+    // The checked interpreter is limited to 192 operations. Cache its
+    // length in the mesh record to avoid a dependent global load at SER.
     let flags = ((mask as u32) << 16)
+        | ((ops.len() as u32) << 8)
         | (u32::from(shadow.is_some()) << 3)
         | u32::from(program.transparent)
         | (u32::from(emissive) << 1)
