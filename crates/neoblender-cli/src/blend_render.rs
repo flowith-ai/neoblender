@@ -224,12 +224,20 @@ mod project {
                 .unwrap_or(&self.0);
             #[cfg(not(windows))]
             let cwd = &self.0;
+            // Render-depsgraph evaluation is CPU bound on procedural
+            // geometry. Leave headroom for the host and keep the separate
+            // finish process small when it overlaps tracing.
+            let threads = if script == "finish.py" {
+                3
+            } else {
+                std::thread::available_parallelism().map_or(3, |n| n.get().min(10))
+            };
             cmd.args([
                 "-b",
                 "--factory-startup",
                 "--disable-autoexec",
                 "-t",
-                "3",
+                &threads.to_string(),
                 "--python-exit-code",
                 "1",
                 "-P",
