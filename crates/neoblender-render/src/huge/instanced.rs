@@ -1535,12 +1535,13 @@ fn render_inner<'scope>(
     } else {
         u32::MAX
     };
-    // Project visibility, contact queries and optional camera guides add
-    // work per path even on small meshes. Preserve the single-row minimum
-    // on wide images and leave the existing hard limits above in effect.
+    // Amortize project stage fences over a full initial camera band.
+    // Dense builds retain their independent queue bound. A transparent
+    // shadow VM can evaluate a full graph per crossing, so keep those
+    // serial bands small. Preserve all per-stage accounting and retries.
     let row_limit = if spec.project {
-        let rays = if dense_scene { 4096 } else { 8192 };
-        row_limit.min((rays / w / dispatch_lanes).max(1))
+        let paths = bands::project_paths(wave, shadows.fallback, dense_scene);
+        row_limit.min((paths / w / dispatch_lanes).max(1))
     } else {
         row_limit
     };
