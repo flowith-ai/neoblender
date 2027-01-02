@@ -701,11 +701,13 @@ class Compiler:
                 if self.project and n.noise_dimensions == "3D" and n.noise_type == "RIDGED_MULTIFRACTAL":
                     return self.emit("ridged", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
                                                 get("Distortion"), get("Offset"), get("Gain")], color)
-                if self.project and n.noise_dimensions == "4D" and n.noise_type == "FBM":
+                if self.project and n.noise_dimensions == "4D" and (
+                    n.noise_type == "FBM" or (n.noise_type == "MULTIFRACTAL" and os.name != "nt")
+                ):
                     return self.emit(
                         "noise4_factor",
                         [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion"), get("W")],
-                        int(not n.normalize) + 2 * color,
+                        (4 if n.noise_type == "MULTIFRACTAL" else int(not n.normalize)) + 2 * color,
                     )
                 two = self.project and n.noise_dimensions == "2D"
                 require((two or n.noise_dimensions == "3D") and n.noise_type == "FBM",

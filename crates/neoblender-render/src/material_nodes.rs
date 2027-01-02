@@ -471,7 +471,8 @@ impl Program {
                 24 | 31 | 39 => payload == 257,
                 43 => mode == 0 && payload == 11,
                 44 | 49..=51 => mode <= 1 && payload == 0,
-                48 | 52 => mode <= 3 && payload == 0,
+                48 => matches!(mode, 0..=4 | 6) && payload == 0,
+                52 => mode <= 3 && payload == 0,
                 53 => (mode < 16 || matches!(mode, 16 | 20 | 24 | 28)) && payload == 0,
                 54 => mode < 6 && payload == 0,
                 55 => mode < 5 && payload <= 2_000_000,
@@ -538,7 +539,7 @@ impl Program {
             Some(_) => return Err("unsupported displacement normal".into()),
         };
         for leaf in leaves {
-            let kind = index(&leaf[0], if instanced { 16 } else { 14 })?;
+            let kind = index(&leaf[0], if instanced { 17 } else { 14 })?;
             // Only v2 instanced Glossy understands distribution 2 (Beckmann).
             let glossy = instanced && graph["version"] == 2 && kind == 2;
             let mode = index(&leaf[1], if glossy { 3 } else { 2 })?;

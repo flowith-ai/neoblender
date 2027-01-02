@@ -93,7 +93,14 @@ inline ProjectHit source_hit(thread const SceneBuffers &b,ProjectHit h){
 // The driver owns each individual intersection call. These bounds apply
 // to work issued by the shader, never to the internals of a driver call.
 enum : uint {
-    NB_QUERY_LIMIT=4096u, NB_SHADOW_LIMIT=256u, NB_WALK_LIMIT=96u,
+    NB_QUERY_LIMIT=4096u, NB_SHADOW_LIMIT=256u,
+#ifdef NB_PORTALS
+    // A portal can intentionally send a ray back to the same point.
+    // Allow the complete transparent budget plus the ordinary path.
+    NB_WALK_LIMIT=NB_SHADOW_LIMIT+96u,
+#else
+    NB_WALK_LIMIT=96u,
+#endif
     NB_BAD_QUERY=1u, NB_BAD_INTERVAL=2u, NB_BAD_RAY=4u, NB_WALK_EXHAUSTED=8u
 };
 inline void reject_walk(thread const SceneBuffers &b,uint reason){
@@ -396,6 +403,9 @@ inline float4 transparency(device const float4 *g,device const float4 *leaf,thre
         uint type=uint(leaf[0].x);
         float weight=values[uint(leaf[1].x)].x;
         if(type==6u)trans+=weight*max(values[uint(leaf[1].y)].xyz,0.f);
+#ifdef NB_PORTALS
+        else if(type==16u)trans+=weight*max(values[uint(leaf[1].y)].xyz,0.f);
+#endif
         else if(type==0u){
             float alpha=saturate(values[uint(leaf[2].w)].x);
             trans+=weight*(1.f-alpha);
@@ -2752,6 +2762,10 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         bool same=step!=first && mask==priorMask && all(prior.origin==r.origin) &&
             all(prior.direction==r.direction) && prior.min_distance==r.min_distance &&
             prior.max_distance==r.max_distance;
+#ifdef NB_PORTALS
+        // Repeated portal states still consume one transparent bounce.
+        same=same && info.portals==0u;
+#endif
         stalled=same?stalled+1u:0u;
         if(stalled>=2u){reject_walk(b,NB_BAD_RAY);return;}
         // Validate the third ray before yielding. Otherwise resetting
@@ -3238,10 +3252,51 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             // A dim, low-alpha surface is almost never selected. Evaluate
             // its direct light on every camera sample, before choosing a
             // continuation. Keep the branch probability in both MIS PDFs.
+#ifdef NB_PORTALS
+            // A portal has transparent extinction but each leaf owns its
+            // own destination. Select in the same measure as a transparent
+            // continuation, keeping the camera and visibility flags intact.
+            if(decision<prob){
+                float pick=decision*(tr.w+cl.sw_sum);
+                float3 residual=tr.xyz;
+                bool moved=false;
+                for(uint j=0;j<uint(g[11].y);++j){
+                    device const float4 *port=leaf+j*8u;
+                    if(uint(port[0].x)!=16u)continue;
+                    float3 color=regs[uint(port[1].x)].x*max(regs[uint(port[1].y)].xyz,0.f);
+                    float mass=avg3(color);
+                    if(pick<mass){
+                        float3 origin=regs[uint(port[1].z)].xyz;
+                        float3 dir=regs[uint(port[1].w)].xyz;
+                        dir=is_zero(dir)?r.direction:safe_normalize(dir);
+                        if(dot(origin-p,origin-p)<=1.e-9f)origin=surface_offset(origin,ng,dir);
+                        r=ray(origin,dir,0.f,INFINITY);
+                        tp*=color*((tr.w+cl.sw_sum)/mass);
+                        info.portals++;
+                        moved=true;
+                        break;
+                    }
+                    pick-=mass;
+                    residual-=color;
+                }
+                if(!moved){
+                    if(avg3(residual)<=0.f)break;
+                    tp*=max(residual,0.f)*((tr.w+cl.sw_sum)/avg3(residual));
+                    r=ray(surface_offset(p,ng,r.direction),r.direction,0.f,INFINITY);
+                }
+                if(++info.transparent>uint(cam[7].x))break;
+#ifdef NB_CAMERA_DEPTH
+                if(provisionalDepth)sum.emit.w=1.e10f;
+#endif
+                medium=across;glow=acrossGlow;
+                continue;
+            }
+#else
             if(camera && !terminal && cl.sw_sum>0.f && scatter.w==0.f && prob>0.f && prob<1.f){
                 nullProbability=prob;
                 passThrough=decision<prob;
             }else
+#endif
 #endif
             if(decision<prob){
                 if(++info.transparent>uint(cam[7].x))break;

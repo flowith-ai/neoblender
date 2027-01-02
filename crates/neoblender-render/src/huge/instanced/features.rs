@@ -10,6 +10,7 @@ pub(super) struct Features {
     pub(super) emitter: bool,
     pub(super) queries: bool,
     pub(super) holdout: bool,
+    pub(super) portals: bool,
     pub(super) camera_mattes: bool,
     pub(super) object_transform: bool,
     pub(super) radial: bool,
@@ -75,6 +76,7 @@ impl Features {
                 self.mixed_profiles |= leaves.len() > 1;
             }
             self.holdout |= self.project && kind == 10;
+            self.portals |= self.project && kind == 16;
             self.beckmann |= kind == 2 && leaf[1] == 2;
             // This is a proposal hint. A linked color may be black at some
             // samples, but that must never cull a light or change its power.

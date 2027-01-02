@@ -485,6 +485,21 @@ class ProjectSurface(Surface):
             self.issues.append(f"{error}: {message}")
 
     def _shader(self, n, weight, depth):
+        if n.type == "BSDF_RAY_PORTAL" and not n.mute:
+            import sys
+
+            require(sys.platform == "darwin", "Ray Portal needs the Metal integrator")
+            require(len(self.leaves) < 8, "excess portal branches")
+            args = [self.zero] * 28
+            position = n.inputs["Position"]
+            args[0] = weight
+            args[1] = self.input(n.inputs["Color"])
+            args[2] = self.input(position) if position.is_linked else self.coord("Position")
+            args[3] = self.input(n.inputs["Direction"])
+            args[7] = self.one
+            self.leaves.append([16, 0, args])
+            self.meta["node_transparent"] = True
+            return
         # Preserve the active branch of a partially connected mix. No
         # surface is added for an unconnected shader input.
         if n.type in ("ADD_SHADER", "MIX_SHADER") and not n.mute:

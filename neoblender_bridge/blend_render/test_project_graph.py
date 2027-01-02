@@ -15,6 +15,36 @@ with patch.object(sys, "path", [*map(str, paths), *sys.path]):
 
 
 class Graph(unittest.TestCase):
+    def test_portals_keep_two_destinations_and_use_hit_position_by_default(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        color = SimpleNamespace(is_linked=False, default_value=(1, 0.5, 0, 1))
+        pos = SimpleNamespace(is_linked=False, default_value=(3, 0, 1))
+        direction = SimpleNamespace(is_linked=False, default_value=(0, 0, 0))
+        n = SimpleNamespace(type="BSDF_RAY_PORTAL", mute=False,
+                            inputs={"Color": color, "Position": pos, "Direction": direction})
+        with patch.object(sys, "platform", "darwin"), patch.object(
+            c, "input", side_effect=lambda s: c.literal(s.default_value)
+        ):
+            c._shader(n, c.one, 1)
+            pos.is_linked = True
+            c._shader(n, c.literal(0.25), 1)
+        self.assertTrue(c.meta["node_transparent"])
+        self.assertEqual([leaf[0] for leaf in c.leaves], [16, 16])
+        self.assertEqual(c.leaves[0][2][2], c.coord("Position"))
+        self.assertEqual(c.leaves[1][2][2], c.literal((3, 0, 1)))
+
+    def test_radial_outputs_preserve_normalization_and_linked_inputs(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        n = SimpleNamespace(type="ShaderNodeRadialTiling", mute=False, normalize=True,
+                            inputs={"Vector": SimpleNamespace(is_linked=False),
+                                    "Sides": c.literal(5.25), "Roundness": c.literal(0.25)})
+        with patch.object(c, "input", side_effect=lambda value, _: value):
+            for index, name in enumerate(("Segment Coordinates", "Segment ID", "Segment Width", "Segment Rotation")):
+                out = SimpleNamespace(node=n, identifier=name)
+                reg = c.output(out, 0)
+                self.assertEqual(c.ops[reg][:3], ["radial_tiling", 4 + index,
+                                                 [c.coord("Generated"), c.literal(5.25), c.literal(0.25)]])
+
     def test_muted_wires_are_absent_before_building_the_link_index(self):
         shader = SimpleNamespace(type="BSDF_PRINCIPLED")
         output = SimpleNamespace(type="OUTPUT_MATERIAL", inputs=[SimpleNamespace(is_linked=True)])

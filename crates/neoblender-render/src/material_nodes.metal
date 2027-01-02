@@ -613,6 +613,9 @@ struct NodeRay {
     uint4 depth=0;
     float distance=0.f;
     uint transparent=0;
+#ifdef NB_PORTALS
+    uint portals=0;
+#endif
     float4 probe=float4(0,0,0,1);
 };
 struct NodePoint {
@@ -1190,6 +1193,9 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             float y=mode<8u?float((q.ray.flags>>mode)&1u):mode==8u?q.ray.distance:
                 mode==9u?float(depth.x):mode==10u?float(depth.y):mode==11u?float(depth.z):
                 mode==12u?float(q.ray.transparent):mode==13u?float(depth.w):0.f;
+#ifdef NB_PORTALS
+            if(mode==14u)y=float(q.ray.portals);
+#endif
             val=float3(y);
             break;
         }
@@ -1294,6 +1300,16 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             for(int channel=0;channel<((mode&2u)?3:1);++channel){
                 p=channel ? base+node_offset4(float(channel+3)) : base;
                 float sum=0.f,total=0.f,amp=1.f,detail=clamp(c.x,0.f,15.f);
+                if(mode&4u){
+                    float product=1.f;
+                    for(int j=0;j<=int(ceil(detail));++j){
+                        product*=1.f+amp*saturate(detail+1.f-float(j))*node_noise4(p);
+                        p*=r[k.x].x;
+                        amp*=max(d.x,0.f);
+                    }
+                    val[channel]=product;
+                    continue;
+                }
                 for(int j=0;j<=int(detail);++j){
                     sum+=amp*node_noise4(p);
                     total+=amp;
@@ -1632,6 +1648,9 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
         uint kind = uint(leaf[0].x);
         bool multi = leaf[0].y == 1.f;
         float3 w = float3(NODE_F(0) * saturate(NODE_F(7)));
+#ifdef NB_PORTALS
+        if (kind == 16u) continue;
+#endif
         if (kind == 6u || maxc(w) <= 0.f)
             continue;
 #ifdef NB_MIXED_PROFILES
