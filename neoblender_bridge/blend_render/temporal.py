@@ -244,6 +244,28 @@ def identity(instance):
     )
 
 
+def strand_keys(instance, reader):
+    """Legacy paths are captured in world space. Only immutable emitters may
+    reuse them. Compare transform, source and counts at every sample too."""
+    if not instance.show_particles:
+        return
+    obj = instance.object
+    for ps in obj.particle_systems:
+        source = reader.path_source(obj, ps)
+        if source is None:
+            continue
+        _, parents, first, count, material = source
+        settings = ps.settings
+        src = obj.original
+        check(not ps.use_hair_dynamics and not animated(settings.original)
+              and not animated_shader(material) and not animated(src)
+              and not deform(obj) and not src.parent and not src.constraints
+              and all(m.type == "PARTICLE_SYSTEM" for m in src.modifiers if m.show_render),
+              f"{obj.name} / {settings.name}: time-dependent strands")
+        yield (identity(instance), settings.name_full, parents, first, count,
+               tuple(tuple(row) for row in instance.matrix_world))
+
+
 def bindings(dg, capture, reader):
     # Match the same order used by the geometry writer. Keep names and
     # offsets, never iterator pointers or attributes borrowed from Blender.
@@ -251,7 +273,10 @@ def bindings(dg, capture, reader):
     active = set()
     checked = set()
     meshes = {}
+    hair = []
     for instance in dg.object_instances:
+        if capture["stats"]["strands"]:
+            hair.extend(strand_keys(instance, reader))
         if not instance.show_self:
             continue
         o = instance.object
@@ -293,8 +318,8 @@ def bindings(dg, capture, reader):
         records.append((identity(instance), ids, partition))
     count = sum(len(ids) for _, ids, _ in records)
     sentinel = int(bool(reader.project.post.get("empty_geometry")))
-    check(count + sentinel == capture["stats"]["placements"], "non-mesh geometry")
-    return records, active
+    check(count + len(hair) + sentinel == capture["stats"]["placements"], "non-mesh geometry")
+    return records, active, hair
 
 
 def first_source(sources, key, source, label):
@@ -350,8 +375,15 @@ def sample(dg, capture, reader, records, active, base, step):
     sources = {}
     animated_materials = {}
     index = 0
+    strand = 0
     project.initial_domain = None
     for instance in dg.object_instances:
+        if capture["stats"]["strands"]:
+            for key in strand_keys(instance, reader):
+                check(strand < len(base["hair"]) and key == base["hair"][strand],
+                      f"{instance.object.name}: changing hair emitter")
+                placements.append(base["transforms"][len(placements)].reshape(4, 3))
+                strand += 1
         if not instance.show_self:
             continue
         obj = instance.object
@@ -418,8 +450,8 @@ def sample(dg, capture, reader, records, active, base, step):
     initial = project.initial_domain[0] if project.initial_domain is not None else None
     check(initial == capture.get("camera_medium"), "camera crossed a volume boundary")
     if project.post.get("empty_geometry"):
-        placements.append(base["transforms"][0])
-    check(index == len(records), "animated visibility")
+        placements.append(base["transforms"][0].reshape(4, 3))
+    check(index == len(records) and strand == len(base["hair"]), "animated visibility")
     check(len(reader.images) == base["images"], "animated image atlas")
     transforms = np.asarray(placements, dtype="<f4").reshape(-1, 12)
     changed = np.flatnonzero(np.any(transforms != base["transforms"], axis=1))
@@ -448,14 +480,30 @@ def capture_shutter(engine, dg, scene, reader):
 
     project = reader.project
     steps = project.post.get("shutter")
+    frames = reader.req.get("sequence_frames")
+    if frames:
+        shutter = steps or [{"offset": 0.0}]
+        steps = [{"offset": frame - frames[0] + step["offset"]}
+                 for frame in frames for step in shutter]
     if not steps or reader.req.get("shutter_index") or reader.req.get("still"):
         return
+    cache = "sequence_cache" if frames else "shutter_cache"
     path = reader.out / "summary.json"
     summary = json.loads(path.read_text())
     try:
+        if frames:
+            # Only reuse a single render layer with a fixed integration and
+            # output contract. Time-dependent geometry is checked per sample.
+            check(len(summary.get("pass_plan", {})) <= 1, "multiple view layers")
+            check(not animated(dg.scene_eval.original), "animated scene settings")
+            check(not project.post.get("empty_geometry"), "empty frame")
+            check(not reader.req.get("bake_fields"), "baked input")
+            check(not project.fixed, "objects excluded from motion blur")
+            check(not any(m.camera and frames[0] < m.frame <= frames[-1]
+                          for m in dg.scene_eval.timeline_markers), "camera cut")
         check(not project.post.get("stroke_geometry"), "view-dependent strokes")
         check(not (fragments.textures or fragments.pending), "UV field baking")
-        check(not scene["stats"]["strands"], "hair")
+        check(frames or not scene["stats"]["strands"], "hair")
         world_changes = not project.mirrored_volume and animated_shader(
             dg.scene_eval.world, world=True
         )
@@ -466,14 +514,19 @@ def capture_shutter(engine, dg, scene, reader):
                 for size in (scene["environment"], scene["camera_environment"])
                 if size
             )
+            if frames and pixels:
+                length = max(1, ((256 << 20) // (12 * pixels) + 1) // len(shutter))
+                frames = frames[:length]
+                steps = steps[:len(frames) * len(shutter)]
             check(
                 pixels * 12 * (len(steps) - 1) <= 256 << 20,
                 "animated environment budget",
             )
-        records, active = bindings(dg, scene, reader)
+        records, active, strands = bindings(dg, scene, reader)
         reader.geom.flush()
         reader.transforms.flush()
         base = {
+            "hair": strands,
             "camera": summary["camera"],
             "animated_world": world_changes,
             "clip": dg.scene_eval.camera.data.clip_end,
@@ -493,7 +546,7 @@ def capture_shutter(engine, dg, scene, reader):
                 project.receivers.overrides,
             ),
         }
-        start = project.post["frame"] + project.post["subframe"]
+        start = frames[0] if frames else project.post["frame"] + project.post["subframe"]
         total = 0
         for i, entry in enumerate(steps[1:], 1):
             instant = start + entry["offset"]
@@ -502,11 +555,16 @@ def capture_shutter(engine, dg, scene, reader):
             total += sample(dg, scene, reader, records, active, base, i)
             check(total <= 256 << 20, "temporal delta budget")
         (reader.out / "shutter-cache").touch(exist_ok=False)
-        summary["shutter_cache"] = {
+        summary[cache] = {
             "captures": 1,
             "deltas": len(steps) - 1,
             "bytes": total,
         }
+        if frames:
+            (reader.out / "sequence-ready").touch(exist_ok=False)
+            summary[cache]["frames"] = frames
+            if project.post.get("shutter"):
+                summary["shutter_cache"] = {"captures": 1, "deltas": len(shutter) - 1}
         summary["notes"] = sorted(set(summary["notes"]) | project.notes)
     except (
         ValueError,
@@ -519,5 +577,9 @@ def capture_shutter(engine, dg, scene, reader):
     ) as error:
         # The first snapshot is immutable. If any time sample needs a full
         # capture, all remaining samples go through the established path.
-        summary["shutter_cache"] = {"captures": len(steps), "reason": str(error)}
+        summary[cache] = {"captures": 0 if frames else len(steps), "reason": str(error)}
+        if frames:
+            # Never let an incomplete patch leak into a fresh read.
+            (reader.out / "shutter-cache").unlink(missing_ok=True)
+            (reader.out / "sequence-ready").unlink(missing_ok=True)
     path.write_text(json.dumps(summary, allow_nan=False))

@@ -47,6 +47,24 @@ fn blend_validation_does_not_parse_binary_as_json() {
             "does not exist",
         ),
         (vec!["--out", "p.png"], "does not exist"),
+        (vec!["--mp4", "video.avi"], ".mp4"),
+        (vec!["--mp4", "v.mp4", "--frame", "3"], "--frame"),
+        (vec!["--png-sequence", "frames", "--out", "p.png"], "--out"),
+        (vec!["--mp4", "v.mp4", "--mp4-range", "5:2"], "--mp4-range"),
+        (vec!["--png-sequence", "pngs", "--fps", "NaN"], "--fps"),
+        (vec!["--out", "p.png", "--resume"], "--resume"),
+        (
+            vec![
+                "--mp4",
+                "v.mp4",
+                "--mp4-range",
+                "-3:0",
+                "--png-sequence",
+                "frames",
+                "--resume",
+            ],
+            "does not exist",
+        ),
     ] {
         let mut args = vec![path];
         args.extend(extra);
@@ -154,7 +172,9 @@ fn fixture(case: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("nb-blend-{case}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let blender = std::env::var_os("NEOBLENDER_BLENDER").unwrap_or_else(|| "blender".into());
-    let name = if case == "optix-glass" {
+    let name = if case == "animation" {
+        "animation.py"
+    } else if case == "optix-glass" {
         "optix_glass.py"
     } else if case == "linked" {
         "linked_input.py"
@@ -715,5 +735,66 @@ fn isolated_camera_portal_preserves_direction_and_tinted_throughput() {
         let red = i32::from(bytes[4 * (24 * 128 + x)]);
         assert!((red - value).abs() < 6, "x={x}, actual {red}: {result}");
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+#[test]
+#[ignore = "requires Blender 5.3, FFmpeg and supported hardware"]
+fn animation_matches_stills_and_verifies_resume() {
+    let dir = fixture("animation");
+    let args = ["animation.blend", "--samples", "4", "--png-sequence", "frames"];
+    let video = invoke(&dir, &[&args[..], &["--mp4", "clip.mp4"]].concat(), true);
+    let details = &video["artifacts"][0]["details"];
+    assert_eq!(details["count"], 3);
+    assert!((details["fps"].as_f64().unwrap() - 30. / 1.001).abs() < 1e-4);
+    assert_eq!(video["artifacts"][1]["kind"], "mp4");
+    #[cfg(target_os = "macos")]
+    {
+        let stats = &details["frames"][1];
+        assert_eq!(stats["capture"]["captures"], 1);
+        assert_eq!(stats["sequence"]["programs_reused"], true);
+        assert!(stats["sequence"]["blas_reused"].as_u64().unwrap() > 0);
+    }
+    let read = |name: &str| {
+        let mut decoder = png::Decoder::new(fs::File::open(dir.join(name)).unwrap())
+            .read_info()
+            .unwrap();
+        let mut bytes = vec![0; decoder.output_buffer_size()];
+        let info = decoder.next_frame(&mut bytes).unwrap();
+        assert_eq!((info.width, info.height), (120, 72));
+        bytes
+    };
+    let mut images = vec![];
+    for n in [2, 4, 6] {
+        let path = format!("still-{n}.png");
+        invoke(
+            &dir,
+            &[
+                "animation.blend",
+                "--samples",
+                "4",
+                "--out",
+                &path,
+                "--frame",
+                &n.to_string(),
+            ],
+            true,
+        );
+        let frame = read(&format!("frames/frame-{n:06}.png"));
+        assert_eq!(frame, read(&path));
+        images.push(frame);
+    }
+    assert_ne!(images[0], images[1]);
+    assert_eq!(images[0], images[2]);
+    let resume = [&args[..], &["--resume"]].concat();
+    fs::remove_file(dir.join("frames/frame-000004.png")).unwrap();
+    let done = invoke(&dir, &resume, true);
+    assert_eq!(done["artifacts"][0]["details"]["skipped"], 2);
+    assert_eq!(read("frames/frame-000004.png"), images[1]);
+    invoke(&dir, &[&resume[..], &["--seed", "4"]].concat(), false);
+    fs::write(dir.join("frames/frame-000006.png"), b"bad").unwrap();
+    let failed = invoke(&dir, &resume, false);
+    assert!(failed["error"]["message"].as_str().unwrap().contains("frame 6"));
     fs::remove_dir_all(dir).unwrap();
 }

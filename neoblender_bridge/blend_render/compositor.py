@@ -260,6 +260,9 @@ def compose(scene, layer, images, width, height, path: Path, *, film_only=False)
     layer.use = True
     tree.update_tag()
     scene.update_tag()
-    if bpy.ops.render.render() != {"FINISHED"}:
-        raise ValueError(f"{scene.name} / {tree.name}: compositor did not complete")
-    bpy.data.images["Render Result"].save_render(str(path), scene=scene)
+    try:
+        if bpy.ops.render.render() != {"FINISHED"}:
+            raise ValueError(f"{scene.name} / {tree.name}: compositor did not complete")
+        bpy.data.images["Render Result"].save_render(str(path), scene=scene)
+    finally:
+        bpy.utils.unregister_class(Film)

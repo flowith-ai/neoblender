@@ -52,7 +52,7 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 
 // Hash a framed sequence of fixed-size digests. Avoid mapping mutable
 // source files (a concurrent truncation must not terminate the renderer).
-fn content(path: &Path, buf: &mut [u8]) -> io::Result<String> {
+pub(super) fn content(path: &Path, buf: &mut [u8]) -> io::Result<String> {
     let mut f = File::open(path)?;
     let mut remaining = f.metadata()?.len();
     let mut root = Sha256::new();
