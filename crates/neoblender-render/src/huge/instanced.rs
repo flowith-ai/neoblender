@@ -397,7 +397,7 @@ fn opaque_for_shadow(m: &Value) -> bool {
     g["leaves"].as_array().unwrap().iter().all(|l| {
         let reg = |i: usize| l[2][i].as_u64().unwrap() as usize;
         match l[0].as_u64().unwrap() {
-            6 => zero[reg(0)],
+            6 | 16 => zero[reg(0)],
             0 => ops[reg(7)][0] == "constant" && ops[reg(7)][3][0][0].as_f64() == Some(1.),
             11..=13 => false,
             _ => true,
@@ -481,7 +481,9 @@ fn emitter_program(material: &Value) -> bool {
                     Some(7 | 9) => transparent,
                     _ => false,
                 },
-                Some("constant" | "mapping" | "gradient" | "math" | "image" | "mix" | "ramp") => true,
+                // draw_emitter constructs the triangle, barycentric weights and
+                // full per-corner channel view before running the leaf.
+                Some("constant" | "mapping" | "gradient" | "math" | "image" | "mix" | "ramp" | "channel_data") => true,
                 Some("weight" | "hosek_sky" | "curves" | "hue_sat") => transparent,
                 _ => false,
             })
@@ -670,7 +672,7 @@ impl Shadows {
         for l in graph["leaves"].as_array()? {
             let reg = |i: usize| l[2][i].as_u64().unwrap() as usize;
             match l[0].as_u64()? {
-                6 => {
+                6 | 16 => {
                     live[reg(0)] = true;
                     live[reg(1)] = true;
                     terms.push((reg(0), reg(1), false));
@@ -1579,7 +1581,9 @@ fn render_inner<'scope>(
         // Serial traversal has no stage fence. A strip crossing a dense
         // groom can take several times as long as nearby background rows.
         // Cap expanded paths before committing the full bounce loop.
-        let paths = if !wave && c.strands >= 1 << 16 {
+        let paths = if features.portals {
+            paths.min(2048)
+        } else if !wave && c.strands >= 1 << 16 {
             paths.min(4096)
         } else {
             paths
@@ -1622,6 +1626,15 @@ fn render_inner<'scope>(
             ribbons::Channels::packed,
         );
         let mut flags = flags | (u32::from(single_owner) << 14);
+        if spec.project
+            && stride != 0
+            && !round_strands
+            && spec.materials[s.mat]["node_graph"]["leaves"]
+                .as_array()
+                .is_some_and(|leaves| leaves.iter().any(|leaf| leaf[0] == 15))
+        {
+            flags |= 1 << 15;
+        }
         if spec.project_mattes != 0 {
             let selected = spec.materials[s.mat]["matte_mask"].as_u64().unwrap_or(0);
             if selected >= 1u64 << spec.project_mattes {
@@ -3668,6 +3681,8 @@ mod tests {
         assert!(emitter_program(&m));
         m["node_graph"]["ops"][1][1] = json!(6);
         assert!(!emitter_program(&m));
+        m["node_graph"]["ops"] = json!([["channel_data", 0], ["constant"]]);
+        assert!(emitter_program(&m));
         m["node_graph"]["ops"] = json!([["constant"]]);
         m["node_graph"]["leaves"] = json!([[6], [7]]);
         assert!(!emitter_program(&m));

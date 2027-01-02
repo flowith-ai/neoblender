@@ -600,6 +600,16 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
                              : fresnel_dielectric(mu, q.back ? 1.f / eta : eta).x);
             break;
         }
+        case 55: {
+            unsigned lo = 0, hi = len;
+            while (lo < hi) {
+                unsigned mid = (lo + hi) / 2;
+                if (r[mid].x < inst[15]) lo = mid + 1;
+                else hi = mid;
+            }
+            v = lo < len && r[lo].x == inst[15] ? f3(r[lo].y, r[lo].z, r[lo].w) : f3(0.f);
+            break;
+        }
         case 12:
         case 42: {
             float4 x = q.color;
@@ -668,15 +678,32 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
             v = mode ? mix3(d, c, t) : f3(t);
             break;
         }
+        case 57:
         case 18:
         case 44:
         case 48: {
             float3 x = a * b.x;
-            if (code == 18 && ARG(5).x != 0.f)
+            if ((code == 18 || code == 57) && ARG(5).x != 0.f)
                 x += f3(snoise_3d(x + project_offset(0)), snoise_3d(x + project_offset(1)),
                         snoise_3d(x + project_offset(2))) *
                      ARG(5).x;
             float det = clampf(c.x, 0.f, 15.f), rough = fmaxf(0.f, d.x), lac = ARG(4).x;
+            if (code == 57) {
+                v = f3(1.f);
+                for (int axis = 0; axis < (mode ? 3 : 1); ++axis) {
+                    float3 p = axis ? x + project_offset(axis + 2) : x;
+                    float weight = 1.f, result = 1.f;
+                    for (int i = 0; i <= int(ceilf(det)); ++i) {
+                        result *= 1.f + weight * sat(det + 1.f - i) * snoise_3d(p);
+                        p = p * lac;
+                        weight *= rough;
+                    }
+                    if (!axis) v = f3(result);
+                    else if (axis == 1) v.y = result;
+                    else v.z = result;
+                }
+                break;
+            }
             if (code == 18 && (mode & 2u)) {
                 v = f3(0.f);
                 float amp = 1.f;

@@ -367,7 +367,7 @@ fn material(
             "coord" => mode % 32 <= 16,
             "falloff" | "camera" => mode <= 2,
             "magic" | "spectrum" | "wire" | "tangent" | "occlusion" | "gabor" | "ies" | "to_hue" | "from_hue"
-            | "voronoi4" | "raycast" => false,
+            | "voronoi4" | "raycast" | "radial_tiling" => false,
             _ => true,
         };
         if !supported {
@@ -386,7 +386,7 @@ fn material(
                 approximations.insert("subsurface (isotropic legacy Random Walk only, other profiles use diffuse)");
             }
             "constant" | "scalar" | "weight" | "combine" | "channel" | "attribute" | "fresnel" | "channel_data"
-            | "gamma" | "brightness" | "ramp" | "window" => (),
+            | "gamma" | "brightness" | "ramp" | "window" | "instance_value" | "multifractal" => (),
             "image" | "image8" => (),
             "noise" if mode & 12 != 0 => {
                 approximations.insert("1D or 2D noise (sampled as a 3D field)");

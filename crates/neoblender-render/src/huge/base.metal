@@ -1201,12 +1201,42 @@ inline float4 fiber_i0e(float4 x) {
     float4 large=sqrt(u/TAU_F)*(1.f+u*(.125f+u*(.0703125f+u*(.07324219f+u*.1121521f))));
     return select(large,exp(-x)*sum,x<=8.f);
 }
+#ifdef NB_PROJECT_CAPTURE
+// Chiang et al. 2016. Cycles stores the negated input cuticle angle.
+// Tilt R, TT and TRT independently and leave the residual untilted.
+inline float4 longitudinal_angles(thread const FiberTerms &f,float offset,thread float4 &ct) {
+    float4 tilt=float4(2.f,-1.f,-4.f,0.f)*offset;
+    float4 s=sin(tilt),c=cos(tilt);
+    ct=abs(f.cos_i*c-f.sin_i*s);
+    return f.sin_i*c+f.cos_i*s;
+}
+// Match the finite I0 series and log-domain switch in Cycles 5.3.
+// Bound the unused series input on smooth lobes to avoid overflow.
+inline float4 chiang_longitudinal(float4 iv,float4 cc,float4 ss){
+    float4 a=cc*iv;
+    float4 x=min(a,12.f);
+    x*=.25f*x;
+    float4 term=1.f,sum=1.f;
+    for(int i=1;i<10;++i){term*=x/float(i*i);sum+=term;}
+    float4 hi=max(12.f,a);
+    float4 log_i=select(log(sum),a+.5f*(.125f/hi-log(TAU_F*hi)),a>12.f);
+    float4 narrow=iv*exp(log_i-(1.f+ss)*iv+(.6931f-.69314718056f));
+    float4 wide=min(iv,10.f);
+    return select(exp(-ss*wide)*sum*(.5f*wide)/sinh(wide),narrow,iv>=10.f);
+}
+#endif
 inline float4 fiber_eval(thread const Lobe &l,float3 wi,float3 wo) {
     FiberTerms f=fiber_terms(l,wi);
     float phi=atan2(dot(f.b,wo),dot(f.a,wo));
     float z=clamp(dot(l.n,wo),-1.f,1.f), cc=f.cos_i*sqrt(1.f-z*z);
     float4 iv=1.f/f.variance;
+#ifdef NB_PROJECT_CAPTURE
+    float4 ct;
+    float4 st=longitudinal_angles(f,l.axis.z,ct);
+    float4 axial=chiang_longitudinal(iv,ct*sqrt(max(0.f,1.f-z*z)),st*z);
+#else
     float4 axial=fiber_i0e(iv*cc)*exp(min(0.f,cc-1.f-z*f.sin_i)*iv)*iv/(1.f-exp(-2.f*iv));
+#endif
     float3 delta=phi-f.azimuth;
     delta-=TAU_F*round(delta/TAU_F);
     float3 v=exp(-abs(delta)/f.s);
@@ -1222,7 +1252,17 @@ inline float3 fiber_sample(thread const Lobe &l,float3 wi,float4 u, thread uint 
     FiberTerms f=fiber_terms(l,wi);
     int i=u.x<f.prob.x ? 0 : (u.x<f.prob.x+f.prob.y ? 1 : (u.x<1.f-f.prob.w ? 2:3));
     label=i==0 ? L_GLOSSY:L_TRANSMIT;
+#ifdef NB_PROJECT_CAPTURE
+    float4 ct;
+    float4 st=longitudinal_angles(f,l.axis.z,ct);
+    f.cos_i=ct[i];f.sin_i=st[i];
+    float prefix=i==0?0.f:(i==1?f.prob.x:(i==2?f.prob.x+f.prob.y:1.f-f.prob.w));
+    u.w=u.z;u.z=u.y;
+    u.y=clamp((u.x-prefix)/max(1.e-20f,f.prob[i]),1.e-5f,1.f);
+    float v=i==0?l.alpha:f.variance[i];
+#else
     float v=f.variance[i];
+#endif
     float c=clamp(1.f+v*log(max(1.e-20f,mix(exp(-2.f/v),1.f,u.y))),-1.f,1.f);
     float z=clamp(-c*f.sin_i+sqrt(max(0.f,1.f-c*c))*cos(TAU_F*u.z)*f.cos_i,-1.f,1.f);
     float q=clamp(.5f+(u.w-.5f)/f.scale,1.e-7f,.9999999f);

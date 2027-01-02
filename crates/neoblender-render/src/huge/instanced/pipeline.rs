@@ -115,6 +115,7 @@ impl Generator<'_> {
         // that cannot afford a full shadow queue can still fit here.
         // The 4096-byte counter block allows 16 counters plus 13 x 64 bins.
         let surface_wave = !profile
+            && !features.portals
             && !shadows.scattering
             && within_budget
             && depth >= 4.0
@@ -125,7 +126,12 @@ impl Generator<'_> {
             && !(separate_channels && shadows.ray_dependent != 0);
         let deferred = deferred && !surface_wave;
         let wave = surface_wave
-            || (!profile && shadows.scattering && (1.0..=12.).contains(&depth) && depth.fract() == 0. && within_budget);
+            || (!profile
+                && !features.portals
+                && shadows.scattering
+                && (1.0..=12.).contains(&depth)
+                && depth.fract() == 0.
+                && within_budget);
 
         // The gather is independent of the continuation and shadow queues.
         // Harris fits a 3x3 stencil. For a Gaussian the UI width is
@@ -183,6 +189,13 @@ impl Generator<'_> {
         } else {
             debug
         };
+        // Portal depth travels with a serial path, never through the
+        // compact continuation record used by ordinary wavefront jobs.
+        let debug = if features.portals {
+            format!("{debug}#define NB_PORTALS 1\n")
+        } else {
+            debug
+        };
         let debug = if features.holdout {
             format!("{debug}#define NB_HOLDOUT 1\n")
         } else {
@@ -219,6 +232,17 @@ impl Generator<'_> {
                     .replace("// SHADOW_GRAPH", &shadows.source())
             )
     );
+        // Keep the polygon implementation out of ordinary project pipelines.
+        let source = if features.radial {
+            source.replace(
+                "// NB_RADIAL_LIBRARY",
+                include_str!("radial.metal")
+                    .replace("// NB_RADIAL_SHARED", include_str!("radial_tiling_shared.h"))
+                    .as_str(),
+            )
+        } else {
+            source
+        };
         let specialize = !profile && !layouts.bodies.is_empty() && (!shadows.scattering || !layouts.fallback);
         let source = if specialize {
             source.replace("// NB_COMPILED_GRAPH", &layouts.source())

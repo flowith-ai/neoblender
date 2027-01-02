@@ -95,6 +95,14 @@ class ProjectSurface(Surface):
             self.omit_bump = True
             self.issues.append(f"{error}: skipping bump derivatives to preserve surface color")
             result = self._material(mat)
+        if hasattr(self, "instance_sources"):
+            used = []
+            for i, op in enumerate(result["node_graph"]["ops"]):
+                if op[0] == "instance_value":
+                    name, node = self.instance_sources[op[1] // 8]
+                    op[1] %= 8
+                    used.append((i, name, node))
+            result["instance_fields"] = used
         result["input_nodes"] = self.sources
         output = mat.node_tree.get_output_node("CYCLES")
         surface = output.inputs[0]
@@ -236,6 +244,15 @@ class ProjectSurface(Surface):
             self.issues.append(f"{node.name}: skipping bump derivatives")
             normal = node.inputs["Normal"]
             return self.input(normal, shift) if normal.is_linked else self.coord("Normal", shift)
+        if not node.mute and node.type == "ShaderNodeRadialTiling":
+            field = ("Segment Coordinates", "Segment ID", "Segment Width", "Segment Rotation").index(out.identifier)
+            vector = node.inputs["Vector"]
+            position = self.input(vector, shift) if vector.is_linked else self.coord("Generated", shift)
+            return self.emit(
+                "radial_tiling",
+                [position, self.input(node.inputs["Sides"], shift), self.input(node.inputs["Roundness"], shift)],
+                field + 4 * int(node.normalize),
+            )
         if not node.mute and node.type == "CURVE_FLOAT":
             return self._visit(node, self._float_curve, node, shift)
         if not node.mute and node.type == "INPUT_SCENE_TIME":
@@ -263,18 +280,30 @@ class ProjectSurface(Surface):
         if not node.mute and node.type == "UVMAP" and node.uv_map and shift:
             require(not node.from_instancer, "instancer UV")
             return self._shifted_uv(node.uv_map, shift)
+        if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "INSTANCER":
+            require(bool(node.attribute_name), "empty instancer attribute")
+            if not hasattr(self, "instance_sources"):
+                self.instance_sources = []
+            pair = (node.attribute_name, node.name)
+            if pair not in self.instance_sources:
+                self.instance_sources.append(pair)
+            mode = enum(out.name, "Color Vector Fac Alpha Factor")
+            return self.emit("instance_value", mode=8 * self.instance_sources.index(pair) + mode)
         if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "OBJECT":
             return self.channel(
                 "object",
                 node.attribute_name,
                 enum(out.name, "Color Vector Fac Alpha Factor"),
             )
+        if not node.mute and node.type == "TEX_COORD" and out.name == "Camera":
+            return self._camera_transform(self.coord("Position", shift), "WORLD", "CAMERA", "POINT")
         if not node.mute and node.type == "TEX_COORD" and node.object and out.name == "Object":
             return self._visit(node, self._object_coordinates, node, shift)
         if (
             not node.mute
             and node.type == "VECT_TRANSFORM"
-            and {node.convert_from, node.convert_to} == {"CAMERA", "WORLD"}
+            and "CAMERA" in {node.convert_from, node.convert_to}
+            and node.convert_from != node.convert_to
         ):
             return self._visit(node, self._camera_space, node, shift)
         if (
@@ -365,18 +394,24 @@ class ProjectSurface(Surface):
         return self.emit("vector", [local, self.literal(inv.translation), self.zero, self.zero], 0)
 
     def _camera_space(self, node, shift):
+        return self._camera_transform(
+            self.input(node.inputs["Vector"], shift), node.convert_from, node.convert_to, node.vector_type
+        )
+
+    def _camera_transform(self, src, origin, dest, kind):
         from mathutils import Matrix
         from project_capture import render_camera
 
         # Blender camera space has +Z pointing into the scene.
         matrix = render_camera.matrix_world.normalized() @ Matrix.Diagonal((1, 1, -1, 1))
-        if node.convert_from == "WORLD":
+        mode = enum(kind, "POINT VECTOR NORMAL")
+        if origin == "OBJECT":
+            src = self.emit("object_transform", [src], mode)
+        if dest == "CAMERA":
             matrix = matrix.inverted_safe()
-        normal = node.vector_type == "NORMAL"
+        normal = kind == "NORMAL"
         if normal:
             matrix = matrix.to_3x3().inverted_safe().transposed()
-        # Blender 5.3 can put a disabled LightIndex before Vector.
-        src = self.input(node.inputs["Vector"], shift)
         result = self.emit(
             "combine",
             [
@@ -385,10 +420,10 @@ class ProjectSurface(Surface):
             ],
         )
         if normal:
-            return self.emit("vector", [result, self.zero, self.zero, self.zero], 12)
-        if node.vector_type == "POINT":
-            return self.emit("vector", [result, self.literal(matrix.translation), self.zero, self.zero], 0)
-        return result
+            result = self.emit("vector", [result, self.zero, self.zero, self.zero], 12)
+        if kind == "POINT":
+            result = self.emit("vector", [result, self.literal(matrix.translation), self.zero, self.zero], 0)
+        return self.emit("object_transform", [result], mode + 3) if dest == "OBJECT" else result
 
     def _rotation(self, node, shift):
         def get(key):
@@ -450,6 +485,21 @@ class ProjectSurface(Surface):
             self.issues.append(f"{error}: {message}")
 
     def _shader(self, n, weight, depth):
+        if n.type == "BSDF_RAY_PORTAL" and not n.mute:
+            import sys
+
+            require(sys.platform == "darwin", "Ray Portal needs the Metal integrator")
+            require(len(self.leaves) < 8, "excess portal branches")
+            args = [self.zero] * 28
+            position = n.inputs["Position"]
+            args[0] = weight
+            args[1] = self.input(n.inputs["Color"])
+            args[2] = self.input(position) if position.is_linked else self.coord("Position")
+            args[3] = self.input(n.inputs["Direction"])
+            args[7] = self.one
+            self.leaves.append([16, 0, args])
+            self.meta["node_transparent"] = True
+            return
         # Preserve the active branch of a partially connected mix. No
         # surface is added for an unconnected shader input.
         if n.type in ("ADD_SHADER", "MIX_SHADER") and not n.mute:

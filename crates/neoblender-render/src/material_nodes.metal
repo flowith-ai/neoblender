@@ -613,6 +613,9 @@ struct NodeRay {
     uint4 depth=0;
     float distance=0.f;
     uint transparent=0;
+#ifdef NB_PORTALS
+    uint portals=0;
+#endif
     float4 probe=float4(0,0,0,1);
 };
 struct NodePoint {
@@ -631,6 +634,9 @@ struct NodePoint {
 #endif
     device const float4 *channels;
     uint channelStride;
+#ifdef NB_PROJECT_CAPTURE
+    float owner;
+#endif
 #if NB_GENERATED_SHIFT
     float4 restStep;
 #endif
@@ -788,6 +794,8 @@ inline float node_gabor(float3 p, float frequency, float anis, float3 orientatio
     float norm=spatial?5.04537849f:6.f;
     return (mode&3u)==0u?.5f+.5f*z.y/norm:(mode&3u)==1u?.5f+atan2(z.y,z.x)/TAU_F:length(z)/norm;
 }
+
+// NB_RADIAL_LIBRARY
 
 // Project programs are validated before this mask is built. Retain the full
 // instruction set for every other consumer of the shared node library.
@@ -1185,6 +1193,9 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             float y=mode<8u?float((q.ray.flags>>mode)&1u):mode==8u?q.ray.distance:
                 mode==9u?float(depth.x):mode==10u?float(depth.y):mode==11u?float(depth.z):
                 mode==12u?float(q.ray.transparent):mode==13u?float(depth.w):0.f;
+#ifdef NB_PORTALS
+            if(mode==14u)y=float(q.ray.portals);
+#endif
             val=float3(y);
             break;
         }
@@ -1207,6 +1218,51 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             break;
         }
 #ifdef NB_PROJECT_CAPTURE
+#ifdef NB_RADIAL_TILING
+        case 56: {
+            uint field=mode & 3u;
+            float sides=max(b.x,2.f);
+            if(field==1u)val=float3(calculate_out_segment_id(sides,a.xy));
+            else{
+                float4 rad=calculate_out_variables(field==0u,field==2u,(mode&4u)!=0u,sides,saturate(c.x),a.xy);
+                val=field==0u?float3(rad.yx,0.f):float3(field==2u?rad.z:rad.w);
+            }
+            break;
+        }
+#endif
+#if NB_HAS_OP(57)
+        case 57: {
+            float3 x=a*b.x;
+            float warp=r[k.y].x,detail=clamp(c.x,0.f,15.f);
+            if(warp!=0.f)x+=warp*float3(snoise_3d(x+node_offset(0)),snoise_3d(x+node_offset(1)),snoise_3d(x+node_offset(2)));
+            // Each octave modulates the current product, including the
+            // fractional octave. Color channels offset before lacunarity.
+            for(uint axis=0;axis<(mode?3u:1u);++axis){
+                float3 p=axis?x+node_offset(float(axis+2u)):x;
+                float weight=1.f,result=1.f;
+                for(int octave=0;octave<=int(ceil(detail));++octave){
+                    result*=1.f+weight*saturate(detail+1.f-float(octave))*snoise_3d(p);
+                    weight*=max(d.x,0.f);
+                    p*=r[k.x].x;
+                }
+                if(axis)val[axis]=result;
+                else val=float3(result);
+            }
+            break;
+        }
+#endif
+#if NB_HAS_OP(55)
+        case 55: {
+            // Sorted by source placement, shared by all copies of this mesh.
+            uint lo=0,hi=len;
+            while(lo<hi){
+                uint mid=(lo+hi)/2;
+                if(rows[mid].x<q.owner)lo=mid+1;else hi=mid;
+            }
+            val=lo<len&&rows[lo].x==q.owner?rows[lo].yzw:float3(0);
+            break;
+        }
+#endif
 #ifdef NB_OBJECT_TRANSFORM
         case 54:
             // Points translate, vectors do not, normals use the inverse
@@ -1244,6 +1300,16 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             for(int channel=0;channel<((mode&2u)?3:1);++channel){
                 p=channel ? base+node_offset4(float(channel+3)) : base;
                 float sum=0.f,total=0.f,amp=1.f,detail=clamp(c.x,0.f,15.f);
+                if(mode&4u){
+                    float product=1.f;
+                    for(int j=0;j<=int(ceil(detail));++j){
+                        product*=1.f+amp*saturate(detail+1.f-float(j))*node_noise4(p);
+                        p*=r[k.x].x;
+                        amp*=max(d.x,0.f);
+                    }
+                    val[channel]=product;
+                    continue;
+                }
                 for(int j=0;j<=int(detail);++j){
                     sum+=amp*node_noise4(p);
                     total+=amp;
@@ -1582,6 +1648,9 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
         uint kind = uint(leaf[0].x);
         bool multi = leaf[0].y == 1.f;
         float3 w = float3(NODE_F(0) * saturate(NODE_F(7)));
+#ifdef NB_PORTALS
+        if (kind == 16u) continue;
+#endif
         if (kind == 6u || maxc(w) <= 0.f)
             continue;
 #ifdef NB_MIXED_PROFILES
@@ -1627,13 +1696,28 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
             radial=clamp(radial,.001f,1.f);
             float scale=.62665707f*(radial*(.265f+1.194f*radial)+5.372f*pow(radial,22.f));
             float primary=fiber_variance(max(.001f,beta*(1.f-saturate(NODE_F(6)))));
-            float4 params=float4(max(blur,scale),max(blur,primary),0.f,1.f);
+            float4 params=float4(max(blur,scale),max(blur,primary),NODE_F(10),1.f);
             float3 tangent=q.channelStride?q.t:q.fiberTangent;
             // The common fiber basis uses the opposite sign from ribbon v's
             // offset in the azimuthal scattering formula.
             float3 side=safe_normalize(cross(tangent,wi))*q.ribbonHeight;
+            float variance=fiber_variance(beta);
+#ifdef NB_PROJECT_CAPTURE
+            // Sampling is proportional to the closure weight, whereas the
+            // denoising feature represents the fiber's directional albedo.
+            float eta=max(1.0001f,ior);
+            float3 guide=w;
+            if(want){
+                float ct=sqrt(saturate(1.f-dot(wi,tangent)*dot(wi,tangent)));
+                float cg=sqrt(saturate(1.f-dot(side,side)));
+                guide*=exp(-abs(extinction)*fiber_scale(variance))+fresnel_dielectric(ct*cg,eta).x;
+            }
+            push_lobe(cl,Lobe{K_FIBER,max(blur,variance),eta,avg3(w),tangent,side,
+                              extinction*extinction,params,float2(0),w},guide,primary,want,aov);
+#else
             node_push(cl,aov,want,K_FIBER,tangent,extinction*extinction,w,
-                      max(blur,fiber_variance(beta)),max(1.0001f,ior),side,params,0.f,w);
+                      max(blur,variance),max(1.0001f,ior),side,params,0.f,w);
+#endif
             continue;
         }
         if(kind==14u){

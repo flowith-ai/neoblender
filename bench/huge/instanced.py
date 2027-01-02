@@ -542,9 +542,17 @@ def mesh_object(o, mesh):
             uv = None
         elif project and graph["uv_name"] and not uv:
             project.missing_channel(m, "uv", graph["uv_name"], None)
+        # A Normal Map or Tangent node can name a different UV set.
+        # Texture Coordinate.UV and an empty UV Map always read the
+        # render-active layer, even if a tangent source is absent.
+        tangent_uv = uv
+        if project and graph["uv_name"]:
+            uv = next((l for l in mesh.uv_layers if l.active_render), mesh.uv_layers.active)
+            if uv and not project.usable_uv(uv, len(cn), m):
+                uv = None
         if batch:
             tex = active_uv
-            if graph["uv_name"]:
+            if graph["uv_name"] and not project:
                 tex = batch.array(uv.data, "uv", 2) if uv else None
         elif uv:
             # Slots share the same loop array. Retain at most one UV map
@@ -576,17 +584,20 @@ def mesh_object(o, mesh):
                 sphere_tangents = spherical_tangents(p, cn, normals, slots)
             values = sphere_tangents[group_index]
             m["node_instance"][10][3] = 1.0
-        elif "MikkTSpace" in graph["needs"] and uv:
+        elif "MikkTSpace" in graph["needs"] and tangent_uv:
             index = len(materials) - 1
             m["node_attr"] = index
             m["node_instance"][10][3] = 1.0
             if req.get("staged") and not has_ngons(mesh):
                 # Keep Blender API work on this thread and inside this
                 # render callback. Retain no object-instance iterator data.
-                deferred_tangents.append((mesh, uv.name, idx.copy(), index))
+                deferred_tangents.append((mesh, tangent_uv.name, idx.copy(), index))
             else:
                 # Send n-gons first so worker-side Mikk overlaps the quads.
-                write_tangents(mesh, uv.name, idx, index, (p, cn, normals, tex))
+                tangent_tex = tex
+                if project and (not uv or tangent_uv.name != uv.name):
+                    tangent_tex = data(tangent_uv.data, "uv", 2)[idx]
+                write_tangents(mesh, tangent_uv.name, idx, index, (p, cn, normals, tangent_tex))
             values = None
         else:
             values = None
@@ -881,8 +892,8 @@ def modern_curves(o):
         project.strand_diagnostics(m, curves.name)
         if any(kind == 15 for kind, _, _ in m["node_graph"]["leaves"]):
             project.notes.add(
-                f"{o.name_full} / {m['name']} / Principled Hair BSDF: native strand scattering, "
-                "highlights and self-shadowing in dense fur may be brighter than Cycles"
+                f"{o.name_full} / {m['name']} / Principled Hair BSDF: Chiang scattering, "
+                "ribbon visibility and self-shadowing in dense fur may differ from Cycles"
             )
         mode = m["channels"]
         arrays = [values(name, m, kind) for kind, name in mode]
@@ -920,7 +931,7 @@ def modern_curves(o):
 
 
 @timed
-def place(ids, matrix, o, rnd):
+def place(ids, matrix, o, rnd, instance=None):
     if not ids:
         return
     # Own the matrix before the depsgraph iterator advances. Pack a whole
@@ -931,6 +942,10 @@ def place(ids, matrix, o, rnd):
         mask |= project.receivers.mask(o) << 6
     placement = stats["placements"] + len(records) + 1 if project else 0
     for i in ids:
+        if project and instance is not None:
+            material = materials[assets[i]["mat"]]
+            if material.get("instance_fields"):
+                project.instance_fields.bind(instance, placement, material, project.notes, project.strict)
         if project and i in project.domains:
             project.place_domain(i, stats["placements"] + len(records), o, matrix)
         records.append((cols, (i, mask, rnd, placement)))
@@ -1191,7 +1206,7 @@ class Export(bpy.types.RenderEngine):
                                 seen[key] = mesh_object(o, mesh) if mesh else []
                             finally:
                                 o.to_mesh_clear()
-                        place(seen[key], matrix, o, project.random_id(i))
+                        place(seen[key], matrix, o, project.random_id(i), i)
                     elif o.type == "MESH":
                         stats["mesh_records"] = stats.get("mesh_records", 0) + 1
                         key = (o.original.as_pointer(), o.data.as_pointer())
@@ -1202,12 +1217,13 @@ class Export(bpy.types.RenderEngine):
                             matrix,
                             o,
                             project.random_id(i) if project else (i.random_id & 0xFFFFFFFF) / 4294967296.0,
+                            i,
                         )
                     elif project and o.type == "CURVES":
                         key = (o.original.as_pointer(), o.data.as_pointer())
                         if key not in seen:
                             seen[key] = modern_curves(o)
-                        place(seen[key], matrix, o, project.random_id(i))
+                        place(seen[key], matrix, o, project.random_id(i), i)
                     elif o.type in ("VOLUME", "POINTCLOUD", "CURVES", "META"):
                         message = f"{o.name_full}: unsupported {o.type} geometry"
                         if not project or project.strict:

@@ -693,14 +693,21 @@ class Compiler:
             if t == "TEX_CHECKER":
                 return self.emit("checker", [uv, scale, get(1), get(2)], color)
             if t == "TEX_NOISE":
+                if self.project and n.noise_dimensions == "3D" and n.noise_type == "MULTIFRACTAL":
+                    return self.emit(
+                        "multifractal", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
+                                         get("Distortion")], color,
+                    )
                 if self.project and n.noise_dimensions == "3D" and n.noise_type == "RIDGED_MULTIFRACTAL":
                     return self.emit("ridged", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
                                                 get("Distortion"), get("Offset"), get("Gain")], color)
-                if self.project and n.noise_dimensions == "4D" and n.noise_type == "FBM":
+                if self.project and n.noise_dimensions == "4D" and (
+                    n.noise_type == "FBM" or (n.noise_type == "MULTIFRACTAL" and os.name != "nt")
+                ):
                     return self.emit(
                         "noise4_factor",
                         [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion"), get("W")],
-                        int(not n.normalize) + 2 * color,
+                        (4 if n.noise_type == "MULTIFRACTAL" else int(not n.normalize)) + 2 * color,
                     )
                 two = self.project and n.noise_dimensions == "2D"
                 require((two or n.noise_dimensions == "3D") and n.noise_type == "FBM",
@@ -830,7 +837,12 @@ class Compiler:
         if self.instanced and t == "BSDF_HAIR_PRINCIPLED":
             require(len(self.leaves) < 8 and self.lobes < 8, "excess hair lobes")
             require(n.model == "CHIANG" and n.parametrization == "COLOR", "unsupported hair model or pigment")
-            require(not n.inputs["Offset"].is_linked and n.inputs["Offset"].default_value == 0, "Chiang tilt")
+            tilt = n.inputs["Offset"]
+            tilted = tilt.is_linked or tilt.default_value != 0
+            if tilted:
+                import sys
+
+                require(self.project and sys.platform == "darwin", "Chiang tilt")
             require(not n.inputs["IOR"].is_linked and n.inputs["IOR"].default_value > 1, "Chiang fiber IOR")
             args = [self.zero] * 28
             args[0] = weight
@@ -840,6 +852,8 @@ class Compiler:
             args[7] = self.one
             socket = n.inputs["Random"]
             args[9] = self.input(socket) if socket.is_linked else self.emit("strand", mode=5)
+            if tilted:
+                args[10] = self.input(tilt)
             self.leaves.append([15, 0, args])
             self.lobes += 1
             return
