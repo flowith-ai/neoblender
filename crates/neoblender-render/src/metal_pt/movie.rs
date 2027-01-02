@@ -141,12 +141,32 @@ kernel void shadow_patch(device const uint4 *input [[buffer(0)]],
     face.e1.x = 0.01f;
     face.e2.y = 0.01f;
     float3 bary = float3(0.5f, 0.25f, 0.25f);
+    MatG m = {};
+    m.p1.w = float(input[i].y != 0u); // clearcoat
+    m.flags = input[i].y; // procedural bump
+    m.p1.x = float(input[i].z);
+    m.p1.z = float(input[i].w == 1u);
+    m.p2.y = float(input[i].w == 2u);
+    if (!smooth_dielectric_receiver(m)) {
+        output[i] = uint2(0);
+        return;
+    }
     float local_h = convex_shadow_height(tri, face, bary);
     face.v0.xyz = float3(1.e6f);
     output[i] = as_type<uint2>(float2(local_h, convex_shadow_height(tri, face, bary)));
 }
 "#;
-    let inputs = [0.2_f32, -0.2, 0., 1.].map(|s| [s.to_bits(), 0, 0, 0]);
+    let slope = 0.2_f32.to_bits();
+    let inputs = [
+        [slope, 0, 0, 0],
+        [slope, 1, 0, 0], // bare and painted with a bump
+        [(-0.2_f32).to_bits(), 0, 0, 0],
+        [0; 4],
+        [1.0_f32.to_bits(), 0, 0, 0],
+        [slope, 0, 1, 0],
+        [slope, 0, 0, 1],
+        [slope, 0, 0, 2], // metal, glass, alpha
+    ];
     let Some(out) = shader_probe("shadow_patch", kernel, &inputs) else {
         return;
     };
@@ -156,7 +176,8 @@ kernel void shadow_patch(device const uint4 *input [[buffer(0)]],
     let height = f32::from_bits(out[0][0]);
     let expected = 0.25 * 0.0075 * 0.2 / 1.04_f32.sqrt();
     assert!((height - expected).abs() < 1.0e-6_f32, "{height}");
-    assert_eq!(out[1..], [[0; 2]; 3]);
+    assert_eq!(out[0], out[1]);
+    assert_eq!(out[2..], [[0; 2]; 6]);
 }
 
 pub(super) fn strip_flags(samples: u32, has_transmission: bool) -> u32 {

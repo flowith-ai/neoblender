@@ -9078,6 +9078,13 @@ inline bool varying_normal(TriG tri){
     float3 d=abs(float3(tri.n1.xyz)-float3(tri.n0.xyz))+abs(float3(tri.n2.xyz)-float3(tri.n0.xyz));
     return maxc(d)>.001f;
 }
+
+// A clearcoat changes the lobe weights, not the opaque substrate. Use
+// the same geometric horizon for a painted receiver as for a bare one.
+inline bool smooth_dielectric_receiver(MatG m) {
+    return m.p2.y == 0.f && m.p1.z <= WEIGHT_CUTOFF && m.p1.x <= WEIGHT_CUTOFF;
+}
+
 // At grazing incidence a smooth convex patch can see a light behind
 // the triangle plane. Fit a local height from the three tangent planes.
 // Use the mesh normals before bump mapping. Reject flat faces, sharply
@@ -9617,8 +9624,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                     // Test the unperturbed surface as well: a bump on a flat
                     // face must never turn a back light into a front light.
                     if ((P.env_solid >> 7) && !backfacing && !overlay && !has_vol &&
-                        ls.emitter < P.n_lights && m.p2.y == 0.f &&
-                        m.p1.z <= WEIGHT_CUTOFF && m.p1.x <= WEIGHT_CUTOFF && m.p1.w <= WEIGHT_CUTOFF &&
+                        ls.emitter < P.n_lights && smooth_dielectric_receiver(m) &&
                         dot(ng, ls.dir) < 0.f && dot(nraw, ls.dir) > 0.f && dot(n, ls.dir) > 0.f) {
                         lift = convex_shadow_height(tri, c.triv[htri], float3(wgt, wh.yz));
                     }
