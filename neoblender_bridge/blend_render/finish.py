@@ -24,6 +24,12 @@ if info["denoising"]:
     pixels[..., :3] = np.memmap(clean, dtype="<f4", mode="r", shape=(h, w, 3))[::-1]
     if np.any(pixels[..., 3] < 1):
         pixels[pixels[..., 3] <= 0, :3] = 0
+# Cycles film exposure is a linear multiplier on Combined. Apply it once,
+# before compositing. The saved OCIO exposure (in stops) remains independent.
+# Neither operation changes the coverage of a premultiplied sample.
+gain = info["film_exposure"]
+if gain != 1:
+    pixels[..., :3] *= np.float32(gain)
 if not np.isfinite(pixels).all():
     raise ValueError("nonfinite native Combined film")
 # Read the saved view curves as well as the look, display, exposure and gamma.
@@ -33,6 +39,7 @@ scene = bpy.context.scene
 if job["frame"] is not None:
     scene.frame_set(info["frame"])
 settings = scene.render.image_settings
+settings.media_type = "IMAGE"
 settings.file_format = "PNG"
 settings.color_mode = "RGBA"
 settings.color_depth = "8"

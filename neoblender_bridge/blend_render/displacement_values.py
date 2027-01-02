@@ -64,7 +64,69 @@ def noise(points, scale, detail, roughness, lacunarity, distortion, normalize):
     return result
 
 
+def jitter(cell):
+    # The VM uses PCG3D with a signed shift for negative lattice coordinates.
+    lanes = cell.astype(np.uint32) * np.uint32(1664525) + np.uint32(1013904223)
+    x, y, z = lanes.T
+    for step in range(2):
+        x += y * z
+        y += z * x
+        z += x * y
+        if step == 0:
+            lanes ^= (lanes.view(np.int32) >> 16).view(np.uint32)
+    return (lanes & 0x7FFFFFFF).astype(np.float32) / np.float32(2147483647)
+
+
+def cells(points, scale, randomness):
+    result = np.empty((len(points), 1), np.float32)
+    for start in range(0, len(points), 65536):
+        p = np.asarray(points[start : start + 65536], np.float32) * np.float32(scale)
+        base = np.floor(p).astype(np.int32)
+        delta = p - base.astype(np.float32)
+        distance = np.full(len(p), np.inf, np.float32)
+        for i in range(27):
+            offset = np.array([i % 3 - 1, i // 3 % 3 - 1, i // 9 - 1], np.int32)
+            v = delta - offset.astype(np.float32) - jitter(base + offset) * np.float32(randomness)
+            np.minimum(distance, np.einsum("ij,ij->i", v, v), out=distance)
+        result[start : start + len(p), 0] = np.sqrt(distance)
+    return result
+
+
 def texture(node, output, get, generated):
+    if node.type == "VECT_MATH" and node.operation in {"ADD", "SUBTRACT", "MULTIPLY"}:
+        return {"ADD": np.add, "SUBTRACT": np.subtract, "MULTIPLY": np.multiply}[node.operation](
+            get(0), get(1)
+        )
+    if node.type == "MAP_RANGE" and node.data_type == "FLOAT":
+        value, lo, hi, a, b = (get(i) for i in range(5))
+        width = hi - lo
+        t = np.divide(value - lo, width, out=np.zeros_like(value, dtype=float), where=width != 0)
+        method = node.interpolation_type
+        if method == "STEPPED":
+            steps = get(5)
+            t = np.divide(np.floor(t * (steps + 1)), steps, out=np.zeros_like(t), where=steps > 0)
+        elif method in {"SMOOTHSTEP", "SMOOTHERSTEP"}:
+            t = t.clip(0, 1)
+            t = t**2 * (3 - 2 * t) if method == "SMOOTHSTEP" else t**3 * (10 - 15 * t + 6 * t**2)
+        else:
+            require(method == "LINEAR", f"{node.name}: unsupported range {method}")
+        result = np.where(width == 0, 0, a + (b - a) * t)
+        if node.clamp and method in {"LINEAR", "STEPPED"}:
+            result = np.clip(result, np.minimum(a, b), np.maximum(a, b))
+        return result
+    if node.type == "TEX_VORONOI":
+        require(
+            node.feature == "F1"
+            and node.voronoi_dimensions == "3D"
+            and node.distance == "EUCLIDEAN"
+            and output.name == "Distance"
+            and not node.normalize
+            and not any(node.inputs[k].is_linked for k in ("Scale", "Detail", "Randomness"))
+            and node.inputs["Detail"].default_value == 0,
+            f"{node.name}: expected unnormalized 3D Euclidean F1 displacement with constant controls",
+        )
+        points = get("Vector") if node.inputs["Vector"].is_linked else generated
+        return cells(points, node.inputs["Scale"].default_value, node.inputs["Randomness"].default_value)
     if node.type == "TEX_NOISE":
         keys = ["Scale", "Detail", "Roughness", "Lacunarity", "Distortion"]
         require(
@@ -76,6 +138,24 @@ def texture(node, output, get, generated):
         )
         points = get("Vector") if node.inputs["Vector"].is_linked else generated
         return noise(points, *(node.inputs[k].default_value for k in keys), node.normalize)
+    if node.type == "CURVE_RGB":
+        mapping = node.mapping
+        mapping.initialize()
+        require(mapping.tone == "STANDARD", f"{node.name}: filmlike displacement curves")
+        factor, color = get(0), get(1)
+        black = np.asarray(mapping.black_level)
+        x = (color - black) / np.maximum(1e-5, np.asarray(mapping.white_level) - black)
+        # Evaluate each distinct value once. Height inputs are often
+        # grayscale but can traverse different channel curves.
+        result = np.empty_like(x)
+        for i in range(3):
+            values, index = np.unique(x[:, i], return_inverse=True)
+            table = [
+                mapping.evaluate(mapping.curves[i], mapping.evaluate(mapping.curves[3], float(v)))
+                for v in values
+            ]
+            result[:, i] = np.asarray(table)[index]
+        return color + factor * (result - color)
     if node.type == "VALTORGB":
         t = get(0)[:, 0].clip(0.0, 1.0)
         values, inverse = np.unique(t, return_inverse=True)

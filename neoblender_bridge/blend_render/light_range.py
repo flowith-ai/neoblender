@@ -13,6 +13,20 @@ def lamp_flags(mask, cycles):
     return mask | (int(not cycles.use_multiple_importance_sampling) << 6) | (limit << 7)
 
 
+def area_spread(angle):
+    """Tangent cutoff and inverse cosine integral of the grid transmission."""
+    if angle >= math.pi:
+        return (0.0, 0.0, 0.0)
+    if angle <= 0:
+        return (0.0, 0.0, -1.0)
+    half = 0.5 * angle
+    cutoff = math.tan(half)
+    # Integral of (tan(half)-tan(theta)) * cos(theta) over the cone is
+    # pi * (tan(half)-half). Avoid cancellation for a very narrow cone.
+    integral = cutoff - half if half >= 1e-3 else half**3 * (1 / 3 + 2 / 15 * half**2)
+    return cutoff, 1 / integral, -1.0
+
+
 def _label(node):
     return f"{getattr(node, 'name', node.type)} ({node.type})"
 

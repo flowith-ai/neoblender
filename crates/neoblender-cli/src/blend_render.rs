@@ -109,15 +109,20 @@ mod metal {
         "bench/huge/bridge/displacement.py",
         "bench/integrated/compat/compat_math.py",
         "neoblender_bridge/blend_render/project_capture.py",
+        "neoblender_bridge/blend_render/preflight.py",
+        "neoblender_bridge/blend_render/light_links.py",
+        "neoblender_bridge/blend_render/shutter.py",
         "neoblender_bridge/blend_render/finish.py",
         "neoblender_bridge/blend_render/compositor.py",
         "neoblender_bridge/blend_render/displacement_values.py",
         "neoblender_bridge/blend_render/surfaces.py",
         "neoblender_bridge/blend_render/generated_coords.py",
         "neoblender_bridge/blend_render/light_range.py",
+        "neoblender_bridge/blend_render/lamp_texture.py",
         "neoblender_bridge/blend_render/world.py",
         "neoblender_bridge/blend_render/directional_world.py",
         "neoblender_bridge/blend_render/hosek.py",
+        "neoblender_bridge/blend_render/atmosphere.py",
         "neoblender_bridge/blend_render/hosek_xyz.csv",
     ];
 
@@ -197,12 +202,23 @@ mod metal {
         }
     }
 
-    pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+    // A shutter sample owns exactly one temporary snapshot. Drop it
+    // before asking Blender for the next one, even on early return.
+    fn capture(output: &Path, job: &mut Value, motion: &mut Option<String>) -> Result<(Scratch, Value), String> {
         let scratch = Scratch::new(output).map_err(|e| format!("cannot prepare output {}: {e}", output.display()))?;
         job["out"] = json!(scratch.0);
-        scratch.blender("instanced.py", &job)?;
+        if let Err(error) = scratch.blender("instanced.py", job) {
+            if let Ok(camera) = fs::read_to_string(scratch.0.join("shutter-camera")) {
+                *motion = Some(camera);
+            }
+            return Err(error);
+        }
         let bytes = fs::read(scratch.0.join("summary.json")).map_err(|e| format!("missing project summary: {e}"))?;
-        let mut details: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let details = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        Ok((scratch, details))
+    }
+
+    fn record(details: &mut Value, report: &Value, all: &mut Vec<String>) -> Result<(), String> {
         let mut warnings = details
             .as_object_mut()
             .and_then(|d| d.remove("notes"))
@@ -213,14 +229,6 @@ mod metal {
             .unwrap()
             .remove("surface_labels")
             .unwrap_or(Value::Null);
-        let samples = job["samples"].as_u64().unwrap() as u32;
-        let seed = job["seed"].as_u64().unwrap() as u32;
-        let report = neoblender_render::huge::instanced::render(&scratch.0, samples, seed, 1, "combined")
-            .map_err(|e| format!("NeoBlender Metal render failed: {e}"))?;
-        details["shared_filter"] = report["shared_filter"].clone();
-        if details["denoising"] == true {
-            details["denoiser"] = report["denoiser"].clone();
-        }
         if let Some(contacts) = report["surface_contacts"].as_array() {
             for pair in contacts {
                 let label = |i: usize| {
@@ -236,6 +244,82 @@ mod metal {
                 ));
             }
         }
+        all.extend(warnings);
+        Ok(())
+    }
+
+    fn trace(
+        output: &Path,
+        job: &mut Value,
+        motion: &mut Option<String>,
+    ) -> Result<(Scratch, Value, Vec<String>), String> {
+        use neoblender_render::huge::instanced;
+        let (mut scratch, mut details) = capture(output, job, motion)?;
+        let samples = job["samples"].as_u64().unwrap() as u32;
+        let seed = job["seed"].as_u64().unwrap() as u32;
+        let mut warnings = Vec::new();
+        let native_error = |e: String| format!("NeoBlender Metal render failed: {e}");
+        if let Some(steps) = details["shutter"].as_array().cloned() {
+            *motion = details["camera"].as_str().map(str::to_owned);
+            let mut film = instanced::Exposure::default();
+            for (i, step) in steps.iter().enumerate() {
+                if i != 0 {
+                    drop(scratch);
+                    job["shutter_index"] = json!(i);
+                    let next;
+                    (scratch, next) = capture(output, job, motion)?;
+                    for field in [
+                        "shutter",
+                        "camera",
+                        "width",
+                        "height",
+                        "view_layer",
+                        "denoising",
+                        "compositing",
+                    ] {
+                        if next[field] != details[field] {
+                            return Err(format!("{field} changed inside shutter"));
+                        }
+                    }
+                    details = next;
+                }
+                let n = step["samples"].as_u64().ok_or("invalid shutter plan")? as u32;
+                let stream = seed.wrapping_add((i as u32).wrapping_mul(0x9e37_79b9));
+                let report = film.sample(&scratch.0, n, stream).map_err(native_error)?;
+                record(&mut details, &report, &mut warnings)?;
+                details["shared_filter"] = report["shared_filter"].clone();
+            }
+            if let Some(denoiser) = film.finish(&scratch.0, samples).map_err(native_error)? {
+                details["denoiser"] = json!(denoiser);
+            }
+        } else {
+            let report = instanced::render(&scratch.0, samples, seed, 1, "combined").map_err(native_error)?;
+            record(&mut details, &report, &mut warnings)?;
+            details["shared_filter"] = report["shared_filter"].clone();
+            if details["denoising"] == true {
+                details["denoiser"] = report["denoiser"].clone();
+            }
+        }
+        warnings.sort();
+        warnings.dedup();
+        Ok((scratch, details, warnings))
+    }
+
+    pub(super) fn render(output: &Path, mut job: Value) -> Result<(), String> {
+        let mut motion = None;
+        let (scratch, mut details, warnings) = match trace(output, &mut job, &mut motion) {
+            Ok(result) => result,
+            Err(error) => {
+                let Some(camera) = motion else { return Err(error) };
+                // Never publish a partial exposure. A discontinuity or an
+                // unsupported animated node may still have a valid still.
+                job["still"] = json!(true);
+                job["shutter_index"] = json!(0);
+                let (scratch, details, mut warnings) = trace(output, &mut job, &mut None)?;
+                warnings.push(format!("{camera} / Motion Blur: {error}, rendered without motion blur"));
+                (scratch, details, warnings)
+            }
+        };
         if crate::json_mode() {
             crate::report_field("warnings", json!(warnings));
         } else {
@@ -248,8 +332,8 @@ mod metal {
         // concurrent writer, an existing symlink, or the input via an alias.
         fs::hard_link(scratch.0.join("result.png"), output)
             .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
-        details["samples"] = json!(samples);
-        details["seed"] = json!(seed);
+        details["samples"] = job["samples"].clone();
+        details["seed"] = job["seed"].clone();
         details["engine"] = json!("neoblender-metal");
         crate::artifact(output, "png", details);
         if !crate::json_mode() {

@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn all_live_leaf_inputs_and_zero_survive_reuse() {
-        for n in [12, 44, 45, 384] {
+        for n in [12, 44, 45, 384, 1024] {
             let mut p = chain(n);
             let old = p.rows.clone();
             let count = compact(&mut p);

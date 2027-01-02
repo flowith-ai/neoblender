@@ -100,7 +100,43 @@ def orient(rgb, angle, gain, limit):
     return pixels
 
 
-def radiance(world, folder, camera=None, notes=None):
+def _directional(root):
+    if root.type != "BACKGROUND":
+        return True
+    texture = source(root.inputs[0])
+    return root.inputs[1].is_linked or (
+        texture is not None and texture.type not in {"BLACKBODY", "RGB", "TEX_ENVIRONMENT", "COMBINE_COLOR"}
+    )
+
+
+def empty_medium(socket):
+    if not socket.is_linked:
+        return True
+    node = source(socket)
+    if not node or node.mute or node.type not in {"VOLUME_SCATTER", "VOLUME_ABSORPTION"}:
+        return False
+    density = node.inputs["Density"]
+    return not density.is_linked and density.default_value <= 0
+
+
+def preflight(world):
+    """Reject unsupported active World links before building the render depsgraph."""
+    if not world.node_tree:
+        return
+    output = world.node_tree.get_output_node("CYCLES")
+    require(output, "missing World Output")
+    require(
+        empty_medium(output.inputs[1]),
+        f"{output.name}.Volume: unsupported world medium {getattr(source(output.inputs[1]), 'name', '')}",
+    )
+    root = source(output.inputs[0])
+    if root and _directional(root):
+        from directional_world import WorldGraph
+
+        WorldGraph(None).validate(output.inputs[0])
+
+
+def radiance(world, folder, camera=None, notes=None, metadata=None, ortho=False):
     if not world:
         return [0.0, 0.0, 0.0], None
     if not world.node_tree:
@@ -108,22 +144,22 @@ def radiance(world, folder, camera=None, notes=None):
     output = world.node_tree.get_output_node("CYCLES")
     require(output, "missing World Output")
     require(
-        not output.inputs[1].is_linked,
+        empty_medium(output.inputs[1]),
         f"{output.name}.Volume: unsupported world medium {getattr(source(output.inputs[1]), 'name', '')}",
     )
     if not output.inputs[0].is_linked:
         return [0.0, 0.0, 0.0], None
     root = source(output.inputs[0])
-    if root.type == "MIX_SHADER" or (
-        root.type == "BACKGROUND" and getattr(source(root.inputs[0]), "type", None) in {"MIX", "VALTORGB", "TEX_SKY"}
-    ):
+    if _directional(root):
         from directional_world import WorldGraph
 
-        graph = WorldGraph(camera)
-        result = graph.export(output.inputs[0], folder)
+        graph = WorldGraph(camera, ortho)
+        result = graph.export(output.inputs[0], folder, metadata)
         if notes is not None:
             for node in graph.textures:
-                notes.add(f"World / {world.name_full} / {node}: sampled to a 2048 x 1024 radiance map")
+                notes.add(f"World / {world.name_full} / {node}: resampled world radiance (up to 2048 x 1024)")
+            for issue in graph.issues:
+                notes.add(f"World / {world.name_full} / {issue}")
         return result
     bg = _link(output.inputs[0], "BACKGROUND")
     require(

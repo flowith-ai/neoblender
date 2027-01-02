@@ -98,6 +98,18 @@ class ProjectSurface(Surface):
                 self.issues[i] = f"{label} > {self.issues[i]}"
         return result
 
+    def input(self, socket, shift=0):
+        if socket.is_linked and socket.links[0].from_node.type == "SHADERTORGB":
+            # The EEVEE-only source is absent in Cycles. Different consumers
+            # of one output can have different defaults, even two ramps.
+            node = socket.links[0].from_node
+            require(hasattr(socket, "default_value"), f"{node.name}: missing Cycles input default")
+            self.issues.append(
+                f"{node.name} (Shader to RGB): EEVEE only, using {socket.node.name}.{socket.name} default as in Cycles"
+            )
+            return self.literal(socket.default_value)
+        return super().input(socket, shift)
+
     def output(self, out, shift):
         node = out.node
         if not node.mute:
@@ -170,15 +182,55 @@ class ProjectSurface(Surface):
                 if n.type == "MIX_SHADER":
                     weight = self.emit("weight", [weight, self.input(n.inputs[0])], k)
                 return self.shader_link(sockets[k], weight, depth + 1)
+            if n.type == "MIX_SHADER" and not depth and all(s.is_linked for s in sockets):
+                first, second = (s.links[0].from_node for s in sockets)
+                if {first.type, second.type} == {"PRINCIPLED_VOLUME", "VOLUME_ABSORPTION"}:
+                    return self._mix_medium(n, first, second, weight)
             if n.type == "ADD_SHADER" and not depth and all(s.is_linked for s in sockets):
                 parts = {s.links[0].from_node.type: s.links[0].from_node for s in sockets}
                 if set(parts) == {"VOLUME_SCATTER", "VOLUME_ABSORPTION"}:
                     return self._medium(parts["VOLUME_SCATTER"], parts["VOLUME_ABSORPTION"], weight)
+                if set(parts) == {"ADD_SHADER", "EMISSION"} and not parts["ADD_SHADER"].mute:
+                    pair = {
+                        s.links[0].from_node.type: s.links[0].from_node
+                        for s in parts["ADD_SHADER"].inputs
+                        if s.is_linked
+                    }
+                    if set(pair) == {"VOLUME_SCATTER", "VOLUME_ABSORPTION"}:
+                        self._medium(pair["VOLUME_SCATTER"], pair["VOLUME_ABSORPTION"], weight)
+                        emitter = parts["EMISSION"]
+                        require(not emitter.mute, f"{emitter.name}: muted volume emission")
+                        self.leaves[-1][2][23:25] = [self.input(emitter.inputs[i]) for i in (0, 1)]
+                        self.meta["integrate_emission"] = True
+                        return
+        if n.type == "SUBSURFACE_SCATTERING" and not n.mute and n.falloff.startswith("RANDOM_WALK"):
+            require(len(self.leaves) < 8 and self.lobes < 8, "excess scattering lobes")
+            args = [self.zero] * 28
+            args[0], args[1], args[7] = weight, self.input(n.inputs["Color"]), self.one
+            if n.inputs["Normal"].is_linked:
+                args[2] = self.input(n.inputs["Normal"])
+            args[4] = self.input(n.inputs["IOR"])
+            mode = 1 if n.falloff == "RANDOM_WALK_LEGACY" else 2
+            args[26] = self.emit(
+                "scatter", [self.input(n.inputs["Radius"]), self.input(n.inputs["Scale"]), self.one]
+            )
+            args[27] = self.emit("combine", [self.literal(mode), self.input(n.inputs["Anisotropy"]), args[4]])
+            self.leaves.append([1, 0, args])
+            self.lobes += 1
+            self.meta.update(subsurface_weight=1.0, refract_entry=True)
+            self.issues.append("standalone random walk uses the native diffusion entry model")
+            return
         if n.type == "BSDF_HAIR" and not n.mute:
             self.issues.append(
                 "legacy Hair BSDF on curves: reflection/transmission can leave backlit strands too dark"
             )
         if n.type == "BSDF_PRINCIPLED" and not n.mute:
+            sss = n.inputs["Subsurface Weight"]
+            if depth and (sss.is_linked or sss.default_value > 0):
+                self.issues.append(
+                    "mixed subsurface profiles share a sampled continuation, "
+                    "scattering near overlapping surfaces can differ"
+                )
             transmission = n.inputs["Transmission Weight"]
             normal = n.inputs["Normal"]
             if normal.is_linked and (transmission.is_linked or transmission.default_value > 0):
@@ -200,6 +252,40 @@ class ProjectSurface(Surface):
                 )
             n = SimpleNamespace(type=n.type, inputs=n.inputs, distribution="GGX", mute=n.mute)
         return super().shader(n, weight, depth)
+
+    def _mix_medium(self, mix, first, second, weight):
+        # One phase function plus an absorbing component. Combine their
+        # physical coefficients, not the displayed colors.
+        require(not first.mute and not second.mute, "muted volume branch")
+        absorb, volume = (first, second) if first.type == "VOLUME_ABSORPTION" else (second, first)
+        factor = self.input(mix.inputs[0])
+        a = self.emit("weight", [weight, factor], int(absorb == second))
+        v = self.emit("weight", [weight, factor], int(volume == second))
+        super().shader(volume, self.one, 0)
+        args = self.leaves[-1][2]
+
+        def op(code, x, y):
+            return self.emit("vector", [x, y, self.zero, self.zero], code)
+
+        require(
+            args[5] == self.zero
+            or (
+                not volume.inputs["Absorption Color"].is_linked
+                and not any(volume.inputs["Absorption Color"].default_value[:3])
+            ),
+            f"{volume.name}: colored absorption inside mixed Principled Volume",
+        )
+        da = op(2, a, self.input(absorb.inputs["Density"]))
+        dv = op(2, v, args[3])
+        scattering = op(2, args[1], dv)
+        absorption = op(2, op(1, self.one, self.input(absorb.inputs["Color"])), da)
+        absorption = op(0, absorption, op(1, dv, scattering))
+        density = op(0, da, dv)
+        args[1] = op(3, scattering, density)
+        args[3] = density
+        root = op(15, self.zero, op(1, self.one, op(3, absorption, op(1, density, scattering))))
+        args[5] = op(2, root, root)
+        args[24] = op(2, v, args[24])
 
     def _medium(self, scatter, absorb, weight):
         # Reuse the coefficient conversion from the integrated adapter.
