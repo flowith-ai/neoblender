@@ -23,7 +23,9 @@ To reserve memory for another app, set `NB_METAL_STILL_BUDGET_MIB` before starti
 
 Use the same device, samples, camera, look and exposure for region edits. The renderer traces just the requested window and a margin. For a recorded frame it reuses the frame meter and runs OIDN at the original dimensions to match convolution tiles. Pixels outside the rectangle are copied unchanged. Render a new full frame after switching filters.
 
-For native stills with a clearcoat layer and no partial alpha coverage, CPU tracing, Metal tracing and a low-memory fallback use the same directional coating convention. It applies to the entire film, including reflections, region edits and LightMix. Compared with earlier CPU renders, brightness can change even where a secondary ray hits the coating. Re-render an older full frame before patching it. The optional renderer core, reference transport, WebAssembly and animation retain their existing conventions.
+Native CPU and Metal renders use the same directional shading for clearcoat in still images and path-traced movies. This applies to scenes with a clearcoat layer and no partial alpha coverage. Secondary reflections, region edits, LightMix, motion blur samples and frames rendered under memory pressure follow the same rule. The optional renderer core, reference transport and WebAssembly keep their existing conventions.
+
+Re-render the entire shot before combining frames with older footage. Even a coating visible only in reflections can change brightness. For a same-frame check, match the pose, camera, exposure and sample count, set the shutter width to zero and disable denoising on both renders. With default settings, video and stills can use different denoisers and sampling sequences. MP4 encoding can also change pixel values.
 
 The previous sampling and denoising path remains available with `NB_METAL_QUALITY=0`. Set it before launching a CLI, Studio or MCP process. Unsupported sizes, insufficient memory headroom, missing OIDN support, explicit denoiser settings, the optional render core and reference transport keep their existing paths.
 
