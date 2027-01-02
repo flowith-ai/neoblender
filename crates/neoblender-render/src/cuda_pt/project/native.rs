@@ -587,7 +587,11 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     let bytes = buffers.map(<[u8]>::len);
     let mut film = vec![[0_f32; 4]; w * h * (planes + 2 * guides) as usize];
     let mut error = [0; 4096];
-    let mut seconds = [0_f64; 3];
+    // Compile, acceleration, synchronized trace, device events, time to
+    // first launch, input transfers and film readback. Setup includes this
+    // Rust reader as well as the native pipeline and acceleration work.
+    let mut seconds = [0_f64; 7];
+    seconds[4] = start.elapsed().as_secs_f64();
     let ptx = include_bytes!(concat!(env!("OUT_DIR"), "/nb_project.ptx"));
     // SAFETY: fixed-width POD ABI, spans checked above. nbc_project waits for
     // all copies and launches before returning, including on error.
@@ -637,10 +641,14 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     }
     Ok(
         json!({"warnings":notes,"denoiser":if spec.project_denoise{"oidn_guided"}else{"none"},"shared_filter":false,
+            "pipeline_ready_ms":seconds[0]*1000., "bvh_ready_ms":seconds[1]*1000.,
+            "load_ms":seconds[4]*1000., "trace_ms":[seconds[3]*1000.], "ms":[seconds[2]*1000.],
         "optix":{"device":device,"geometry_structures":meshes.len(),"instances":placements.len(),
             "unique_triangles":corners.len()/3,"curve_points":points.len(),"mesh_lights":emitters.len(),
             "input_bytes":bytes.iter().sum::<usize>(),
-            "seconds":{"compile":seconds[0],"acceleration":seconds[1],"trace":seconds[2],"native":start.elapsed().as_secs_f64()}}}),
+            "seconds":{"compile":seconds[0],"acceleration":seconds[1],"trace":seconds[2],
+                "gpu":seconds[3],"setup":seconds[4],"upload":seconds[5],"readback":seconds[6],
+                "native":start.elapsed().as_secs_f64()}}}),
     )
 }
 
