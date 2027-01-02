@@ -16,6 +16,7 @@ struct Asset {
 }
 #[derive(Deserialize)]
 struct Spec {
+    border: Option<[u32; 4]>,
     width: u32,
     height: u32,
     camera: [Row; 10],
@@ -67,6 +68,22 @@ struct Emitter {
     area: f32,
 }
 
+fn film_window(width: u32, height: u32, border: Option<[u32; 4]>) -> Result<[u32; 4], String> {
+    let window @ [left, top, w, h] = border.unwrap_or([0, 0, width, height]);
+    if !(1..=65536).contains(&width)
+        || !(1..=65536).contains(&height)
+        || left >= width
+        || top >= height
+        || w == 0
+        || h == 0
+        || w > width - left
+        || h > height - top
+    {
+        return Err("invalid OptiX film window".into());
+    }
+    Ok(window)
+}
+
 #[repr(C)]
 struct Info {
     camera: [Row; 10],
@@ -86,8 +103,13 @@ struct Info {
     mattes: u32,
     normal: u32,
     guides: u32,
+    // Local film, full sensor. The window origin is measured from top left.
+    left: u32,
+    top: u32,
+    full_width: u32,
+    full_height: u32,
 }
-const _: () = assert!(std::mem::size_of::<Info>() == 240);
+const _: () = assert!(std::mem::size_of::<Info>() == 256);
 const _: () = assert!(std::mem::size_of::<Mesh>() == 32);
 
 unsafe extern "C" {
@@ -390,7 +412,8 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     let start = std::time::Instant::now();
     let file = fs::File::open(dir.join("native.json")).map_err(|e| e.to_string())?;
     let spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
-    let (w, h) = (spec.width as usize, spec.height as usize);
+    let [left, top, width, height] = film_window(spec.width, spec.height, spec.border)?;
+    let (w, h) = (width as usize, height as usize);
     if !cfg!(target_endian = "little")
         || !(1..=10_000_000).contains(&(w * h))
         || w > 65536
@@ -525,8 +548,12 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     let guides = u32::from(spec.project_guides || spec.project_denoise);
     let info = Info {
         camera: spec.camera,
-        width: spec.width,
-        height: spec.height,
+        width,
+        height,
+        left,
+        top,
+        full_width: spec.width,
+        full_height: spec.height,
         samples,
         seed,
         world: size,
