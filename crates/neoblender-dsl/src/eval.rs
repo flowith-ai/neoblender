@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
+mod choreography;
 mod editor;
 pub use editor::EditorSession;
 mod generation;
@@ -2997,6 +2998,10 @@ impl SceneSession {
             }
 
             // === Animation Verbs ===
+            "rail_points" => choreography::rail_points(a, raw_args.len()),
+            "grid" | "stagger" | "dominoes" | "roll_path" | "follow_cam" | "rail_cam" | "rack_focus" | "dolly_zoom" => {
+                self.choreograph(name, a, raw_args.len())
+            }
             "anim" => self.animate_object(&a, raw_args.len()),
             "anim_cam" => self.animate_camera(&a, raw_args.len()),
             "turntable" => {
@@ -3489,6 +3494,15 @@ impl SceneSession {
                     "look",
                     "cam",
                     "anim",
+                    "grid",
+                    "stagger",
+                    "dominoes",
+                    "rail_points",
+                    "roll_path",
+                    "follow_cam",
+                    "rail_cam",
+                    "rack_focus",
+                    "dolly_zoom",
                     "anim_cam",
                     "turntable",
                     "orbit_cam",
