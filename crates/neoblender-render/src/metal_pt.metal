@@ -2690,6 +2690,53 @@ inline float3 clip_primary(constant Params &P, float3 o, float3 d) {
 }
 struct LightSample { float reference_ratio; float3 dir; float dist; float3 le; float pdf; bool mis; bool unshadowed; uint group; uint emitter; uint hidden; };
 
+// A clearcoat changes the lobe weights, not the opaque substrate. Use
+// the same geometric horizon for a painted receiver as for a bare one.
+inline bool smooth_dielectric_receiver(MatG m) {
+    return m.p2.y == 0.f && m.p1.z <= WEIGHT_CUTOFF && m.p1.x <= WEIGHT_CUTOFF;
+}
+
+// At grazing incidence a smooth convex patch can see a light behind
+// the triangle plane. Fit a local height from the three tangent planes.
+// Use the mesh normals before bump mapping. Reject flat faces, sharply
+// tilted normals and points above a vertex tangent plane. Edge differences
+// avoid subtracting large translated positions.
+inline float convex_shadow_height(TriG tri, TriV vertices, float3 bary) {
+    float3 a = float3(tri.n0.xyz), b = float3(tri.n1.xyz), c = float3(tri.n2.xyz);
+    float3 ng = tri.gn.xyz;
+    if (all(a == b) && all(a == c)) return 0.f;
+    if (min(dot(a, ng), min(dot(b, ng), dot(c, ng))) < 0.9f) return 0.f;
+    float3 dp = bary.y * vertices.e1.xyz + bary.z * vertices.e2.xyz;
+    float3 h = float3(dot(-dp, a), dot(vertices.e1.xyz - dp, b), dot(vertices.e2.xyz - dp, c));
+    if (any(h < 0.f)) return 0.f;
+    return 0.5f * dot(bary, h);
+}
+
+// Only direct analytic lighting can see the convex wedge below the face.
+// A perturbed normal alone must not admit a back light. Keep contacts,
+// overlays and transmissive materials on their original surface. Defer the
+// vertex fetch until both the unperturbed and shaded sides agree.
+inline float receiver_lift(thread const Ctx &c, TriG tri, uint index, float3 bary,
+                           MatG m, bool back, float3 raw, float3 n, float side, thread const LightSample &ls) {
+    if (side < 0.f && dot(n, ls.dir) > 0.f && !back && tri.gn.w == 0.f &&
+        ls.emitter < c.P->n_lights && smooth_dielectric_receiver(m) && dot(raw, ls.dir) > 0.f) {
+        return convex_shadow_height(tri, c.triv[index], bary);
+    }
+    return 0.f;
+}
+
+// Lift the visibility segment only. The BSDF, medium attenuation, and
+// sampling density still refer to the actual hit and original light draw.
+inline float3 lifted_origin(float3 p, float3 ng, float lift, thread LightSample &ls) {
+    float3 shift = ng * lift;
+    if (as_type<uint>(ls.dist) < 0x7f800000u) {
+        float3 segment = ls.dir * ls.dist - shift;
+        ls.dist = length(segment);
+        ls.dir = segment / ls.dist;
+    }
+    return offset_ray(p + shift, ng);
+}
+
 constant uint MAX_LOCAL_LIGHTS = 16u;
 constant float LIGHT_MIX_FLOOR = 0.02f;
 
@@ -5985,20 +6032,30 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
                     // its terminal state before choosing a continuation lobe.
                     bool diffuse_ao=P.fast_gi.x>0.f && ao_depth+1u>=uint(P.fast_gi.x);
                     float diffuse=0.f;
+                    float side = dot(ng, ls.dir);
+                    float lift = 0.f;
+                    if (!fiber && pair_mix == 0.f && metal <= WEIGHT_CUTOFF)
+                        lift = receiver_lift(c, tri, h.tri, float3(wgt, h.u, h.v), m, backfacing, nraw, n, side, ls);
                     float4 fe = eval_closure(cl, wi, ls.dir,0xffffffffu,
-                                             background && P.fast_gi.z==11.f && !diffuse_ao ? &diffuse : nullptr, ls.hidden);
+                                             background && P.fast_gi.z==11.f && !diffuse_ao ? &diffuse : nullptr, ls.hidden, lift > 0.f);
                     if (!is_zero(fe.xyz)) {
-                        float3 so = offset_ray(p, dot(ng, ls.dir) >= 0.0f ? ng : -ng);
+                        float3 so = offset_ray(p, side >= 0.0f ? ng : -ng);
                         if (fiber) so = m.color2.z > 0.f ? p : fiber_origin(center,tangent,radius,ls.dir);
-                        float tmax = isfinite(ls.dist) ? ls.dist * (1.0f - 1e-4f) : INFINITY;
                         float3 tr_med = has_vol ? fog_tr(c,sigma_t,p,ls.dir,ls.dist) : float3(1.0f);
                         if (maxc(tr_med) > 1e-6f) {
-                            float vis = ls.unshadowed ? 1.f : shadow_tr(accel, c, p, so, ls.dir, tmax, h.tri, remaining, limits);
+                            float3 sp = p;
+                            if (lift > 0.f) {
+                                so = lifted_origin(p, ng, lift, ls);
+                                sp += ng * lift;
+                            }
+                            float tmax = isfinite(ls.dist) ? ls.dist * (1.0f - 1e-4f) : INFINITY;
+                            float vis = ls.unshadowed ? 1.f : shadow_tr(accel, c, sp, so, ls.dir, tmax, h.tri, remaining, limits);
                             if (vis > 0.0f) {
                                 bool flat = flat_clamp(c,int(st.bounce));
                                 float correction = flat ? ls.reference_ratio : 1.f;
                                 float w=1.f;
-                                if (ls.mis && !direct_only) {
+                                // Opaque BSDF sampling rejects directions behind the face.
+                                if (ls.mis && !direct_only && lift == 0.f) {
                                     w=still_mis(P,ls.pdf*correction,fe.w,true);
                                     // Only nonterminal diffuse rays share the full
                                     // shadow visibility. The proposal in the estimator
@@ -9079,28 +9136,6 @@ inline bool varying_normal(TriG tri){
     return maxc(d)>.001f;
 }
 
-// A clearcoat changes the lobe weights, not the opaque substrate. Use
-// the same geometric horizon for a painted receiver as for a bare one.
-inline bool smooth_dielectric_receiver(MatG m) {
-    return m.p2.y == 0.f && m.p1.z <= WEIGHT_CUTOFF && m.p1.x <= WEIGHT_CUTOFF;
-}
-
-// At grazing incidence a smooth convex patch can see a light behind
-// the triangle plane. Fit a local height from the three tangent planes.
-// Use the mesh normals before bump mapping. Reject flat faces, sharply
-// tilted normals and points above a vertex tangent plane. Edge differences
-// avoid subtracting large translated positions.
-inline float convex_shadow_height(TriG tri, TriV vertices, float3 bary) {
-    float3 a = float3(tri.n0.xyz), b = float3(tri.n1.xyz), c = float3(tri.n2.xyz);
-    float3 ng = tri.gn.xyz;
-    if (all(a == b) && all(a == c)) return 0.f;
-    if (min(dot(a, ng), min(dot(b, ng), dot(c, ng))) < 0.9f) return 0.f;
-    float3 dp = bary.y * vertices.e1.xyz + bary.z * vertices.e2.xyz;
-    float3 h = float3(dot(-dp, a), dot(vertices.e1.xyz - dp, b), dot(vertices.e2.xyz - dp, c));
-    if (any(h < 0.f)) return 0.f;
-    return 0.5f * dot(bary, h);
-}
-
 kernel void wf_shade(constant Params &P [[buffer(0)]],
                      device const TriG *tris [[buffer(1)]],
                      device const TriV *triv [[buffer(2)]],
@@ -9620,14 +9655,8 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                 sample_light(c, p, u_light, ls, proposal_n, s,camera_ray,GuideLobe{wi,rough,m.p1.x}) &&
                 !reflect_all && !(projected_parent && ls.emitter == lamp) && !(mapped && bounce-start<cap && m.p1.z>0.f && isfinite(ls.dist))) {
                 if (ls.pdf > 0.0f && !is_zero(ls.le)) {
-                    float lift = 0.f;
-                    // Test the unperturbed surface as well: a bump on a flat
-                    // face must never turn a back light into a front light.
-                    if ((P.env_solid >> 7) && !backfacing && !overlay && !has_vol &&
-                        ls.emitter < P.n_lights && smooth_dielectric_receiver(m) &&
-                        dot(ng, ls.dir) < 0.f && dot(nraw, ls.dir) > 0.f && dot(n, ls.dir) > 0.f) {
-                        lift = convex_shadow_height(tri, c.triv[htri], float3(wgt, wh.yz));
-                    }
+                    float side = dot(ng, ls.dir);
+                    float lift = receiver_lift(c, tri, htri, float3(wgt, wh.yz), m, backfacing, nraw, n, side, ls);
                     float4 fe = eval_closure(cl, wi, ls.dir, 0xffffffffu, nullptr, ls.hidden, lift > 0.f);
                     if (!is_zero(fe.xyz)) {
                         float3 tr_med = has_vol ? fog_tr(c,sigma_t,p,ls.dir,ls.dist) : float3(1.0f);
@@ -9638,18 +9667,8 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                             float3 contrib = tp * tr_med * fe.xyz * ls.le * (w / ls.pdf);
                             if (maxc(contrib) > 1e-6f) {
                                 float3 so = overlay ? overlay_origin(c.triv[htri], p, ls.dir, ng) :
-                                    offset_ray(p, dot(ng, ls.dir) >= 0.0f ? ng : -ng);
-                                if (lift > 0.f) {
-                                    float3 shift = ng * lift;
-                                    so = offset_ray(p + shift, ng);
-                                    // Keep the sampled emitter point fixed. All shadow
-                                    // rays still go through the normal occlusion query.
-                                    if (as_type<uint>(ls.dist) < 0x7f800000u) {
-                                        float3 segment = ls.dir * ls.dist - shift;
-                                        ls.dist = length(segment);
-                                        ls.dir = segment / ls.dist;
-                                    }
-                                }
+                                    offset_ray(p, side >= 0.0f ? ng : -ng);
+                                if (lift > 0.f) so = lifted_origin(p, ng, lift, ls);
                                 float tmax = isfinite(ls.dist) ? ls.dist * (1.0f - 1e-4f) : INFINITY;
                                 sh.so_tmax = float4(so, tmax);
                                 sh.d_pid = float4(ls.dir, as_type<float>(pid));
