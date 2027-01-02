@@ -10,6 +10,7 @@ pub(super) struct Features {
     pub(super) emitter: bool,
     pub(super) queries: bool,
     pub(super) holdout: bool,
+    pub(super) camera_mattes: bool,
     pub(super) mixed: bool,
     pub(super) generated_shift: bool,
     pub(super) bump: bool,
@@ -23,6 +24,7 @@ pub(super) struct Features {
 impl Features {
     pub(super) fn observe(&mut self, material: &Value) {
         self.mixed |= material.get("medium_index").is_some();
+        self.camera_mattes |= self.project && material.get("camera_matte").is_some();
         let graph = &material["node_graph"];
         if graph["version"] != 2 {
             self.extended = true;

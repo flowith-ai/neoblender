@@ -1398,7 +1398,7 @@ fn render_inner<'scope>(
     }
     // Six visibility bits followed by 16 optional light-link exclusions.
     let mask_end = if linked { 4194304. } else { 64. };
-    for (index, item) in data.chunks_exact(64).enumerate() {
+    for (index, item) in data.chunks_exact_mut(64).enumerate() {
         let f = |i: usize| f32::from_le_bytes(item[i * 4..i * 4 + 4].try_into().unwrap());
         let v = |i| [f(i), f(i + 1), f(i + 2)];
         if !(0.0..spec.assets.len() as f32).contains(&f(12)) || f(12).fract() != 0. || !(0.0..mask_end).contains(&f(13))
@@ -1418,8 +1418,21 @@ fn render_inner<'scope>(
         }
         let mut inst = instance(f(12) as u32, v(9), [v(0), v(3), v(6)]);
         inst.mask = f(13) as u32 & 63;
+        if features.camera_mattes {
+            let mat = spec.assets[inst.accelerationStructureIndex as usize].mat;
+            let matte = match spec.materials[mat].get("camera_matte") {
+                None => 0,
+                Some(v) if v == "holdout" => 1,
+                Some(v) if v == "catcher" => 2,
+                _ => return Err("invalid project camera matte".into()),
+            };
+            // Private shader metadata above the six visibility bits and
+            // sixteen link bits. All 24 bits are exactly representable.
+            let value = (f(13) as u32 | (matte << 22)) as f32;
+            item[52..56].copy_from_slice(&value.to_le_bytes());
+        }
         if area_distribution && inst.mask & 46 != 0 {
-            let asset = &spec.assets[f(12) as usize];
+            let asset = &spec.assets[inst.accelerationStructureIndex as usize];
             let material = spec.materials.get(asset.mat).ok_or("material index")?;
             if asset.stride == 0 && mesh_emission(material) {
                 // Append large transparent emitters after the original table.

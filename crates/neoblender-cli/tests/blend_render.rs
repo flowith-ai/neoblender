@@ -81,7 +81,9 @@ fn fixture(case: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("nb-blend-{case}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let blender = std::env::var_os("NEOBLENDER_BLENDER").unwrap_or_else(|| "blender".into());
-    let name = if case == "shutter" {
+    let name = if case == "mattes" {
+        "mattes.py"
+    } else if case == "shutter" {
         "shutter.py"
     } else {
         "blend_render.py"
@@ -425,5 +427,32 @@ fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
         note.contains("Camera / Motion Blur") && note.contains("rendering without motion blur")
     }));
     assert!(dir.join("still.png").is_file());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+fn shadow_catcher_receives_light_and_holdouts_cut_the_film() {
+    let dir = fixture("mattes");
+    let result = invoke(&dir, &["matte.blend", "--samples", "8", "--out", "film.png"], true);
+    assert!(result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap().contains("Receiver / Shadow Catcher")));
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("film.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut bytes).unwrap();
+    assert_eq!((info.width, info.height), (128, 128));
+    let alpha = |x: usize| bytes[4 * (128 * 64 + x) + 3];
+    assert_eq!(alpha(8), 0); // unoccluded catcher
+    assert_eq!(alpha(32), 255); // blocker
+    assert!(alpha(64) > 220); // its shadow
+    assert_eq!(alpha(96), 0); // object holdout
+    assert_eq!(alpha(86), 0); // collection holdout
+    assert_eq!(alpha(105), 255); // adjacent opaque surface
     fs::remove_dir_all(dir).unwrap();
 }

@@ -327,6 +327,19 @@ def check_object(obj):
         notes.add(f"{label} geometry, object omitted")
 
 
+def camera_matte(obj):
+    # Collection holdouts are per view layer. The evaluated object may
+    # also be an instance whose source is not present in this layer.
+    if obj.is_holdout or obj.original.holdout_get(view_layer=layer):
+        return "holdout"
+    if obj.is_shadow_catcher:
+        label = f"{obj.name_full} / Shadow Catcher"
+        require(not strict, f"{label}: full indirect shadow separation is unsupported")
+        notes.add(f"{label}: catching direct light and environment shadows, indirect color spill may differ")
+        return "catcher"
+    return None
+
+
 def material_slot(mat):
     selected = mat if mat and mat.original == world_medium else layer.material_override or mat or default
     if not selected.node_tree and not strict:

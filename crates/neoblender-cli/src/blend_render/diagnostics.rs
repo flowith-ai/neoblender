@@ -21,6 +21,7 @@ fn category(note: &str) -> (u8, &'static str) {
                 "camera fallback",
             ],
         ),
+        ("Shadow Catcher", &[" / Shadow Catcher"]),
         (
             "Visibility",
             &["object omitted", "missing linked library", "using saved value"],

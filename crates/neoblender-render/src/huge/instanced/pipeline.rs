@@ -173,6 +173,11 @@ impl Generator<'_> {
             u8::from(features.generated_shift)
         );
         let debug = format!("{debug}#define NB_MIXED_BOUNDARY {}\n", u8::from(features.mixed));
+        let debug = if features.camera_mattes {
+            format!("{debug}#define NB_CAMERA_MATTES 1\n")
+        } else {
+            debug
+        };
         let debug = if features.holdout {
             format!("{debug}#define NB_HOLDOUT 1\n")
         } else {

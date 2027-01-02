@@ -715,7 +715,7 @@ inline float cone_weight(constant LampData &l,float3 dir){
 #endif
 inline uint excluded_lights(thread const SceneBuffers &b,uint instance){
 #if NB_LIGHT_LINKS
-    return uint(b.places[instance].mask)>>6u;
+    return (uint(b.places[instance].mask)>>6u)&65535u;
 #else
     return 0u;
 #endif
@@ -1566,6 +1566,36 @@ inline float3 visibility(SceneAS as,thread const SceneBuffers &b,ProjectHit h,th
     ray shadow=direct_shadow(b,h,q,p,n,light,receiverHit);
     return transmit_scene(as,b,shadow,film,medium,transparent);
 }
+#ifdef NB_CAMERA_MATTES
+// Matched direct-light samples on a diffuse receiver. Compare irradiance
+// with and without blockers along the same rays. A cosine sky draw also
+// works for uniform worlds and environments excluded from the light CDF.
+inline float catcher_transmission(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
+        thread const NodePoint &q,float2 film,uint medium,uint transparent,uint count,
+        float3 lightSample,float2 skySample){
+    float3 x,y;
+    make_frame(q.n,x,y);
+    float3 dir=to_world(sample_cos_hemisphere(skySample.x,skySample.y),x,y,q.n);
+#if NB_WORLD
+    float3 env=world_lookup(b,dir).xyz;
+#else
+    float3 env=b.cam[5].xyz;
+#endif
+    float open=max(0.f,avg3(env)),lit=0.f;
+    if(open>0.f){
+        ray shadow(surface_offset(q.p,q.ng,dir),dir,0.f,INFINITY);
+        lit=avg3(env*transmit_scene(as,b,shadow,film,medium,transparent));
+    }
+    SampledLamp lamp=draw_lamp(b,count,q.p,lightSample,false,0u,false,-1.f,0u,false,excluded_lights(b,h.instance_id));
+    if((lamp.mask&2u) && maxc(lamp.le)>0.f){
+        float3 energy=lamp.le*(INV_PI_F*max(0.f,dot(q.n,lamp.dir)));
+        open+=avg3(energy);
+        if(maxc(energy)>0.f)
+            lit+=avg3(energy*visibility(as,b,h,q,q.p,q.ng,lamp,film,medium,transparent,false));
+    }
+    return open>0.f?saturate(lit/open):1.f;
+}
+#endif
 #if NB_CAMERA_GUIDES
 struct CameraFeatures { packed_float3 albedo, normal; };
 // Wavefront media have no deferred shadow tickets. During reconstruction,
@@ -2934,6 +2964,37 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 tp/=1.f-prob;
             }
             tp*=span.T;
+        }
+#endif
+#ifdef NB_CAMERA_MATTES
+        // Do not alter the receiver's material for indirect paths. Null
+        // transmission can bring a camera path here after earlier hits.
+        if(camera){
+            uint matte=uint(b.places[h.instance_id].mask)>>22u;
+            if(matte==1u){
+                alpha-=avg3(tp);
+                break;
+            }
+            if(matte==2u){
+                float4 u=next4(stream,net);
+                float2 sky=pair_sample(seed);
+                float visibility=catcher_transmission(as,b,h,q,window,medium,info.transparent,batch.lights,u.xyz,sky);
+                if(cam[5].w>0.f)alpha-=avg3(tp)*visibility;
+                else{
+#if NB_CAMERA_WORLD
+                    float3 back=camera_background(b,r.direction,window).xyz;
+#elif NB_WORLD
+                    float3 back=world_lookup(b,r.direction).xyz;
+#else
+                    float3 back=cam[5].xyz;
+#endif
+                    L+=clipped(tp*back*visibility,hitLimit);
+#if NB_CAMERA_PASSES
+                    sum.skyMist.xyz+=tp*back;
+#endif
+                }
+                break;
+            }
         }
 #endif
         device const float4 *g=programs+mesh.program;
