@@ -27,8 +27,25 @@ def animated(owner):
     )
 
 
-def animated_shader(owner, *, world=False, mirrored=None):
-    if animated(owner):
+def has_channels(owner):
+    """Blender can keep an active action and slot after its last curve is removed."""
+    anim = getattr(owner, "animation_data", None)
+    if not anim:
+        return False
+    if anim.drivers or anim.nla_tracks:
+        return True
+    if not anim.action:
+        return False
+    # Keep every non-empty channel, including sampled data and modifiers.
+    return any(
+        not hasattr(strip, "channelbags") or any(bag.fcurves for bag in strip.channelbags)
+        for layer in anim.action.layers for strip in layer.strips
+    )
+
+
+def animated_shader(owner, *, world=False, mirrored=None, coordinates=None):
+    changes = has_channels if coordinates is not None else animated
+    if changes(owner):
         return True
     pending = [getattr(owner, "node_tree", None)]
     seen = set()
@@ -37,7 +54,7 @@ def animated_shader(owner, *, world=False, mirrored=None):
         if not tree or tree in seen:
             continue
         seen.add(tree)
-        if animated(tree) and tree != mirrored:
+        if changes(tree) and tree != mirrored:
             return True
         for node in tree.nodes:
             if node.type == "INPUT_SCENE_TIME":
@@ -64,7 +81,11 @@ def animated_shader(owner, *, world=False, mirrored=None):
             }:
                 return True
             if node.type == "TEX_COORD" and node.object:
-                return True
+                if coordinates is None:
+                    return True
+                # Object coordinates use the evaluated matrix, including
+                # constraints and parents. Never keep the evaluated object.
+                coordinates.append((node.object.name_full, tuple(map(tuple, node.object.matrix_world))))
     return False
 
 
@@ -343,7 +364,13 @@ def sample(dg, capture, reader, records, active, base, step):
     )
     camera = reader.camera(cam, capture["camera"][5][:3])
     sky_bytes = 0
-    if base["animated_world"]:
+    refresh = base["animated_world"]
+    if base["world_coordinates"]:
+        current = []
+        refresh = animated_shader(dg.scene_eval.world, world=True, coordinates=current) or (
+            current != base["world_coordinates"]
+        )
+    if refresh:
         # Keep the original map intact. This step owns only the sampled
         # radiance, never another copy of the geometry or texture atlas.
         folder = reader.out / f"world-{step}"
@@ -504,10 +531,11 @@ def capture_shutter(engine, dg, scene, reader):
         check(not project.post.get("stroke_geometry"), "view-dependent strokes")
         check(not (fragments.textures or fragments.pending), "UV field baking")
         check(frames or not scene["stats"]["strands"], "hair")
+        coordinates = [] if frames else None
         world_changes = not project.mirrored_volume and animated_shader(
-            dg.scene_eval.world, world=True
+            dg.scene_eval.world, world=True, coordinates=coordinates
         )
-        if world_changes:
+        if world_changes or coordinates:
             check(project.world_medium is None, "animated world medium")
             pixels = sum(
                 size[0] * size[1]
@@ -529,6 +557,7 @@ def capture_shutter(engine, dg, scene, reader):
             "hair": strands,
             "camera": summary["camera"],
             "animated_world": world_changes,
+            "world_coordinates": None if world_changes else coordinates,
             "clip": dg.scene_eval.camera.data.clip_end,
             "world_medium": project.world_medium.name_full
             if project.world_medium

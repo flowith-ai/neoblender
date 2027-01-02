@@ -4,7 +4,13 @@ import unittest
 from types import SimpleNamespace as Stub
 
 import numpy as np
-from temporal import Recapture, deformed, first_source, identity, mirror_volume_action
+from temporal import Recapture, animated_shader, deformed, first_source, identity, mirror_volume_action
+
+
+class NodeTree:
+    def __init__(self, nodes, animation_data=None):
+        self.nodes = nodes
+        self.animation_data = animation_data
 
 
 class TemporalTests(unittest.TestCase):
@@ -77,6 +83,31 @@ class TemporalTests(unittest.TestCase):
         surface.links = []
         key.data_path = "other"
         self.assertFalse(mirror_volume_action(world, proxy))
+
+    def test_empty_action_does_not_rebake_a_constant_animation_world(self):
+        curves = []
+        strip = Stub(channelbags=[Stub(fcurves=curves)])
+        action = Stub(layers=[Stub(strips=[strip])])
+        anim = Stub(action=action, drivers=[], nla_tracks=[])
+        tree = NodeTree([], anim)
+        world = Stub(node_tree=tree)
+        self.assertFalse(animated_shader(world, world=True, coordinates=[]))
+        for channels in (curves, anim.drivers, anim.nla_tracks):
+            channels.append(object())
+            self.assertTrue(animated_shader(world, world=True, coordinates=[]))
+            channels.clear()
+
+    def test_world_object_snapshot_tracks_matrix_without_retaining_rna(self):
+        obj = Stub(name_full="sky", matrix_world=np.eye(4))
+        coords = Stub(type="TEX_COORD", object=obj, outputs=[])
+        world = Stub(node_tree=NodeTree([coords]))
+        before, after = [], []
+        self.assertFalse(animated_shader(world, world=True, coordinates=before))
+        obj.matrix_world[0, 3] += 1
+        self.assertFalse(animated_shader(world, world=True, coordinates=after))
+        self.assertNotEqual(before, after)
+        coords.outputs = [Stub(is_linked=True, name="Window")]
+        self.assertTrue(animated_shader(world, world=True, coordinates=[]))
 
     def test_interleaved_faces_and_unused_slots(self):
         result = self.sample()

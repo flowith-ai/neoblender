@@ -17,10 +17,28 @@ pub struct Exposure {
     pub(super) capture: Option<(std::path::PathBuf, Spec)>,
     pub(super) step: usize,
     pub(super) programs: Option<Prepared>,
+    pub(super) environment: Option<Environment>,
     pub(super) geometry: Option<(bool, Vec<As>)>,
     pub(super) textures: Option<(Vec<NodeTexture>, Vec<Obj<dyn MTLTexture>>)>,
     pub(super) pipelines: Option<(String, Vec<&'static str>, archive::Pipes)>,
     buffers: std::collections::BTreeMap<&'static str, Buffer>,
+}
+
+/// One captured environment per exposure. The table prefix contains BSDF
+/// data and optional lamp maps. Never carry mesh light or walk tables
+/// across poses. The GPU buffer is reusable only without such a suffix.
+pub(super) struct Environment {
+    pub(super) start: usize,
+    pub(super) light: [f32; 4],
+    pub(super) camera: Option<[f32; 4]>,
+    pub(super) table: Vec<f32>,
+    pub(super) uploaded: Option<Buffer>,
+}
+
+impl Environment {
+    pub(super) fn matches(&self, prefix: &[f32]) -> bool {
+        self.start == prefix.len() && self.table.iter().zip(prefix).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
 }
 
 /// Immutable within one capture until a patch changes a material.
@@ -295,6 +313,21 @@ impl Exposure {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn captured_world_requires_the_exact_prefix_including_lamp_bits() {
+        let sky = super::Environment {
+            start: 2,
+            light: [0.; 4],
+            camera: None,
+            table: vec![1., -0., 9.],
+            uploaded: None,
+        };
+        assert!(sky.matches(&[1., -0.]));
+        assert!(!sky.matches(&[1., 0.]));
+        assert!(!sky.matches(&[1.]));
+        assert!(!sky.matches(&[1., -0., 9.]));
+    }
+
     use super::*;
 
     #[test]
