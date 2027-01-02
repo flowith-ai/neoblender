@@ -22,7 +22,9 @@ def check(ok, message):
 
 def animated(owner):
     animation = getattr(owner, "animation_data", None)
-    return bool(animation and (animation.action or animation.drivers or animation.nla_tracks))
+    return bool(
+        animation and (animation.action or animation.drivers or animation.nla_tracks)
+    )
 
 
 def animated_shader(owner, *, world=False):
@@ -51,10 +53,15 @@ def animated_shader(owner, *, world=False):
             if (
                 world
                 and node.type == "TEX_COORD"
-                and any(s.is_linked and s.name in {"Camera", "Window"} for s in node.outputs)
+                and any(
+                    s.is_linked and s.name in {"Camera", "Window"} for s in node.outputs
+                )
             ):
                 return True
-            if node.type == "VECT_TRANSFORM" and "CAMERA" in {node.convert_from, node.convert_to}:
+            if node.type == "VECT_TRANSFORM" and "CAMERA" in {
+                node.convert_from,
+                node.convert_to,
+            }:
                 return True
             if node.type == "TEX_COORD" and node.object:
                 return True
@@ -76,7 +83,9 @@ def allowed_animation(obj):
                 for bag in strip.channelbags:
                     paths.extend(curve.data_path for curve in bag.fcurves)
     return all(
-        path.startswith(("location", "rotation_", "scale", "delta_", "hide_", "constraints["))
+        path.startswith(
+            ("location", "rotation_", "scale", "delta_", "hide_", "constraints[")
+        )
         for path in paths
     )
 
@@ -87,7 +96,16 @@ def deform(obj):
         animated(original.data)
         or getattr(original.data, "shape_keys", None) is not None
         or any(
-            m.type not in {"BEVEL", "WEIGHTED_NORMAL", "SUBSURF", "TRIANGULATE"}
+            # A particle system generates placements, not deformation of
+            # its emitter surface. Strands have a separate rejection gate.
+            m.type
+            not in {
+                "BEVEL",
+                "WEIGHTED_NORMAL",
+                "SUBSURF",
+                "TRIANGULATE",
+                "PARTICLE_SYSTEM",
+            }
             for m in original.modifiers
             if m.show_render
         )
@@ -95,30 +113,70 @@ def deform(obj):
     )
 
 
-def vertices(obj, material, asset, data):
-    """Copy only a deforming, single-slot surface with no auxiliary attributes."""
+def slot_indices(triangles, data):
+    # Match mesh_object: ascending *used* material slots, retaining loop
+    # order inside each slot. Empty slots need not be consecutive.
+    loops = data(triangles, "loops", 3, np.int32)
+    slots = data(triangles, "material_index", 1, np.int32).ravel()
+    return {int(slot): loops[slots == slot].ravel() for slot in np.unique(slots)}
+
+
+def deformed(obj, capture, ids, slots, data):
+    """Read a deforming object's geometry once, then partition its corners."""
     mesh = obj.data
-    graph = material["node_graph"]
-    check(
-        not material["channels"]
-        and "node_attr" not in material
-        and not graph["original_coordinates"]
-        and not graph["attribute"]
-        and "MikkTSpace" not in graph["needs"],
-        f"{obj.name}: deformation needs attribute recapture",
-    )
-    check(len(mesh.loop_triangles) == asset["count"], f"{obj.name}: topology changed")
+    groups = slot_indices(mesh.loop_triangles, data)
+    check(tuple(groups) == slots, f"{obj.name}: material partition changed")
     points = data(mesh.vertices, "co", 3)
     cn = data(mesh.loops, "vertex_index", 1, np.int32).ravel()
-    idx = data(mesh.loop_triangles, "loops", 3, np.int32).ravel()
     normals = data(mesh.corner_normals, "vector", 3)
-    uv = (
-        mesh.uv_layers.get(graph["uv_name"])
-        if graph["uv_name"]
-        else next((l for l in mesh.uv_layers if l.active_render), mesh.uv_layers.active)
+    maps = {}
+    for i, idx in zip(ids, groups.values(), strict=True):
+        asset = capture["assets"][i]
+        material = capture["materials"][asset["mat"]]
+        graph = material["node_graph"]
+        check(
+            not material["channels"]
+            and "node_attr" not in material
+            and not graph["original_coordinates"]
+            and not graph["attribute"]
+            and "MikkTSpace" not in graph["needs"],
+            f"{obj.name}: deformation needs attribute recapture",
+        )
+        check(
+            len(idx) == 3 * asset["count"],
+            f"{obj.name}: material triangle count changed",
+        )
+        name = graph["uv_name"]
+        if name not in maps:
+            uv = (
+                mesh.uv_layers.get(name)
+                if name
+                else next(
+                    (l for l in mesh.uv_layers if l.active_render),
+                    mesh.uv_layers.active,
+                )
+            )
+            maps[name] = data(uv.data, "uv", 2) if uv else None
+        tex = (
+            maps[name][idx]
+            if maps[name] is not None
+            else np.zeros((len(idx), 2), np.float32)
+        )
+        yield (
+            i,
+            np.column_stack([points[cn[idx]], normals[idx], tex]).astype(
+                "<f4", copy=False
+            ),
+        )
+
+
+def identity(instance):
+    obj = instance.object
+    return (
+        obj.original.name_full,
+        tuple(s.name for s in obj.material_slots),
+        instance.random_id if instance.is_instance else None,
     )
-    tex = data(uv.data, "uv", 2)[idx] if uv else np.zeros((len(idx), 2), np.float32)
-    return np.column_stack([points[cn[idx]], normals[idx], tex]).astype("<f4", copy=False)
 
 
 def bindings(dg, capture, reader):
@@ -126,31 +184,53 @@ def bindings(dg, capture, reader):
     # offsets, never iterator pointers or attributes borrowed from Blender.
     records = []
     active = set()
+    checked = set()
+    meshes = {}
     for instance in dg.object_instances:
         if not instance.show_self:
             continue
         o = instance.object
-        check(
-            not instance.is_instance or o.original.type in {"CURVE", "FONT", "SURFACE"},
-            f"{o.name}: procedural instances",
-        )
         if o.type != "MESH":
             continue
         original = o.original
-        indices = reader.seen[(original.as_pointer(), o.data.as_pointer())]
-        check(allowed_animation(original), f"{o.name}: animated properties")
-        moving = deform(o)
-        if moving:
-            check(len(indices) <= 1, f"{o.name}: multiple deforming slots")
-        for slot in o.material_slots:
-            mat = reader.project.material_slot(slot.material)
-            if mat.name_full in active:
-                continue
-            check(mat.displacement_method == "BUMP", f"{mat.name}: true displacement")
-            if animated_shader(mat):
-                active.add(mat.name_full)
-        records.append((original.name_full, indices, moving, tuple(s.name for s in o.material_slots)))
-    check(sum(len(ids) for _, ids, _, _ in records) == capture["stats"]["placements"], "non-mesh geometry")
+        key = original.as_pointer(), o.data.as_pointer()
+        if key not in meshes:
+            indices = reader.seen[key]
+            check(allowed_animation(original), f"{o.name}: animated properties")
+            moving = deform(o)
+            slots = (
+                tuple(slot_indices(o.data.loop_triangles, reader.data))
+                if moving and indices
+                else ()
+            )
+            check(
+                not moving or len(slots) == len(indices),
+                f"{o.name}: ambiguous material slots",
+            )
+            # A procedural instance can reuse a static source mesh. Its
+            # transform and random ID are still checked at every stratum.
+            check(
+                not instance.is_instance or not moving, f"{o.name}: deforming instance"
+            )
+            for slot in o.material_slots:
+                mat = reader.project.material_slot(slot.material)
+                if mat.name_full in checked:
+                    continue
+                checked.add(mat.name_full)
+                if mat.displacement_method != "BUMP":
+                    output = mat.node_tree.get_output_node("CYCLES")
+                    check(
+                        not output.inputs["Displacement"].is_linked,
+                        f"{mat.name}: true displacement",
+                    )
+                if animated_shader(mat):
+                    active.add(mat.name_full)
+            meshes[key] = indices, slots
+        ids, partition = meshes[key]
+        records.append((identity(instance), ids, partition))
+    count = sum(len(ids) for _, ids, _ in records)
+    sentinel = int(bool(reader.project.post.get("empty_geometry")))
+    check(count + sentinel == capture["stats"]["placements"], "non-mesh geometry")
     return records, active
 
 
@@ -160,7 +240,10 @@ def sample(dg, capture, reader, records, active, base, step):
     check(cam and cam.name_full == base["camera"], "camera cut")
     project.check_view(dg)
     links = project.receivers
-    check((links.groups, links.unlisted, links.overrides) == base["links"], "light linking changed")
+    check(
+        (links.groups, links.unlisted, links.overrides) == base["links"],
+        "light linking changed",
+    )
     camera = reader.camera(cam, capture["camera"][5][:3])
     lights = reader.lamps
     lights.clear()
@@ -169,40 +252,57 @@ def sample(dg, capture, reader, records, active, base, step):
     shapes = {}
     animated_materials = {}
     index = 0
+    project.initial_domain = None
     for instance in dg.object_instances:
         if not instance.show_self:
             continue
         obj = instance.object
-        check(
-            not instance.is_instance or obj.original.type in {"CURVE", "FONT", "SURFACE"},
-            f"{obj.name}: new instances",
-        )
         if obj.type == "LIGHT":
             reader.lamp(obj, project.transform(instance))
             continue
         if obj.type != "MESH":
             continue
         check(index < len(records), f"{obj.name}: new object")
-        label, ids, moving, slots = records[index]
+        expected, ids, partition = records[index]
         index += 1
+        label = expected[0]
         check(
-            obj.original.name_full == label and tuple(s.name for s in obj.material_slots) == slots,
+            identity(instance) == expected,
             f"{label}: geometry or material order changed",
         )
         if not ids:
             check(not len(obj.data.loop_triangles), f"{label}: new geometry")
             continue
         check(
-            len(obj.data.loop_triangles) == sum(capture["assets"][i]["count"] for i in ids),
+            len(obj.data.loop_triangles)
+            == sum(capture["assets"][i]["count"] for i in ids),
             f"{label}: topology changed",
         )
-        matrix = np.array(project.transform(instance), dtype=np.float32)[:3].T
+        transform = project.transform(instance)
+        if project.domains:
+            for offset, i in enumerate(ids):
+                if i in project.domains:
+                    # The synthetic world box follows the sampled camera.
+                    if (
+                        capture["materials"][capture["assets"][i]["mat"]]["name"]
+                        == base["world_medium"]
+                    ):
+                        check(
+                            cam.data.clip_end == base["clip"],
+                            "world clip distance changed",
+                        )
+                        transform = cam.matrix_world.to_euler().to_matrix().to_4x4()
+                        transform.translation = cam.matrix_world.translation
+                    project.place_domain(i, len(placements) + offset, obj, transform)
+        matrix = np.array(transform, dtype=np.float32)[:3].T
         placements.extend([matrix] * len(ids))
-        if moving:
-            asset = capture["assets"][ids[0]]
-            corners = vertices(obj, capture["materials"][asset["mat"]], asset, reader.data)
-            if not np.array_equal(corners, base["corners"][asset["base"] : asset["base"] + len(corners)]):
-                shapes[ids[0]] = corners
+        if partition:
+            for i, corners in deformed(obj, capture, ids, partition, reader.data):
+                start = capture["assets"][i]["base"]
+                if not np.array_equal(
+                    corners, base["corners"][start : start + len(corners)]
+                ):
+                    shapes[i] = corners
         if active:
             for slot in obj.material_slots:
                 mat = project.material_slot(slot.material)
@@ -211,10 +311,15 @@ def sample(dg, capture, reader, records, active, base, step):
                     reader.programs.pop(key, None)
                     program = reader.program(mat)
                     check(
-                        not program.get("boundary") and not program["node_graph"]["original_coordinates"],
+                        not program.get("boundary")
+                        and not program["node_graph"]["original_coordinates"],
                         f"{key}: animated program needs geometry bindings",
                     )
                     animated_materials[key] = program
+    initial = project.initial_domain[0] if project.initial_domain is not None else None
+    check(initial == capture.get("camera_medium"), "camera crossed a volume boundary")
+    if project.post.get("empty_geometry"):
+        placements.append(base["transforms"][0])
     check(index == len(records), "animated visibility")
     check(len(reader.images) == base["images"], "animated image atlas")
     transforms = np.asarray(placements, dtype="<f4").reshape(-1, 12)
@@ -250,20 +355,29 @@ def capture_shutter(engine, dg, scene, reader):
     try:
         check(not project.post.get("stroke_geometry"), "view-dependent strokes")
         check(not (fragments.textures or fragments.pending), "UV field baking")
-        check(not (scene["stats"]["strands"] or project.domains), "hair or volumes")
+        check(not scene["stats"]["strands"], "hair")
         check(not animated_shader(dg.scene_eval.world, world=True), "animated world")
-        check(not project.post.get("empty_geometry"), "empty geometry")
         records, active = bindings(dg, scene, reader)
         reader.geom.flush()
         reader.transforms.flush()
         base = {
             "camera": summary["camera"],
-            "corners": np.memmap(reader.out / "corners.bin", dtype="<f4", mode="r").reshape(-1, 8),
-            "transforms": np.memmap(reader.out / "instances.bin", dtype="<f4", mode="r").reshape(-1, 16)[
-                :, :12
-            ],
+            "clip": dg.scene_eval.camera.data.clip_end,
+            "world_medium": project.world_medium.name_full
+            if project.world_medium
+            else None,
+            "corners": np.memmap(
+                reader.out / "corners.bin", dtype="<f4", mode="r"
+            ).reshape(-1, 8),
+            "transforms": np.memmap(
+                reader.out / "instances.bin", dtype="<f4", mode="r"
+            ).reshape(-1, 16)[:, :12],
             "images": len(reader.images),
-            "links": (project.receivers.groups, project.receivers.unlisted, project.receivers.overrides),
+            "links": (
+                project.receivers.groups,
+                project.receivers.unlisted,
+                project.receivers.overrides,
+            ),
         }
         start = project.post["frame"] + project.post["subframe"]
         total = 0
@@ -274,9 +388,21 @@ def capture_shutter(engine, dg, scene, reader):
             total += sample(dg, scene, reader, records, active, base, i)
             check(total <= 256 << 20, "temporal delta budget")
         (reader.out / "shutter-cache").touch(exist_ok=False)
-        summary["shutter_cache"] = {"captures": 1, "deltas": len(steps) - 1, "bytes": total}
+        summary["shutter_cache"] = {
+            "captures": 1,
+            "deltas": len(steps) - 1,
+            "bytes": total,
+        }
         summary["notes"] = sorted(set(summary["notes"]) | project.notes)
-    except (ValueError, AttributeError, TypeError, RuntimeError, KeyError, IndexError, OSError) as error:
+    except (
+        ValueError,
+        AttributeError,
+        TypeError,
+        RuntimeError,
+        KeyError,
+        IndexError,
+        OSError,
+    ) as error:
         # The first snapshot is immutable. If any time sample needs a full
         # capture, all remaining samples go through the established path.
         summary["shutter_cache"] = {"captures": len(steps), "reason": str(error)}
