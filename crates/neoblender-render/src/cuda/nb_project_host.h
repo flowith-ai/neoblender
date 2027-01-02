@@ -225,10 +225,14 @@ struct ProjectGpu {
         seconds[4] += project_seconds(setup);
         // Give each lane exactly one path. Reordered lanes can finish
         // independently without carrying a second sample through traversal.
-        // Keep the previous watchdog budget of 2 * 262144 paths per launch.
-        unsigned rows = 524288 / info.width;
-        if (!rows) rows = 1;
+        // Start at the original watchdog budget. Tiny launches repeatedly
+        // drain the GPU on the last few long paths, especially on strands.
+        // Use measured device time to grow bands only on fast workloads.
+        const unsigned initial = std::max(1u, 524288u / info.width);
+        const unsigned cap = std::min(info.height, std::max(1u, 4194304u / info.width));
+        unsigned rows = std::min(initial, cap);
         for (p.sample = 0; p.sample < info.samples; ++p.sample) {
+            float longest = 0.f;
             for (p.first = 0; p.first < info.height; p.first += rows) {
                 // All preceding launches have completed at this point.
                 if (cancelled && cancelled()) fail("render interrupted");
@@ -242,7 +246,14 @@ struct ProjectGpu {
                 float ms = 0.f;
                 CK(cu.cuEventElapsedTime(&ms, g.ev[0], g.ev[1]));
                 seconds[3] += ms * .001;
+                longest = std::max(longest, ms);
             }
+            // Change only between complete samples. Keep the sync and
+            // cancellation point after each launch. Back off on slow bands.
+            if (longest > 0.f && longest < 120.f)
+                rows = std::min(cap, 2u * rows);
+            else if (longest > 300.f)
+                rows = std::min(cap, std::max(initial, rows / 2u));
         }
         seconds[2] = project_seconds(start);
         start = ProjectClock::now();
