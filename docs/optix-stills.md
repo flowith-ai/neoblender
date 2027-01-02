@@ -38,7 +38,9 @@ The opt-in mode changes the CUDA still sampler. The default sampler and the resi
 
 With OptiX denoising, the renderer reuses the same noisy image and guides in two orientations and averages in linear light. The extra output takes 12 bytes per pixel, about 95 MiB at 3840 × 2160. The ordered environment proposal uses about 10 bytes per texel for wide maps, versus 8 in the alias sampler. Expect more work at equal sample counts. Compare the time to reach a quality target.
 
-In homogeneous fog the equiangular distance proposal uses the part of the ray inside a spotlight cone. Sampling and density evaluation share that interval. A mixture with exponential sampling retains full support for area lights, finite light radii and mesh emitters. If all finite emitters are point spots their cones cover all direct scattering. On smooth convex faces the renderer also estimates a curved shadow origin from the vertex tangent planes at grazing angles. This approximation is limited to direct lights without a competing BSDF hit. Transmissive surfaces and contact pairs keep their usual shadow origins.
+In homogeneous fog the equiangular distance proposal uses the part of the ray inside a spotlight cone. Sampling and density evaluation share that interval. A mixture with exponential sampling retains full support for area lights, finite light radii and mesh emitters. If all finite emitters are point spots their cones cover all direct scattering.
+
+Both CUDA still modes and resident animations correct the shadow edge on smooth convex faces. At grazing angles a face can point away from the light while its interpolated normal still faces it. The renderer estimates the curved shadow origin from the vertex tangent planes in that narrow region. This approximation is limited to direct lights without a competing BSDF hit. Transmissive surfaces and contact pairs keep their usual shadow origins.
 
 Use the [lossless environment protocol](benchmarks/2026-12-31-windows-nvidia/EXR.md) with seeds 211, 3187, 11213, 29873 and 51047. Compare each image to the corresponding undenoised 2,048-sample Cycles reference. Require both RGB PSNR and SSIM to meet the same-seed Cycles 64 scores. Check the three- and five-decimal scores and the underlying values. Alternate render order and measure through PNG output using the median of the three warm runs. Report the median of paired ratios. Disable temporal reuse.
 
@@ -58,6 +60,8 @@ The first holdout also included three additional 1080p scenes. All three initial
 Interior has persistent differences around the window and sunlit floor. Solstice includes native camera haze and ground fog that are absent from its Cycles export. Both misses remain in the results. Keep the original scene effects when scoring.
 
 For a matched timing comparison, sweep **both** builds from 8 samples in steps of 8. Choose the first cap that passes for all five seeds in each build, then time fresh pairs at those caps. Use a new process per side, one warm-up plus three complete renders per process, and the time through PNG write. The [PR results](https://github.com/flowith-ai/neoblender/pull/95) include the regressions.
+
+Before quoting a speedup, verify each selected cap on different seeds. The [follow-up benchmark](benchmarks/2027-01-01-windows-nvidia/OPTIX.md) shows where Flange and Relay missed their initial targets, records the retries and times a new set of seeds after freezing the caps.
 
 ## Preview an existing production benchmark snapshot
 
