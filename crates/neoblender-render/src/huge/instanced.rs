@@ -61,6 +61,9 @@ fn log_intervals(status: &[u32; WALK_WORDS]) {
 struct Layouts {
     bodies: Vec<String>,
     ops: usize,
+    // Union over all validated project instructions, including fallback,
+    // volume and shadow graphs. Literal rows are not instructions.
+    opcodes: u64,
     // Bit i records a valid medium program with layout i. A layout can
     // first occur on a surface and be reused later by a volume.
     media: u32,
@@ -73,6 +76,14 @@ impl Layouts {
     }
 
     fn observe_surface(&mut self, p: &mut Program, project: bool) {
+        if project {
+            let mut at = 12;
+            for _ in 0..p.rows[11][0] as usize {
+                let row = p.rows[at];
+                self.opcodes |= 1u64.checked_shl(row[0] as u32).unwrap_or(u64::MAX);
+                at += 4 + row[2] as usize;
+            }
+        }
         p.rows[8][3] = 0.;
         // Cutouts can evaluate the same surface hundreds of times along
         // one ray. Reuse the layout budget for larger transparent graphs.
@@ -3768,6 +3779,25 @@ mod tests {
             "node_graph":{"version":2,
                "ops":[["constant",0,[],[[0,0,0,0]]],["constant",0,[],[[1,1,1,1]]],["path",1,[],[]],["weight",1,[1,2],[]]],
                "leaves":[[kind,0,inputs]]}})
+    }
+
+    #[test]
+    fn project_opcode_set_traverses_headers_before_layout_fallback() {
+        let mut m = material(6);
+        // Literal 18 is data, not a noise instruction.
+        m["node_graph"]["ops"][1][3][0] = json!([18, 1, 1, 1]);
+        let mut p = Program::read_instanced(Path::new("."), &m, &mut Atlas::default()).unwrap();
+        let mut layouts = Layouts::default();
+        layouts.observe(&mut p);
+        assert_eq!(layouts.opcodes, 0);
+        layouts.observe_surface(&mut p, true);
+        assert_eq!(layouts.opcodes, 1 | (1 << 3) | (1 << 36));
+        layouts.ops = 896;
+        m["node_graph"]["ops"][2] = json!(["coord", 0, [], []]);
+        let mut p = Program::read_instanced(Path::new("."), &m, &mut Atlas::default()).unwrap();
+        layouts.observe_surface(&mut p, true);
+        assert!(layouts.fallback);
+        assert_eq!(layouts.opcodes, 1 | (1 << 1) | (1 << 3) | (1 << 36));
     }
 
     #[test]

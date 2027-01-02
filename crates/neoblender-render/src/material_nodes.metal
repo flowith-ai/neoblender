@@ -789,6 +789,14 @@ inline float node_gabor(float3 p, float frequency, float anis, float3 orientatio
     return (mode&3u)==0u?.5f+.5f*z.y/norm:(mode&3u)==1u?.5f+atan2(z.y,z.x)/TAU_F:length(z)/norm;
 }
 
+// Project programs are validated before this mask is built. Retain the full
+// instruction set for every other consumer of the shared node library.
+#ifdef NB_PROJECT_OPS
+#define NB_HAS_OP(N) ((NB_PROJECT_OPS >> (N)) & 1ULL)
+#else
+#define NB_HAS_OP(N) 1
+#endif
+
 // Both the checked interpreter and the specialized evaluator use one
 // implementation. Literal opcodes let Metal remove the switch and dead loads.
 __attribute__((always_inline)) inline void node_op(device const float4 *g,thread const NodePoint &q,
@@ -813,17 +821,23 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
         case 3:
             val = float3(a.x * (mode ? saturate(b.x) : 1.f - saturate(b.x)));
             break;
+#if NB_HAS_OP(4)
         case 4: {
             float f = node_math(mode, a.x, b.x, c.x);
             val = float3((mode & 128u) ? saturate(f) : f);
             break;
         }
+#endif
+#if NB_HAS_OP(5)
         case 5:
             val = node_vec(mode, a, b, c, d.x);
             break;
+#endif
+#if NB_HAS_OP(6)
         case 6:
             val = node_mix(mode, a.x, b, c);
             break;
+#endif
         case 7:
             val = float3(r[j.x][mode]);
             break;
@@ -833,6 +847,7 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
         case 9:
             val = node_mapping(mode, a, b, c, d);
             break;
+#if NB_HAS_OP(10)
         case 10: {
             float4 rgba = rows[1];
             for (uint m = 2; m < len; m += 2) {
@@ -849,6 +864,8 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val = mode & 4u ? float3(rgba.w) : rgba.xyz;
             break;
         }
+#endif
+#if NB_HAS_OP(11)
         case 11: {
             float mu = abs(dot(safe_normalize(b), q.wi));
             float eta = mode == 0u ? max(a.x, 1.e-5f) : 1.f / max(1.f - a.x, 1.e-5f);
@@ -857,6 +874,7 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val = float3(mode == 2u ? 1.f - pow(mu, exponent) : fresnel_dielectric(mu, q.back ? 1.f / eta : eta).x);
             break;
         }
+#endif
         case 12: {
             device const float4 *values = g + uint(g[11].z);
             uint3 ix = min(q.attributes, uint3(uint(g[11].w) - 1u));
@@ -864,6 +882,7 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val = mode == 3u ? float3(attr.w) : mode >= 2u ? float3(avg3(attr.xyz)) : attr.xyz;
             break;
         }
+#if NB_HAS_OP(13)
         case 13: {
 #if NB_BUMP_FOOTPRINT
             float3 x=bump_x(q.ng), y=cross(q.ng,x);
@@ -881,6 +900,8 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val = safe_normalize(mix(d, safe_normalize(d - amount * grad), saturate(r[k.x].x)));
             break;
         }
+#endif
+#if NB_HAS_OP(14)
         case 14: {
             float3 v = 2.f * a - 1.f;
             float strength = max(0.f, b.x);
@@ -909,6 +930,8 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
                 val = q.n;
             break;
         }
+#endif
+#if NB_HAS_OP(15)
         case 15: {
             device const float4 *im = g + uint(g[7].z) + 256u * uint(rows[0].x);
             int2 size = int2(rows[0].yz);
@@ -945,14 +968,18 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
 
             break;
         }
+#endif
         case 16:
             val = float3(node_gradient(a, mode));
             break;
+#if NB_HAS_OP(17)
         case 17: {
             float f = svm_checker(a * b.x);
             val = mode ? mix(d, c, f) : float3(f);
             break;
         }
+#endif
+#if NB_HAS_OP(18)
         case 18: {
             float3 p = a * b.x;
             float lac = r[k.x].x, dist = r[k.y].x, detail = clamp(c.x, 0.f, 15.f), rough = max(d.x, 0.f);
@@ -1009,9 +1036,13 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             }
             break;
         }
+#endif
+#if NB_HAS_OP(19)
         case 19:
             val = node_cells(a, b.x, c.x, mode);
             break;
+#endif
+#if NB_HAS_OP(20)
         case 20: {
             float3 p = (a * b.x + .000001f) * .999999f;
             uint axis = mode & 7u;
@@ -1030,9 +1061,13 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
                                       : 2.f * abs(fract(phase / TAU_F + .5f) - .5f));
             break;
         }
+#endif
+#if NB_HAS_OP(21)
         case 21:
             val = node_magic(a * b.x, c.x, mode);
             break;
+#endif
+#if NB_HAS_OP(22)
         case 22: {
             float2 p = a.xy * r[k.x].x;
             float4 cfg = rows[0];
@@ -1054,6 +1089,8 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val = mode ? mix(mix(b, c, saturate(float(v) / 2147483648.f + r[k.w].x)), d, f) : float3(f);
             break;
         }
+#endif
+#if NB_HAS_OP(23)
         case 23:
 #ifdef NB_INSTANCED
             if (mode & 4u) {
@@ -1079,6 +1116,8 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             if (!mode)
                 val = val.xxx;
             break;
+#endif
+#if NB_HAS_OP(24)
         case 24: {
             float3 x = saturate(b) * 256.f, mapped;
             uint3 idx = min(uint3(x), uint3(255));
@@ -1087,8 +1126,10 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val = mix(b, mapped, a.x);
             break;
         }
+#endif
         case 27: val=max(0.f,a*(1.f+c.x)+b.x-.5f*c.x); break;
         case 28: val=b.x==0.f?float3(1):select(a,pow(max(a,0.f),float3(b.x)),a>0.f);break;
+#if NB_HAS_OP(29)
         case 29: {
             float3 to=r[k.x].xyz;
             float3 f=node_div3(a-b,c-b);
@@ -1102,7 +1143,9 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val=select(val,float3(0),c==b);
             break;
         }
+#endif
         case 30: val=float3(mode?clamp(a.x,min(b.x,c.x),max(b.x,c.x)):min(max(a.x,b.x),c.x)); break;
+#if NB_HAS_OP(31) || NB_HAS_OP(39)
         case 31:
         case 39: {
             float f=code==39u ? acos(clamp(-node_unit(a).z,-1.f,1.f))/PI_F :
@@ -1114,6 +1157,7 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             else if(!mode && (f<0.f || f>=1.f))val=0.f;
             break;
         }
+#endif
         case 32: val=mode==0u?node_unit(q.view):float3(mode==1u?q.view.z:length(q.view));break;
         case 33: {
             float t=q.ray.distance;
@@ -1175,9 +1219,11 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             if(mode==5u)val=node_unit(transpose(q.objectToWorld)*a);
             break;
 #endif
+#if NB_HAS_OP(52)
         case 52:
             val=node_cells4(float4(a,d.x),b.x,c.x,mode);
             break;
+#endif
         case 51: {
             uint4 key=as_type<uint4>(float4(a,b.x));
             val=float3(cell_hash4(key.xyz,key.w),cell_hash4(key.zxw,key.y),cell_hash4(key.wzy,key.x))
@@ -1185,6 +1231,7 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             if(!mode) val=val.xxx;
             break;
         }
+#if NB_HAS_OP(48)
         case 48: {
             float4 p=float4(a,r[k.z].x)*b.x;
             float amount=r[k.y].x;
@@ -1210,6 +1257,8 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             break;
         }
 #endif
+#endif
+#if NB_HAS_OP(44)
         case 44: {
             float3 p=a*b.x;
             float lac=r[k.x].x,dist=r[k.y].x,offset=r[k.z].x,gain=r[k.w].x;
@@ -1221,7 +1270,10 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             }
             break;
         }
+#endif
+#if NB_HAS_OP(45)
         case 45: val=node_smooth_cells(a,b.x,c.x,d.x,mode);break;
+#endif
         case 46: {
             if(mode>=2u){
                 val=b+node_mapping(mode-2u,a-b,float3(0),c,float3(1));
@@ -1277,7 +1329,9 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             break;
         }
 #endif
+#if NB_HAS_OP(38)
         case 38: val=float3(node_gabor(a*b.x,c.x,d.x,r[k.x].xyz,mode));break;
+#endif
         case 26:
             r[i] = float4(max(a * b.x, 0.f), saturate(c.x));
             return;
@@ -1298,6 +1352,7 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             break;
         }
 #endif
+#if NB_HAS_OP(25)
         case 25: {
             float3 rgb = r[k.x].xyz;
             float hi = maxc(rgb), lo = min(rgb.x, min(rgb.y, rgb.z)), span = hi - lo;
@@ -1313,9 +1368,11 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             val = max(mix(rgb, c.x * hi * mix(float3(1), primary, sat), d.x), 0.f);
             break;
         }
+#endif
         }
     r[i] = float4(val, 1);
 }
+#undef NB_HAS_OP
 
 #if defined(NB_PLAIN_GRAPH) || (defined(NB_INSTANCED) && NB_WAVE)
 __attribute__((always_inline)) inline
