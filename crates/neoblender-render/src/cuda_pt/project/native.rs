@@ -196,19 +196,13 @@ struct Material {
 const ONE_DRAW: u32 = 1;
 const SIMPLE_FILM: u32 = 2;
 const NO_WALK: u32 = 4;
-const NO_GLOW: u32 = 8;
-const NO_LAMPS: u32 = 16;
 
-fn project_features(lamps: &[[Row; 6]], mesh_lights: bool, auxiliary: bool, scatter: bool, glow: bool) -> u32 {
+fn project_features(lamps: &[[Row; 6]], mesh_lights: bool, auxiliary: bool, scatter: bool) -> u32 {
     // Distant lights have no receiver-dependent distance falloff. For
     // finite lights keep a separate mesh draw to avoid adding selection
     // noise near a light. A single source family always takes one draw.
     let single = !mesh_lights || lamps.iter().all(|l| l[0][3] == 2.);
-    u32::from(single) * ONE_DRAW
-        | (u32::from(!auxiliary) * SIMPLE_FILM)
-        | (u32::from(!scatter) * NO_WALK)
-        | (u32::from(!glow) * NO_GLOW)
-        | (u32::from(lamps.is_empty()) * NO_LAMPS)
+    u32::from(single) * ONE_DRAW | (u32::from(!auxiliary) * SIMPLE_FILM) | (u32::from(!scatter) * NO_WALK)
 }
 
 // Project-only annotations on the validated program. Shadow rays consume
@@ -452,6 +446,7 @@ fn material(
     let scatter = mark_dependencies(&mut program.rows);
     let glow = camera_glow(graph);
     let mut emissive = false;
+    let mut explicit_refraction = false;
     for leaf in graph["leaves"].as_array().ok_or("missing surface closures")? {
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;
         let limit = match kind {
@@ -459,7 +454,10 @@ fn material(
             1 => "Diffuse (Lambert, rough diffuse in shared GGX pairs)",
             2 => "Glossy (isotropic GGX or Beckmann)",
             3 => "Glass (GGX)",
-            4 => "Refraction (GGX glass)",
+            4 => {
+                explicit_refraction = true;
+                "Refraction (GGX glass)"
+            }
             5 => "Translucent (diffuse transmission)",
             6 => continue,
             7 => {
@@ -500,6 +498,7 @@ fn material(
     // length in the mesh record to avoid a dependent global load at SER.
     let flags = ((mask as u32) << 16)
         | ((ops.len() as u32) << 8)
+        | (u32::from(explicit_refraction) << 6)
         | (u32::from(scatter) << 5)
         | (u32::from(shadow.is_some()) << 3)
         | u32::from(program.transparent)
@@ -775,7 +774,9 @@ fn trace(
                 return Err(reason.into());
             }
             notes.insert(reason.to_owned());
-        } else {
+        } else if glow.iter().any(|&x| x != 0.) {
+            // Let the camera's initial state and this boundary bit drive
+            // medium transitions without a separate compiled pipeline.
             meshes[id].flags |= 16;
             camera_glow = glow;
         }
@@ -786,7 +787,6 @@ fn trace(
             !emitters.is_empty(),
             guides != 0 || planes > 3,
             meshes.iter().any(|m| m.flags & 32 != 0),
-            camera_glow.iter().any(|&x| x != 0.),
         ),
         camera_glow,
         camera: spec.camera,

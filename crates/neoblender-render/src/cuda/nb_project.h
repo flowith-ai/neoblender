@@ -15,8 +15,6 @@ enum ProjectFeatures : uint32_t {
     PROJECT_ONE_DRAW = 1,
     PROJECT_SIMPLE_FILM = 2,
     PROJECT_NO_WALK = 4,
-    PROJECT_NO_GLOW = 8,
-    PROJECT_NO_LAMPS = 16,
 };
 struct ProjectInfo {
     float camera[10][4];
