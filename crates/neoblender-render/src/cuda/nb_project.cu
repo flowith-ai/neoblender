@@ -57,8 +57,49 @@ NB_INLINE float3 environment_radiance(float3 d, bool camera, float2 uv) {
 NB_INLINE float3 shift_origin(float3 p, float3 ng, float3 d) {
     return offset_ray(p, dot(ng, d) < 0.f ? -ng : ng, 0.f);
 }
+// A component-wise product of constant strand transmissions does not
+// depend on traversal order. Never use this shortcut at a varying interface.
+// Payload 0 is reserved for miss. Payload 1 is the interface count or status.
+constexpr unsigned BLOCKED = ~0u, RETRACE = ~1u;
+extern "C" __global__ void __anyhit__fiber_shadow() {
+    auto m = project_mesh(optixGetInstanceId());
+    if (!(m.flags & 1u)) {
+        optixSetPayload_1(BLOCKED);
+        optixTerminateRay();
+        return;
+    }
+    if (!m.stride || !(m.flags & 8u)) {
+        optixSetPayload_1(RETRACE);
+        optixTerminateRay();
+        return;
+    }
+    unsigned count = optixGetPayload_1() + 1;
+    if (count > unsigned(project.info.camera[7][0])) {
+        optixSetPayload_1(BLOCKED);
+        optixTerminateRay();
+        return;
+    }
+    float3 f = f3(__uint_as_float(optixGetPayload_2()), __uint_as_float(optixGetPayload_3()),
+                  __uint_as_float(optixGetPayload_4()));
+    f *= v3(project.buf.nodes + 4 * (m.shader - 1));
+    optixSetPayload_1(count);
+    optixSetPayload_2(__float_as_uint(f.x));
+    optixSetPayload_3(__float_as_uint(f.y));
+    optixSetPayload_4(__float_as_uint(f.z));
+    optixIgnoreIntersection();
+}
 NB_INLINE float3 visibility(float3 o, float3 d, float limit, unsigned depth, float2 window) {
     float3 throughput = f3(1.f);
+    if ((project.info.flags & 16u) && limit > 0.f && project.info.placements) {
+        unsigned a = 0, count = 0, r = __float_as_uint(1.f), g = r, b = r;
+        unsigned flags = OPTIX_RAY_FLAG_ENFORCE_ANYHIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT;
+        optixTrace(project.scene, o, d, 0.f, limit, 0.f, 16, flags, 0, 1, 0, a, count, r, g, b);
+        if (count == BLOCKED) return f3(0.f);
+        if (count != RETRACE) {
+            float3 tr = f3(__uint_as_float(r), __uint_as_float(g), __uint_as_float(b));
+            return maxc(tr) < .0001f ? f3(0.f) : tr;
+        }
+    }
     float start = 0.f;
     for (unsigned k = 0; k <= unsigned(project.info.camera[7][0]) && k < 256; ++k) {
         if (start >= limit) return throughput;
@@ -66,9 +107,13 @@ NB_INLINE float3 visibility(float3 o, float3 d, float limit, unsigned depth, flo
         if (h.inst == ~0u) return throughput;
         ProjectMesh m = project_mesh(h.inst);
         if (!(m.flags & 1)) return f3(0.f);
-        SurfacePoint q = project_point(h, o + d * h.t, -d, m);
-        Surface s = project_surface(h, q, 2u, depth, 0.f, window, SHADOW);
-        throughput *= s.pass;
+        if (m.flags & 8u) {
+            throughput *= v3(project.buf.nodes + 4 * (m.shader - 1));
+        } else {
+            SurfacePoint q = project_point(h, o + d * h.t, -d, m);
+            Surface s = project_surface(h, q, 2u, depth, 0.f, window, SHADOW);
+            throughput *= s.pass;
+        }
         if (maxc(throughput) < .0001f) return f3(0.f);
         start = h.t + fmaxf(1.e-6f, h.t * 2.e-6f);
     }
@@ -119,6 +164,7 @@ NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth) {
     unsigned flags = unsigned(l[4].w), limit = flags >> 7;
     if (limit && depth >= limit) return 0;
     unsigned kind = unsigned(l[0].w);
+    if (depth == 0 && (project.info.flags & 64u)) return 1.f;
     float power = maxc(xyz(l[4]));
     if (kind == 2) return power;
     float3 delta = xyz(l[0]) - p;
@@ -131,12 +177,17 @@ NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth) {
 NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
     ProjectLight sample = {};
     const float4 *lights = reinterpret_cast<const float4 *>(project.buf.lights);
-    float total = 0.f;
-    for (unsigned i = 0; i < project.info.lamps; i++)
-        total += lamp_weight(lights + 7 * i, p, depth);
+    bool uniform = depth == 0 && (project.info.flags & 64u);
+    float total = uniform ? float(project.info.lamps) : 0.f;
+    if (!uniform)
+        for (unsigned i = 0; i < project.info.lamps; i++)
+            total += lamp_weight(lights + 7 * i, p, depth);
     if (total <= 0.f) return sample;
     float draw = u.x * total;
-    for (unsigned i = 0; i < project.info.lamps; ++i) {
+    // Direct sampling of a uniform lamp index avoids two linear scans.
+    unsigned first = uniform ? unsigned(fmaxf(ceilf(draw) - 1.f, 0.f)) : 0u;
+    draw -= float(first);
+    for (unsigned i = first; i < project.info.lamps; ++i) {
         const float4 *l = lights + 7 * i;
         float mass = lamp_weight(l, p, depth);
         draw -= mass;
@@ -149,10 +200,13 @@ NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
         float3 x = xyz(l[1]), y = xyz(l[2]), z = xyz(l[3]);
         float2 disk = project_disk(u.y, u.z);
         if (kind == 2) {
-            sample.dir = safe_normalize(-z + (x * disk.x + y * disk.y) * tanf(.5f * l[2].w));
             sample.distance = 1.e20f;
-            float c = sat(dot(-z, sample.dir)), radius = tanf(.5f * l[2].w);
-            measure = PI_F * radius * radius * c * c * c;
+            // Uniform spherical cap. The half-angle formula also works for small suns.
+            float radius = 2.f * sinf(.25f * l[2].w);
+            float dc = .5f * radius * radius * u.y;
+            float scale = radius * sqrtf(fmaxf(0.f, 1.f - .5f * dc));
+            sample.dir = safe_normalize(-z * (1.f - dc) + (x * disk.x + y * disk.y) * scale);
+            measure = PI_F * radius * radius;
         } else {
             float3 delta = xyz(l[0]) - p;
             float factor;
@@ -255,10 +309,12 @@ NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool 
         if (kind == 2) {
             float c = dot(-d, xyz(l[3]));
             if (!miss || l[2].w <= 0 || c <= cosf(.5f * l[2].w)) continue;
-            float radius = tanf(.5f * l[2].w);
+            // The same cap solid angle and constant radiance as draw_lamp.
+            float radius = 2.f * sinf(.25f * l[2].w);
             area = PI_F * radius * radius;
-            jac = c * c * c;
-            gain = jac;
+            if (area <= 0.f) continue;
+            jac = 1.f;
+            gain = 1.f;
         } else {
             bool point = kind == 1 || kind == 5;
             float3 normal = point ? -safe_normalize(center) : xyz(l[3]);
@@ -280,9 +336,13 @@ NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool 
             gain *= lamp_attenuation(l, distance, d);
         }
         if (pdf > 0.f) {
-            if (total == 0.f)
-                for (unsigned j = 0; j < project.info.lamps; j++)
-                    total += lamp_weight(lights + 7 * j, p, depth - 1);
+            if (total == 0.f) {
+                if (depth == 1 && (project.info.flags & 64u))
+                    total = float(project.info.lamps);
+                else
+                    for (unsigned j = 0; j < project.info.lamps; j++)
+                        total += lamp_weight(lights + 7 * j, p, depth - 1);
+            }
             if (total > 0.f) gain *= power_mis(pdf, lamp_weight(l, p, depth - 1) / (total * area * jac));
         }
         sum += project_clamp(throughput * xyz(l[4]) * (gain / area), clamp);
@@ -540,7 +600,14 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     const auto &info = project.info;
     const auto &cam = info.camera;
     float4 r = next4(rng);
-    float2 window = make_float2((x + r.x) / info.width, 1.f - (y + r.y) / info.height);
+    if (info.flags & 32u) {
+        // Gaussian sigma = width / 4. Match the finite inverse-CDF range of
+        // the shared camera filter and keep the lens samples independent.
+        float extent = cam[7][3] * .3535533905932738f;
+        r.x = .5f + erfinvf((r.x - .5f) * (2.f * 1023.f / 1024.f)) * extent;
+        r.y = .5f + erfinvf((r.y - .5f) * (2.f * 1023.f / 1024.f)) * extent;
+    }
+    float2 window = make_float2((x + r.x) / info.full_width, 1.f - (y + r.y) / info.full_height);
     float3 plane =
         v3(cam[2]) * mixf(cam[4][0], cam[4][2], window.x) + v3(cam[3]) * mixf(cam[4][1], cam[4][3], window.y);
     float2 disk = project_disk(r.z, r.w);
@@ -556,6 +623,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     float3 tp = f3(1.f), radiance = f3(0.f);
     unsigned depth = 0, mask = 1, ray = 1, transparent = 0, counts[3] = {};
     float previous = 0.f, coverage = 1.f;
+    bool in_volume = info.camera_glow[3] > 0.f;
     // Keep the residual of one stratified variate along a chain of
     // null and delta interfaces. Independent decisions at every pane
     // destroy stratification of rare paths (e.g. Fresnel reflection
@@ -565,15 +633,19 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     if (extended) film[3].w += 1.f;
     for (unsigned step = 0; step < 512; ++step) {
         ProjectHit hit = nearest(o, d, start, end, mask);
-        // Coalesce divergent path continuations before invoking the node
-        // interpreter. The hint is advisory. Keep the actual hit and the
-        // original sample stream intact on both SER and older devices.
-        if (depth != 0) {
-            unsigned key = hit.inst == ~0u ? 0u : 1u + (hash_u32(project_mesh(hit.inst).shader) & 127u);
-            optixReorder(key, 8);
-        }
+        // Group similarly sized interpreter loops, including primary rays
+        // through silhouettes and repeated materials with different constants.
+        // This scheduling hint never selects a shader or a random stream.
+        unsigned key = hit.inst == ~0u ? 0u : 1u + ((project_mesh(hit.inst).flags >> 8) & 255u);
+        optixReorder(key, 8);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);
+        // Integrate only to the first visible surface or the far clip.
+        // Transparent surfaces retain the medium and update throughput.
+        if (mask == 1 && in_volume) {
+            float span = fmaxf(0.f, (hit.inst == ~0u ? end : hit.t) - start);
+            radiance += project_clamp(tp * v3(info.camera_glow) * span, cam[8][0]);
+        }
         if (hit.inst == ~0u) {
             float3 sky = project_clamp(tp * environment_radiance(d, mask == 1, window), cam[8][depth > 1 ? 1 : 0]);
             if (mask == 1 && extended) film[3] += f4(sky, 0);
@@ -586,6 +658,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         ProjectMesh m = project_mesh(hit.inst);
         SurfacePoint q = project_point(hit, o + d * hit.t, -d, m);
         Surface s = project_surface(hit, q, ray, depth, next1(rng), window);
+        if (mask == 1 && (m.flags & 16u)) in_volume = !q.back;
         bool provisional = false;
         if (mask == 1) {
             coverage -= avg3(tp) * sat(s.holdout);
@@ -593,7 +666,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             float weight = avg3(tp * opacity);
             if (guide) {
                 float3 n = s.n;
-                guide[0] += f4(clamp3(s.base, 0, 1) * weight, 0);
+                guide[0] += f4(clamp3(s.base + s.diffuse, 0, 1) * weight, 0);
                 guide[1] += f4(f3(dot(n, v3(cam[2])), dot(n, v3(cam[3])), dot(n, v3(cam[1]))) * weight, 0);
             }
             if (extended) {
@@ -670,6 +743,14 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                     s.base *
                     (s.multi ? energy_multiplier(s.rough * s.rough, sat(dot(q.wi, cl.n_spec)), s.base) : f3(1.f));
             }
+            if (!is_zero(s.diffuse)) {
+                cl.wt[S_METAL] = s.base;
+                cl.wt[S_DIFF] = s.diffuse;
+                cl.sw[S_DIFF] = avg3(s.diffuse);
+                cl.sw[S_METAL] = avg3(cl.wt[S_METAL]);
+                cl.sw_sum = cl.sw[S_METAL] + cl.sw[S_DIFF];
+                cl.n = 2;
+            }
             if (s.glass) {
                 // Standalone glass uses the socket color for both reflection
                 // and transmission. Only Principled takes its square root.
@@ -711,7 +792,11 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                     float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
                     contribution *= visibility(org, l.dir, limit, depth, window);
                 }
-                radiance += project_clamp(contribution, cam[8][depth ? 1 : 0]);
+                // We stratify the analytic and mesh proposals, drawing both.
+                // Apply the clamp to each one's share of the original draw.
+                float limit = cam[8][depth ? 1 : 0];
+                if (!depth && info.lamps && info.emitters && (info.flags & 64u)) limit *= .5f;
+                radiance += project_clamp(contribution, limit);
             }
             if (depth >= unsigned(cam[6][0])) break;
             if (!project_sample(cl, s, q.wi, next4(rng), wo, f, pdf, label)) break;
@@ -755,10 +840,10 @@ extern "C" __global__ void __raygen__project() {
             guide[1] = {};
         }
     }
-    float4 sum = film[0];
-    for (unsigned i = 0; i < project.batch; i++) {
-        Sampler rng = sampler_new(x, y, project.info.seed, project.sample + i);
-        sum += project_path(x, y, rng, film, guide, project.sample + i == 0);
-    }
-    film[0] = sum;
+    // Film indexing is local. Match rays, random numbers and texture
+    // differentials to the same pixels in an uncropped render.
+    x += info.left;
+    y += info.top;
+    Sampler rng = sampler_new(x, y, info.seed, project.sample);
+    film[0] += project_path(x, y, rng, film, guide, project.sample == 0);
 }

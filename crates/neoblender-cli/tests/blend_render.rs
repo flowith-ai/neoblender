@@ -277,6 +277,22 @@ fn native_combined_passes_through_the_saved_compositor() {
     assert!(details["timings"]["capture_ms"].as_f64().unwrap() > 0.);
     assert!(details["timings"]["finish_ms"].as_f64().unwrap() > 0.);
     assert!(details["timings"]["trace_gpu_ms"].is_number());
+    if details["engine"] == "neoblender-optix" {
+        for (key, phase) in [
+            ("pipeline_ms", "compile"),
+            ("acceleration_ms", "acceleration"),
+            ("trace_wall_ms", "trace"),
+            ("trace_gpu_ms", "gpu"),
+            ("setup_ms", "setup"),
+        ] {
+            let reported = details["timings"][key].as_f64().unwrap();
+            let native = details["optix"]["seconds"][phase].as_f64().unwrap();
+            assert!(
+                reported > 0. && (reported - native * 1000.).abs() < 1e-5,
+                "{key} {reported} vs {native}s"
+            );
+        }
+    }
     let mut reader = png::Decoder::new(fs::File::open(dir.join("negative.png")).unwrap())
         .read_info()
         .unwrap();
@@ -386,9 +402,9 @@ fn extra_pass_is_named_and_the_compositor_is_skipped() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3 and a supported Metal or OptiX device"]
 fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
     let dir = fixture("shutter");
     let output = invoke(&dir, &["shutter.blend", "--out", "view.png", "--samples", "8"], true);
@@ -397,6 +413,14 @@ fn rolled_ortho_tracks_shutter_motion_and_separate_world_rays() {
     assert_eq!(details["shutter"].as_array().unwrap().len(), 8);
     assert_eq!(details["shutter_cache"]["captures"], 1, "{details}");
     assert_eq!(details["shutter_cache"]["deltas"], 7);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let steps = details["optix"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 8);
+        let sum: f64 = steps.iter().map(|s| s["seconds"]["gpu"].as_f64().unwrap()).sum();
+        assert!(sum > 0.);
+        assert!((sum * 1000. - details["timings"]["trace_gpu_ms"].as_f64().unwrap()).abs() < 1.0e-4);
+    }
     assert!(output["warnings"]
         .as_array()
         .unwrap()

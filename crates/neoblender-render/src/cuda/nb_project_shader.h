@@ -28,7 +28,7 @@ NB_INLINE ProjectMesh project_mesh(unsigned inst) {
 // NodePoint. Pixel size depends on the hit, even across transparent sheets.
 NB_INLINE float project_pixel(float3 p) {
     const auto &c = project.info.camera;
-    float dx = (c[4][2] - c[4][0]) / project.info.width, dy = (c[4][3] - c[4][1]) / project.info.height;
+    float dx = (c[4][2] - c[4][0]) / project.info.full_width, dy = (c[4][3] - c[4][1]) / project.info.full_height;
     if (project.info.flags & 1) return .5f * (dx + dy);
     float3 d = p - v3(c[0]);
     float3 v = f3(dot(d, v3(c[2])), dot(d, v3(c[3])), dot(d, v3(c[1])));
@@ -465,7 +465,7 @@ NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
     return v[0] * w.x + v[1] * w.y + v[2] * w.z;
 }
 struct Surface {
-    float3 base, n, coat_normal, emission, pass;
+    float3 base, n, coat_normal, emission, pass, diffuse;
     float spec_level;
     float3 fiber;
     float azimuth, offset;
@@ -790,8 +790,10 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
     }
     Surface s = {};
     s.n = q.n;
+    const float4 *leaves = op;
     float total = 0.f;
     const float *choice = nullptr;
+    bool mapped = false;
     unsigned kind = 0;
     for (unsigned i = 0; i < unsigned(g[11].y); ++i, op += 8) {
         unsigned k = unsigned(op->x);
@@ -839,6 +841,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         if (draw * total < w) {
             choice = in;
             kind = k;
+            mapped = op->z != 0.f;
             s.glossy = k == 2;
             s.multi = op->y == 1;
             s.velvet = k == 8 && s.multi;
@@ -849,9 +852,30 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
 #undef SOCKET
     }
     s.weight = total;
+    if (choice && g[11].y == 2.f) {
+        // A diffuse/GGX pair with a common normal fits the existing closure.
+        // Evaluate both lobes on every light draw. Selecting just the glossy
+        // leaf occasionally gives rare mirror hits the full surface weight.
+        const float4 *d = leaves[0].x == 1 ? leaves : leaves + 8;
+        const float4 *glo = leaves[0].x == 1 ? leaves + 8 : leaves;
+        if (d->x == 1 && glo->x == 2 && glo->y == 0) {
+            const float *di = reinterpret_cast<const float *>(d + 1);
+            const float *gi = reinterpret_cast<const float *>(glo + 1);
+            float wd = regs[unsigned(di[0])].x, wg = regs[unsigned(gi[0])].x;
+            if (wd > 0 && wg > 0 && di[2] == gi[2] && regs[unsigned(gi[3])].x > 0 &&
+                regs[unsigned(di[27])].x == 0 && maxc(xyz(regs[unsigned(di[1])])) > 0) {
+                s.diffuse = max3(f3(0.f), xyz(regs[unsigned(di[1])])) * wd;
+                choice = gi;
+                kind = 2;
+                s.glossy = true;
+                s.weight = 1.f;
+            }
+        }
+    }
     if (choice) {
 #define SOCKET(k) regs[unsigned(choice[k])]
         s.base = max3(f3(0.f), xyz(SOCKET(1)));
+        if (!is_zero(s.diffuse)) s.base *= SOCKET(0).x;
         s.rough = sat(SOCKET(3).x);
         s.metal = kind == 2 ? 1.f : kind == 0 ? sat(SOCKET(5).x) : 0.f;
         s.eta = kind == 0 || kind == 3 || kind == 4 ? fmaxf(.01f, SOCKET(4).x) : 1.f;
@@ -862,7 +886,10 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         s.coat_normal = is_zero(cn) ? q.n : safe_normalize(cn);
         s.spec_level = kind == 0 ? SOCKET(16).x : .5f;
         float3 n = xyz(SOCKET(2));
-        if (!is_zero(n) && dot(n, q.wi) > 0.f && dot(n, q.ng) > 0.f) s.n = safe_normalize(n);
+        // A tangent-space normal can point below the smooth horizon at
+        // grazing incidence. Replacing it with q.n erases dark texels.
+        // Geometry and the specular reflection guard still use q.ng.
+        if (!is_zero(n) && (mapped || (dot(n, q.wi) > 0.f && dot(n, q.ng) > 0.f))) s.n = safe_normalize(n);
         s.translucent = kind == 5;
         s.glass = kind == 3 || kind == 4;
         s.refract = kind == 4;

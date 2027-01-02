@@ -5,6 +5,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{collections::BTreeSet, fs};
 
+mod exposure;
+pub use exposure::Exposure;
+use exposure::{Film, Layout, Step};
+
 type Row = [f32; 4];
 #[derive(Deserialize)]
 struct Asset {
@@ -16,6 +20,8 @@ struct Asset {
 }
 #[derive(Deserialize)]
 struct Spec {
+    border: Option<[u32; 4]>,
+    camera_medium: Option<usize>,
     width: u32,
     height: u32,
     camera: [Row; 10],
@@ -30,6 +36,10 @@ struct Spec {
     camera_environment: Option<[u32; 3]>,
     #[serde(default)]
     orthographic: bool,
+    #[serde(default)]
+    pixel_filter: String,
+    #[serde(default)]
+    light_tree: bool,
     #[serde(default)]
     equidistant: bool,
     #[serde(default)]
@@ -67,6 +77,22 @@ struct Emitter {
     area: f32,
 }
 
+fn film_window(width: u32, height: u32, border: Option<[u32; 4]>) -> Result<[u32; 4], String> {
+    let window @ [left, top, w, h] = border.unwrap_or([0, 0, width, height]);
+    if !(1..=65536).contains(&width)
+        || !(1..=65536).contains(&height)
+        || left >= width
+        || top >= height
+        || w == 0
+        || h == 0
+        || w > width - left
+        || h > height - top
+    {
+        return Err("invalid OptiX film window".into());
+    }
+    Ok(window)
+}
+
 #[repr(C)]
 struct Info {
     camera: [Row; 10],
@@ -86,8 +112,14 @@ struct Info {
     mattes: u32,
     normal: u32,
     guides: u32,
+    // Local film, full sensor. The window origin is measured from top left.
+    left: u32,
+    top: u32,
+    full_width: u32,
+    full_height: u32,
+    camera_glow: Row,
 }
-const _: () = assert!(std::mem::size_of::<Info>() == 240);
+const _: () = assert!(std::mem::size_of::<Info>() == 272);
 const _: () = assert!(std::mem::size_of::<Mesh>() == 32);
 
 unsafe extern "C" {
@@ -99,6 +131,7 @@ unsafe extern "C" {
         bytes: *const usize,
         film: *mut f32,
         seconds: *mut f64,
+        cancelled: Option<extern "C" fn() -> i32>,
         error: *mut u8,
         capacity: i32,
     ) -> i32;
@@ -154,6 +187,7 @@ struct Material {
     channels: usize,
     strand_channels: Option<[u32; 2]>,
     power: f32,
+    glow: Option<Row>,
 }
 
 // Project-only annotations on the validated program. Shadow rays consume
@@ -174,6 +208,10 @@ fn mark_dependencies(rows: &mut [Row]) {
         i += 4 + rows[i][2] as usize;
     }
     for _ in 0..rows[11][1] as usize {
+        // Tag a direct Normal Map socket in the unused leaf header. Do
+        // not change register alpha or infer the node type from RGB values.
+        let normal = rows[i + 1][2] as usize;
+        rows[i][2] = u8::from(rows[i][0] == 0. && normal < count && rows[headers[normal]][0] == 14.) as f32;
         let (shadow, light): (&[usize], &[usize]) = match rows[i][0] as u32 {
             0 => (&[0, 7], &[0, 7, 23, 24]),
             6 => (&[0, 1], &[]),
@@ -195,6 +233,109 @@ fn mark_dependencies(rows: &mut [Row]) {
             uses[arg as usize] |= mask;
         }
     }
+}
+
+// A path switch can make shadow throughput constant even on a textured
+// surface. Propagate only values proved independent of the intersection.
+// Leave unrecognized data and nontrivial arithmetic to the device.
+fn uniform_shadow(rows: &[Row]) -> Option<Row> {
+    let mut regs: [Option<Row>; 192] = [None; 192];
+    let mut i = 12;
+    for dst in 0..rows[11][0] as usize {
+        let arg = |n: usize| regs[rows[i + 1][n] as usize];
+        let mode = rows[i][1] as u32;
+        let value = match rows[i][0] as u32 {
+            0 => Some(rows[i + 4]),
+            36 if mode < 8 => Some([u32::from(mode == 1) as f32; 4]),
+            3 => {
+                let a = arg(0).map(|r| r[0]);
+                let b = arg(1).map(|r| r[0].clamp(0., 1.));
+                let factor = b.map(|x| if mode == 0 { 1. - x } else { x });
+                match (a, factor) {
+                    (Some(0.), _) | (_, Some(0.)) => Some([0.; 4]),
+                    (Some(x), Some(y)) => Some([x * y; 4]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        regs[dst] = value;
+        i += 4 + rows[i][2] as usize;
+    }
+    let mut out = [0.; 4];
+    for _ in 0..rows[11][1] as usize {
+        let socket = |n: usize| regs[rows[i + 1 + n / 4][n % 4] as usize];
+        let kind = rows[i][0] as u32;
+        if matches!(kind, 0 | 6 | 11..=13) {
+            let alpha = if kind == 0 {
+                1. - socket(7)?[0].clamp(0., 1.)
+            } else {
+                1.
+            };
+            if alpha != 0. {
+                let w = socket(0)?[0].max(0.) * alpha;
+                if w > 0. {
+                    let base = if kind == 6 { socket(1)? } else { [1.; 4] };
+                    for c in 0..3 {
+                        out[c] = base[c].max(0.).mul_add(w, out[c]);
+                    }
+                }
+            }
+        }
+        i += 8;
+    }
+    out[..3].iter().all(|&v| (0. ..=1.).contains(&v)).then_some(out)
+}
+
+// The zero-density Principled Volume limit of the instanced renderer.
+// Prove spatial constancy and the camera-ray gate from the validated graph.
+// Other media must stay on the explicitly diagnosed fallback.
+fn camera_glow(graph: &Value) -> Option<Row> {
+    let [leaf] = graph["leaves"].as_array()?.as_slice() else {
+        return None;
+    };
+    if leaf[0] != 13 {
+        return None;
+    }
+    let ops = graph["ops"].as_array()?;
+    let node = |r: &Value| ops.get(r.as_u64()? as usize);
+    let constant = |r: &Value| -> Option<Row> {
+        let op = node(r)?;
+        if op[0] != "constant" {
+            return None;
+        }
+        serde_json::from_value(op[3][0].clone()).ok()
+    };
+    let args = &leaf[2];
+    if constant(&args[3])?[0] != 0. || constant(&args[0])?[0] != 1. {
+        return None;
+    }
+    let mut color = constant(&args[23])?;
+    let strength = node(&args[24])?;
+    let camera = |op: &Value| op[0] == "path" && op[1] == 0;
+    let scale = if camera(strength) {
+        1.
+    } else if strength[0] == "math" && strength[1] == 2 {
+        let a = &strength[2][0];
+        let b = &strength[2][1];
+        if camera(node(a)?) {
+            constant(b)?[0]
+        } else if camera(node(b)?) {
+            constant(a)?[0]
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    for v in &mut color[..3] {
+        *v *= scale;
+        if !v.is_finite() || *v < 0. {
+            return None;
+        }
+    }
+    color[3] = 0.;
+    Some(color)
 }
 
 // Keep diagnostics next to the interpreter's accepted subset. A node outside
@@ -280,6 +421,7 @@ fn material(
     };
     let mut program = Program::read_instanced(dir, input, atlas)?;
     mark_dependencies(&mut program.rows);
+    let glow = camera_glow(graph);
     let mut emissive = false;
     for leaf in graph["leaves"].as_array().ok_or("missing surface closures")? {
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;
@@ -299,7 +441,8 @@ fn material(
             8 => "Sheen (diffuse)",
             9 => "Toon (diffuse)",
             10 => continue,
-            11..=13 => "volume boundary (no volume transport)",
+            13 if glow.is_some() => continue,
+            11..=13 => "volume boundary (no scattering, extinction or general emission)",
             14 => continue,
             15 => "Principled Hair (diffuse fiber)",
             _ => return Err(format!("unsupported closure {kind}")),
@@ -317,10 +460,18 @@ fn material(
     if mask > 65535 {
         return Err("invalid compositor mask".into());
     }
+    let shadow = program.transparent.then(|| uniform_shadow(&program.rows)).flatten();
+    if let Some(transmittance) = shadow {
+        nodes.push(transmittance);
+    }
     let offset = u32::try_from(nodes.len()).map_err(|_| "node offset overflow")?;
     let attrs = program.rows[11][3] as usize;
     let channels = m["channels"].as_array().map_or(0, Vec::len);
+    // The checked interpreter is limited to 192 operations. Cache its
+    // length in the mesh record to avoid a dependent global load at SER.
     let flags = ((mask as u32) << 16)
+        | ((ops.len() as u32) << 8)
+        | (u32::from(shadow.is_some()) << 3)
         | u32::from(program.transparent)
         | (u32::from(emissive) << 1)
         | (u32::from(m["channels"][0][0] == "uv") << 2);
@@ -343,6 +494,7 @@ fn material(
             .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
             .transpose()?,
         power,
+        glow,
     })
 }
 
@@ -386,11 +538,35 @@ fn mesh(s: &Asset, m: &Material, sizes: [usize; 4]) -> Result<Mesh, String> {
     })
 }
 
-pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value, String> {
+/// Poll a non-blocking cancellation callback between bounded launches.
+pub fn render_interruptible(
+    dir: &Path,
+    samples: u32,
+    seed: u32,
+    strict: bool,
+    cancelled: Option<extern "C" fn() -> i32>,
+) -> Result<Value, String> {
+    let start = std::time::Instant::now();
+    let (film, mut report) = trace(dir, samples, seed, strict, cancelled, 0)?;
+    film.write(dir)?;
+    report["optix"]["seconds"]["native"] = json!(start.elapsed().as_secs_f64());
+    Ok(report)
+}
+
+fn trace(
+    dir: &Path,
+    samples: u32,
+    seed: u32,
+    strict: bool,
+    cancelled: Option<extern "C" fn() -> i32>,
+    step: usize,
+) -> Result<(Film, Value), String> {
     let start = std::time::Instant::now();
     let file = fs::File::open(dir.join("native.json")).map_err(|e| e.to_string())?;
-    let spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
-    let (w, h) = (spec.width as usize, spec.height as usize);
+    let mut spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    let change = (step != 0).then(|| Step::load(dir, step, &mut spec)).transpose()?;
+    let [left, top, width, height] = film_window(spec.width, spec.height, spec.border)?;
+    let (w, h) = (width as usize, height as usize);
     if !cfg!(target_endian = "little")
         || !(1..=10_000_000).contains(&(w * h))
         || w > 65536
@@ -409,7 +585,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     }
     let device = super::super::gpu()?;
     let mut notes = BTreeSet::new();
-    notes.insert("OptiX preview: fixed samples, box filter, circular lens, approximate light sampling and shadow offsets. No volumetric transport, light tree or shadow terminator correction.".to_string());
+    notes.insert("OptiX preview: fixed samples, circular lens, approximate light sampling and shadow offsets. Volume support is limited to homogeneous camera-only glow. No light tree or shadow terminator correction.".to_string());
     let mut atlas = Atlas::default();
     let mut nodes = Vec::new();
     let mut materials = Vec::new();
@@ -418,7 +594,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
             material(dir, m, &mut atlas, &mut nodes, &mut notes, strict).map_err(|e| format!("{}: {e}", m["name"]))?,
         );
     }
-    let corners = read::<8>(dir, "corners.bin")?;
+    let mut corners = read::<8>(dir, "corners.bin")?;
     let points = read::<4>(dir, "points.bin")?;
     let channels = read::<4>(dir, "channels.bin")?;
     let roots = read::<8>(dir, "roots.bin")?;
@@ -440,17 +616,33 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
             [corners.len(), points.len(), channels.len(), roots.len()],
         )?);
     }
-    let placements = read::<16>(dir, "instances.bin")?;
+    let mut placements = read::<16>(dir, "instances.bin")?;
+    if let Some(delta) = &change {
+        let packet = fs::File::open(dir.join(format!("step-{step}.bin"))).map_err(|e| e.to_string())?;
+        delta.apply(
+            std::io::BufReader::new(packet),
+            &spec.assets,
+            &mut placements,
+            &mut corners,
+        )?;
+    }
     if placements.len() > 1 << 24 {
         return Err("invalid OptiX instance count".into());
     }
+    let mut volume = None;
+    let mut overlapping = false;
     let mut emitters = Vec::new();
     let mut total = 0_f64;
     for (i, a) in placements.iter().enumerate() {
         let id = index(a[12], meshes.len())?;
         index(a[13], 64)?;
         let b = &meshes[id];
-        let power = materials[spec.assets[id].mat].power;
+        let mat = &materials[spec.assets[id].mat];
+        if let Some(mut glow) = mat.glow {
+            glow[3] = u8::from(spec.camera_medium == Some(i)) as f32;
+            overlapping |= volume.replace((id, glow)).is_some();
+        }
+        let power = mat.power;
         if b.stride > 0 || power == 0. || (a[13] as u32) & 14 == 0 {
             continue;
         }
@@ -474,9 +666,13 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     for light in &mut emitters {
         light.cdf /= total as f32;
     }
+    let sampled_world = change
+        .filter(|c| c.world_map)
+        .map(|_| dir.join(format!("world-{step}")));
+    let sky = sampled_world.as_deref().unwrap_or(dir);
     let size = spec.environment.unwrap_or_default();
     let mut world = if spec.environment.is_some() {
-        read::<3>(dir, "world.rgb")?
+        read::<3>(sky, "world.rgb")?
     } else {
         vec![]
     };
@@ -484,8 +680,21 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
         return Err("invalid world map".into());
     }
     let mut flags = u32::from(spec.orthographic);
+    // Sample clamping depends on proposal probabilities. Preserve the
+    // uniform direct-light distribution of projects without a light tree.
+    if !spec.light_tree && spec.camera[8][0] > 0. {
+        flags |= 64;
+    }
+    if spec.pixel_filter == "GAUSSIAN" {
+        flags |= 32;
+    } else if !matches!(spec.pixel_filter.as_str(), "" | "BOX") {
+        notes.insert(format!(
+            "OptiX preview: {} pixel filter is unsupported. Using a box filter.",
+            spec.pixel_filter
+        ));
+    }
     if let Some([x, y, screen]) = spec.camera_environment {
-        let visible = read::<3>(dir, "camera-world.rgb")?;
+        let visible = read::<3>(sky, "camera-world.rgb")?;
         if size != [x, y] || visible.len() != world.len() || screen > 1 {
             return Err("unsupported camera/lighting map layout".into());
         }
@@ -523,10 +732,30 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
         3
     };
     let guides = u32::from(spec.project_guides || spec.project_denoise);
+    // A single closed domain needs one inside/outside bit per camera path.
+    // Do not guess ordering or add emission twice in overlapping domains.
+    let mut camera_glow = [0.; 4];
+    if let Some((id, glow)) = volume {
+        if overlapping || meshes[id].stride != 0 {
+            let reason = "OptiX preview: camera volume emission skipped, requires one closed mesh domain";
+            if strict {
+                return Err(reason.into());
+            }
+            notes.insert(reason.to_owned());
+        } else {
+            meshes[id].flags |= 16;
+            camera_glow = glow;
+        }
+    }
     let info = Info {
+        camera_glow,
         camera: spec.camera,
-        width: spec.width,
-        height: spec.height,
+        width,
+        height,
+        left,
+        top,
+        full_width: spec.width,
+        full_height: spec.height,
         samples,
         seed,
         world: size,
@@ -560,7 +789,11 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     let bytes = buffers.map(<[u8]>::len);
     let mut film = vec![[0_f32; 4]; w * h * (planes + 2 * guides) as usize];
     let mut error = [0; 4096];
-    let mut seconds = [0_f64; 3];
+    // Compile, acceleration, synchronized trace, device events, time to
+    // first launch, input transfers and film readback. Setup includes this
+    // Rust reader as well as the native pipeline and acceleration work.
+    let mut seconds = [0_f64; 7];
+    seconds[4] = start.elapsed().as_secs_f64();
     let ptx = include_bytes!(concat!(env!("OUT_DIR"), "/nb_project.ptx"));
     // SAFETY: fixed-width POD ABI, spans checked above. nbc_project waits for
     // all copies and launches before returning, including on error.
@@ -573,6 +806,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
             bytes.as_ptr(),
             film.as_mut_ptr().cast(),
             seconds.as_mut_ptr(),
+            cancelled,
             error.as_mut_ptr(),
             error.len() as i32,
         )
@@ -583,38 +817,34 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     if film.iter().flatten().any(|v| !v.is_finite()) {
         return Err("nonfinite OptiX film".into());
     }
-    let (film, aux) = film.split_at(w * h * planes as usize);
-    fs::write(dir.join("combined-0.film"), cast_slice(film)).map_err(|e| e.to_string())?;
-    let guide = |i: usize| {
-        aux.chunks_exact(2)
-            .map(|p| std::array::from_fn::<_, 3, _>(|j| p[i][j] / samples as f32))
-            .collect::<Vec<_>>()
+    let layout = Layout {
+        w,
+        h,
+        planes,
+        denoise: spec.project_denoise,
+        save_guides: spec.project_guides,
+        mattes: spec.project_mattes,
+        normal: spec.project_normal,
     };
-    let albedo = guide(0);
-    let normal = guide(1);
-    if spec.project_guides {
-        for (name, values) in [("albedo.rgb", &albedo), ("normal.rgb", &normal)] {
-            fs::write(dir.join(name), cast_slice(values)).map_err(|e| e.to_string())?;
-        }
-    }
     if spec.project_denoise {
-        let rgb = film
-            .iter()
-            .step_by(planes as usize)
-            .map(|v| std::array::from_fn(|i| v[i] / samples as f32))
-            .collect::<Vec<_>>();
-        let clean = crate::oidn::denoise(w, h, &rgb, Some(&albedo), Some(&normal), samples)
-            .ok_or("project requires OpenImageDenoise; install OIDN or use --no-denoise")?;
-        fs::write(dir.join("denoised.rgb"), cast_slice(&clean)).map_err(|e| e.to_string())?;
         notes.insert("OptiX preview: OIDN with first-surface albedo and camera-space normals".into());
     }
-    Ok(
+    Ok((
+        Film {
+            layout,
+            samples,
+            data: film,
+        },
         json!({"warnings":notes,"denoiser":if spec.project_denoise{"oidn_guided"}else{"none"},"shared_filter":false,
+            "pipeline_ready_ms":seconds[0]*1000., "bvh_ready_ms":seconds[1]*1000.,
+            "load_ms":seconds[4]*1000., "trace_ms":[seconds[3]*1000.], "ms":[seconds[2]*1000.],
         "optix":{"device":device,"geometry_structures":meshes.len(),"instances":placements.len(),
             "unique_triangles":corners.len()/3,"curve_points":points.len(),"mesh_lights":emitters.len(),
             "input_bytes":bytes.iter().sum::<usize>(),
-            "seconds":{"compile":seconds[0],"acceleration":seconds[1],"trace":seconds[2],"native":start.elapsed().as_secs_f64()}}}),
-    )
+            "seconds":{"compile":seconds[0],"acceleration":seconds[1],"trace":seconds[2],
+                "gpu":seconds[3],"setup":seconds[4],"upload":seconds[5],"readback":seconds[6],
+                "native":start.elapsed().as_secs_f64()}}}),
+    ))
 }
 
 #[cfg(test)]
