@@ -85,7 +85,7 @@ if req.get("bulk_mesh"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "first_frame"))
     from bulk_mesh import Batch
 from render_tangent import mikk_on_render_triangles, submit
-from strand_cache import StrandWriter, checked_paths, checked_roots, copy_paths
+from strand_cache import StrandWriter, checked_paths, checked_roots, copy_paths, curve_batches
 
 base = Path(req["base"]) if req.get("base") else None
 version = bpy.app.build_hash.decode()
@@ -810,6 +810,108 @@ def paths(o, ps, emitter_start):
         stats["points"] += total * stride
 
 
+def modern_curves(o):
+    """Copy the render component (including generated hair), in object space."""
+    curves = o.data
+    count = len(curves.curves)
+    if not count:
+        return []
+    n = len(curves.points)
+    if n + 2 * count + stats["points"] > 44000000:
+        raise ValueError(f"{o.name_full}: curve allocation budget")
+    offsets = data(curves.curve_offset_data, "value", 1, np.int32).ravel()
+    if len(offsets) != count + 1 or offsets[-1] != n:
+        raise ValueError(f"{o.name_full}: invalid curve offsets")
+    attrs = curves.attributes
+    coords = data(attrs["position"].data, "vector", 3)
+    radius = attrs.get("radius")
+    radii = data(radius.data, "value").ravel() if radius else np.full(n, 0.005, np.float32)
+    face = attrs.get("material_index")
+    slots = data(face.data, "value", 1, np.int32).ravel() if face else np.zeros(count, np.int32)
+    cyclic = attrs.get("cyclic")
+    if cyclic and data(cyclic.data, "value", 1, np.bool_).any():
+        issue = f"{o.name_full} / Curves: cyclic strands treated as open hair"
+        if project.strict:
+            raise ValueError(issue)
+        project.notes.add(issue)
+    if np.any(np.diff(offsets) < 2):
+        project.notes.add(f"{o.name_full} / Curves: skipping strands with fewer than two points")
+    if not n:
+        return []
+    lo, hi = coords.min(axis=0), coords.max(axis=0)
+    channels = {}
+
+    def values(name, material, kind):
+        if name not in channels:
+            attr = attrs.get(name)
+            fmt = {
+                "FLOAT2": ("vector", 2), "FLOAT_VECTOR": ("vector", 3),
+                "FLOAT_COLOR": ("color", 4), "BYTE_COLOR": ("color", 4),
+                "FLOAT": ("value", 1), "INT": ("value", 1),
+            }
+            if not attr or attr.domain not in ("POINT", "CURVE") or attr.data_type not in fmt:
+                if material:
+                    project.missing_channel(material, kind, name, attr)
+                return None
+            field, width = fmt[attr.data_type]
+            arr = data(attr.data, field, width, np.int32 if attr.data_type == "INT" else np.float32)
+            if attr.domain == "POINT":
+                issue = f"{o.name_full} / {name}: varying Curves attribute sampled at the root"
+                if project.strict:
+                    raise ValueError(issue)
+                project.notes.add(issue)
+                arr = arr[np.minimum(offsets[:-1], n - 1)]
+            channels[name] = np.repeat(arr, 3, axis=1) if width == 1 else arr
+        return channels[name]
+
+    uv = values("surface_uv_coordinate", None, "uv")
+    assets_here = []
+    for slot, step, order in curve_batches(offsets, slots):
+        if not 0 <= slot < len(o.material_slots):
+            if slot:
+                issue = f"{o.name_full} / Curves: missing material slot {slot}"
+                if project.strict:
+                    raise ValueError(issue)
+                project.notes.add(f"{issue}, using first available surface")
+            slot = 0
+        mat = o.material_slots[slot].material if o.material_slots else None
+        m = bind(mat, lo, hi, o)
+        project.strand_diagnostics(m, curves.name)
+        mode = m["channels"]
+        arrays = [values(name, m, kind) for kind, name in mode]
+        if len(mode) > 1:
+            m["strand_channels"] = [stats["extra"], stats["strands"]]
+        block = max(1, 262144 // step)
+        for start in range(0, len(order), block):
+            ids = order[start : start + block]
+            ix = offsets[ids, None] + np.arange(step, dtype=np.int32)
+            root = np.zeros((len(ids), 8), np.float32)
+            root[:, 3] = -1 - ids
+            if uv is not None:
+                root[:, :2] = uv[ids, :2]
+            if len(mode) > 1:
+                packed = np.zeros((len(ids), len(mode), 4), np.float32)
+            for index, arr in enumerate(arrays):
+                if arr is None:
+                    continue
+                if len(mode) == 1 and mode[index][0] == "uv":
+                    root[:, :2] = arr[ids, :2]
+                    continue
+                dst = packed[:, index] if len(mode) > 1 else root[:, 4:8]
+                dst[:, 3] = 1
+                dst[:, :arr.shape[1]] = arr[ids]
+            if len(mode) > 1:
+                packed.tofile(extra)
+                stats["extra"] += len(ids) * len(mode)
+            strands.append(coords[ix], root, radii[ix], modern=True)
+        assets_here.append(len(assets))
+        assets.append(dict(name=curves.name, mat=len(materials) - 1, base=stats["points"],
+                           count=len(order), stride=step + 2, channel=stats["strands"]))
+        stats["points"] += len(order) * (step + 2)
+        stats["strands"] += len(order)
+    return assets_here
+
+
 @timed
 def place(ids, matrix, o, rnd):
     if not ids:
@@ -1094,6 +1196,11 @@ class Export(bpy.types.RenderEngine):
                             o,
                             project.random_id(i) if project else (i.random_id & 0xFFFFFFFF) / 4294967296.0,
                         )
+                    elif project and o.type == "CURVES":
+                        key = (o.original.as_pointer(), o.data.as_pointer())
+                        if key not in seen:
+                            seen[key] = modern_curves(o)
+                        place(seen[key], matrix, o, project.random_id(i))
                     elif o.type in ("VOLUME", "POINTCLOUD", "CURVES", "META"):
                         message = f"{o.name_full}: unsupported {o.type} geometry"
                         if not project or project.strict:
