@@ -1240,3 +1240,24 @@ print(
     ),
     flush=True,
 )
+
+
+# The CLI can keep this Blender process as its color-managed film writer.
+# Only signal after closing the entire snapshot. No GPU work or project
+# scripts run here while the parent owns the film.
+if project and req.get("retain_writer"):
+    import os
+    import runpy
+
+    summary = json.loads((out / "summary.json").read_text())
+    if (
+        len(summary["pass_plan"]) <= 1
+        and not summary.get("bake_fields")
+        and not summary.get("shutter")
+        and stats["corners"] + stats["points"] <= 15_000_000
+    ):
+        (out / "writer-ready").touch(exist_ok=False)
+        if os.read(0, 1) == b"1":
+            view.view_transform, view.look, view.gamma, view.use_curve_mapping = project_view
+            sc.render.use_compositing = project_post
+            runpy.run_path(str(out / "finish.py"), init_globals={"retained_scene": sc})
