@@ -1626,6 +1626,15 @@ fn render_inner<'scope>(
             ribbons::Channels::packed,
         );
         let mut flags = flags | (u32::from(single_owner) << 14);
+        if spec.project
+            && stride != 0
+            && !round_strands
+            && spec.materials[s.mat]["node_graph"]["leaves"]
+                .as_array()
+                .is_some_and(|leaves| leaves.iter().any(|leaf| leaf[0] == 15))
+        {
+            flags |= 1 << 15;
+        }
         if spec.project_mattes != 0 {
             let selected = spec.materials[s.mat]["matte_mask"].as_u64().unwrap_or(0);
             if selected >= 1u64 << spec.project_mattes {

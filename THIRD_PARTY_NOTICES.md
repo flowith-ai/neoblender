@@ -131,3 +131,10 @@ The unmodified `crates/neoblender-render/src/huge/instanced/radial_tiling_shared
 comes from Blender 5.3.0, Cycles kernel source (intern/cycles/kernel/svm).
 Copyright 2024–2025 Blender Authors. Distributed under the Apache License,
 Version 2.0, reproduced in LICENSE. The Metal adaptation is in radial.metal.
+
+## Chiang hair scattering
+
+The Metal project closure in huge/base.metal and material_nodes.metal
+adapts the longitudinal, tilt, sampling and albedo calculations from
+Blender 5.3.0, Cycles kernel closure/bsdf_principled_hair_chiang.h.
+Copyright 2018–2022 Blender Foundation. Apache License, Version 2.0.

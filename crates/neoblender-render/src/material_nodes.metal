@@ -1696,13 +1696,28 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
             radial=clamp(radial,.001f,1.f);
             float scale=.62665707f*(radial*(.265f+1.194f*radial)+5.372f*pow(radial,22.f));
             float primary=fiber_variance(max(.001f,beta*(1.f-saturate(NODE_F(6)))));
-            float4 params=float4(max(blur,scale),max(blur,primary),0.f,1.f);
+            float4 params=float4(max(blur,scale),max(blur,primary),NODE_F(10),1.f);
             float3 tangent=q.channelStride?q.t:q.fiberTangent;
             // The common fiber basis uses the opposite sign from ribbon v's
             // offset in the azimuthal scattering formula.
             float3 side=safe_normalize(cross(tangent,wi))*q.ribbonHeight;
+            float variance=fiber_variance(beta);
+#ifdef NB_PROJECT_CAPTURE
+            // Sampling is proportional to the closure weight, whereas the
+            // denoising feature represents the fiber's directional albedo.
+            float eta=max(1.0001f,ior);
+            float3 guide=w;
+            if(want){
+                float ct=sqrt(saturate(1.f-dot(wi,tangent)*dot(wi,tangent)));
+                float cg=sqrt(saturate(1.f-dot(side,side)));
+                guide*=exp(-abs(extinction)*fiber_scale(variance))+fresnel_dielectric(ct*cg,eta).x;
+            }
+            push_lobe(cl,Lobe{K_FIBER,max(blur,variance),eta,avg3(w),tangent,side,
+                              extinction*extinction,params,float2(0),w},guide,primary,want,aov);
+#else
             node_push(cl,aov,want,K_FIBER,tangent,extinction*extinction,w,
-                      max(blur,fiber_variance(beta)),max(1.0001f,ior),side,params,0.f,w);
+                      max(blur,variance),max(1.0001f,ior),side,params,0.f,w);
+#endif
             continue;
         }
         if(kind==14u){

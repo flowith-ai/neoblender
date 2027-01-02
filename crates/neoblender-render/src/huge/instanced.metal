@@ -305,6 +305,11 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
         // An eye-facing hemisphere rejects illumination from behind
         // the fiber even when it is above the local strand horizon.
         q.ng=q.n;
+        // A flat ribbon faces each incoming ray. Its edge moves when
+        // the ray turns. Preserve the signed impact height for Chiang,
+        // but anchor the next scattering event on the invariant fiber
+        // axis so tangent transmission does not leak past adjacent hair.
+        if(mesh.flags&32768u)q.p=center;
 #endif
 #else
         q.p=center;
