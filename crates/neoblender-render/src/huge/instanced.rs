@@ -1682,13 +1682,8 @@ fn render_inner<'scope>(
         // Serial traversal has no stage fence. A strip crossing a dense
         // groom can take several times as long as nearby background rows.
         // Cap expanded paths before committing the full bounce loop.
-        // Short transparent paths already fence between wave stages.
-        // A local 4K serial probe underfills each queue, and can still
-        // time out if the first two stages share a single command.
         let paths = if features.portals {
             paths.min(4096)
-        } else if short_curves {
-            paths.min(12 << 10)
         } else if !wave && !dense_curves && c.strands >= 1 << 16 {
             paths.min(4096)
         } else if long_serial {
@@ -2760,6 +2755,10 @@ fn render_inner<'scope>(
                         let first_row = *cursor;
                         let wanted = if profile {
                             end
+                        } else if short_curves && phase == 0 {
+                            bands::short_wave_rows(w * group, end - first_row, throttle.get().active(), |n, ms| {
+                                scheduler.measured_below(first_row, n, ms)
+                            })
                         } else if local_groom && phase == 0 {
                             scheduler.groom_rows(first_row, end - first_row, throttle.get().active())
                         } else {

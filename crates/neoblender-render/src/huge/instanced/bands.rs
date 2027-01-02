@@ -27,6 +27,34 @@ pub(super) fn wave_head(short_curves: bool, measured_fast: bool) -> usize {
     }
 }
 
+/// The dense part of a transparent groom can remain expensive after
+/// cutting a neighbouring band in half. Probe unseen rows at 4K paths,
+/// shrink hot rows locally, and use only measured headroom to expand.
+/// A prefix without a complete measurement must fail the predicate.
+pub(super) fn short_wave_rows(stride: u32, remaining: u32, pressure: bool, below: impl Fn(u32, f64) -> bool) -> u32 {
+    let probe = (4096 / stride).max(1).min(remaining);
+    if pressure {
+        return probe.div_ceil(2);
+    }
+    if !below(probe, f64::INFINITY) {
+        return probe;
+    }
+    if !below(probe, 88.) {
+        return probe.div_ceil(2);
+    }
+    let mut lo = probe;
+    let mut hi = (12288 / stride).max(1).min(remaining);
+    while lo < hi {
+        let row = lo + (hi - lo).div_ceil(2);
+        if below(row, 70.) {
+            lo = row;
+        } else {
+            hi = row - 1;
+        }
+    }
+    lo
+}
+
 /// Long curve waves are split by hard fences. Charging the sum of
 /// every submitted command to a single launch makes the next strip
 /// unnecessarily narrow. Allow at most three command budgets per band
@@ -95,6 +123,21 @@ mod tests {
         assert_eq!(wave_head(false, false), 2);
         assert_eq!(wave_head(true, true), 4);
         assert_eq!(wave_head(false, true), 4);
+    }
+
+    #[test]
+    fn short_waves_do_not_expand_across_an_unseen_or_expensive_boundary() {
+        let rows =
+            |known, ms: f64| short_wave_rows(1024, 16, false, |n, limit| n <= known && ms * f64::from(n) < limit);
+        assert_eq!(rows(0, 0.), 4);
+        assert_eq!(rows(5, 0.5), 5);
+        assert_eq!(rows(16, 0.5), 12);
+        assert_eq!(rows(16, 8.), 8);
+        assert_eq!(rows(16, 20.), 4);
+        assert_eq!(rows(16, 24.), 2);
+        assert_eq!(short_wave_rows(1024, 16, true, |_, _| true), 2);
+        assert_eq!(short_wave_rows(8192, 1, false, |_, _| false), 1);
+        assert_eq!(short_wave_rows(1024, 0, false, |_, _| true), 0);
     }
 
     #[test]
