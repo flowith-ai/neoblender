@@ -34,6 +34,8 @@ struct Spec {
     #[serde(default)]
     pixel_filter: String,
     #[serde(default)]
+    light_tree: bool,
+    #[serde(default)]
     equidistant: bool,
     #[serde(default)]
     light_links: bool,
@@ -578,6 +580,11 @@ pub fn render_interruptible(
         return Err("invalid world map".into());
     }
     let mut flags = u32::from(spec.orthographic);
+    // Sample clamping depends on proposal probabilities. Preserve the
+    // uniform direct-light distribution of projects without a light tree.
+    if !spec.light_tree && spec.camera[8][0] > 0. {
+        flags |= 64;
+    }
     if spec.pixel_filter == "GAUSSIAN" {
         flags |= 32;
     } else if !matches!(spec.pixel_filter.as_str(), "" | "BOX") {

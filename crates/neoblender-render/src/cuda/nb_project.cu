@@ -164,6 +164,7 @@ NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth) {
     unsigned flags = unsigned(l[4].w), limit = flags >> 7;
     if (limit && depth >= limit) return 0;
     unsigned kind = unsigned(l[0].w);
+    if (depth == 0 && (project.info.flags & 64u)) return 1.f;
     float power = maxc(xyz(l[4]));
     if (kind == 2) return power;
     float3 delta = xyz(l[0]) - p;
@@ -176,12 +177,17 @@ NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth) {
 NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
     ProjectLight sample = {};
     const float4 *lights = reinterpret_cast<const float4 *>(project.buf.lights);
-    float total = 0.f;
-    for (unsigned i = 0; i < project.info.lamps; i++)
-        total += lamp_weight(lights + 7 * i, p, depth);
+    bool uniform = depth == 0 && (project.info.flags & 64u);
+    float total = uniform ? float(project.info.lamps) : 0.f;
+    if (!uniform)
+        for (unsigned i = 0; i < project.info.lamps; i++)
+            total += lamp_weight(lights + 7 * i, p, depth);
     if (total <= 0.f) return sample;
     float draw = u.x * total;
-    for (unsigned i = 0; i < project.info.lamps; ++i) {
+    // Direct sampling of a uniform lamp index avoids two linear scans.
+    unsigned first = uniform ? unsigned(fmaxf(ceilf(draw) - 1.f, 0.f)) : 0u;
+    draw -= float(first);
+    for (unsigned i = first; i < project.info.lamps; ++i) {
         const float4 *l = lights + 7 * i;
         float mass = lamp_weight(l, p, depth);
         draw -= mass;
@@ -330,9 +336,13 @@ NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool 
             gain *= lamp_attenuation(l, distance, d);
         }
         if (pdf > 0.f) {
-            if (total == 0.f)
-                for (unsigned j = 0; j < project.info.lamps; j++)
-                    total += lamp_weight(lights + 7 * j, p, depth - 1);
+            if (total == 0.f) {
+                if (depth == 1 && (project.info.flags & 64u))
+                    total = float(project.info.lamps);
+                else
+                    for (unsigned j = 0; j < project.info.lamps; j++)
+                        total += lamp_weight(lights + 7 * j, p, depth - 1);
+            }
             if (total > 0.f) gain *= power_mis(pdf, lamp_weight(l, p, depth - 1) / (total * area * jac));
         }
         sum += project_clamp(throughput * xyz(l[4]) * (gain / area), clamp);
@@ -774,7 +784,11 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                     float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
                     contribution *= visibility(org, l.dir, limit, depth, window);
                 }
-                radiance += project_clamp(contribution, cam[8][depth ? 1 : 0]);
+                // We stratify the analytic and mesh proposals, drawing both.
+                // Apply the clamp to each one's share of the original draw.
+                float limit = cam[8][depth ? 1 : 0];
+                if (!depth && info.lamps && info.emitters && (info.flags & 64u)) limit *= .5f;
+                radiance += project_clamp(contribution, limit);
             }
             if (depth >= unsigned(cam[6][0])) break;
             if (!project_sample(cl, s, q.wi, next4(rng), wo, f, pdf, label)) break;
