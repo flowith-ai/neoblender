@@ -66,6 +66,10 @@ struct ProjectGpu {
         d[2].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
         d[2].hitgroup.moduleCH = module;
         d[2].hitgroup.entryFunctionNameCH = "__closesthit__mesh";
+        if (hair) {
+            d[2].hitgroup.moduleAH = module;
+            d[2].hitgroup.entryFunctionNameAH = "__anyhit__fiber_shadow";
+        }
         d[3] = d[2];
         d[3].hitgroup.moduleIS = curves;
         d[3].hitgroup.entryFunctionNameCH = "__closesthit__strand";
@@ -124,7 +128,10 @@ struct ProjectGpu {
         size_t start = 0;
         for (unsigned i = 0; i < p.info.meshes; ++i) {
             const auto &m = src.mesh[i];
-            unsigned flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+            bool uniformFiber = m.stride && (m.flags & 8u);
+            unsigned flags = uniformFiber ? OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL
+                                          : OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+            if (uniformFiber) p.info.flags |= 16u;
             CUdeviceptr vb, width;
             OptixBuildInput bi = {};
             if (!m.stride) {

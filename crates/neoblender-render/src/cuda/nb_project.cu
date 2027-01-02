@@ -57,8 +57,49 @@ NB_INLINE float3 environment_radiance(float3 d, bool camera, float2 uv) {
 NB_INLINE float3 shift_origin(float3 p, float3 ng, float3 d) {
     return offset_ray(p, dot(ng, d) < 0.f ? -ng : ng, 0.f);
 }
+// A component-wise product of constant strand transmissions does not
+// depend on traversal order. Never use this shortcut at a varying interface.
+// Payload 0 is reserved for miss. Payload 1 is the interface count or status.
+constexpr unsigned BLOCKED = ~0u, RETRACE = ~1u;
+extern "C" __global__ void __anyhit__fiber_shadow() {
+    auto m = project_mesh(optixGetInstanceId());
+    if (!(m.flags & 1u)) {
+        optixSetPayload_1(BLOCKED);
+        optixTerminateRay();
+        return;
+    }
+    if (!m.stride || !(m.flags & 8u)) {
+        optixSetPayload_1(RETRACE);
+        optixTerminateRay();
+        return;
+    }
+    unsigned count = optixGetPayload_1() + 1;
+    if (count > unsigned(project.info.camera[7][0])) {
+        optixSetPayload_1(BLOCKED);
+        optixTerminateRay();
+        return;
+    }
+    float3 f = f3(__uint_as_float(optixGetPayload_2()), __uint_as_float(optixGetPayload_3()),
+                  __uint_as_float(optixGetPayload_4()));
+    f *= v3(project.buf.nodes + 4 * (m.shader - 1));
+    optixSetPayload_1(count);
+    optixSetPayload_2(__float_as_uint(f.x));
+    optixSetPayload_3(__float_as_uint(f.y));
+    optixSetPayload_4(__float_as_uint(f.z));
+    optixIgnoreIntersection();
+}
 NB_INLINE float3 visibility(float3 o, float3 d, float limit, unsigned depth, float2 window) {
     float3 throughput = f3(1.f);
+    if ((project.info.flags & 16u) && limit > 0.f && project.info.placements) {
+        unsigned a = 0, count = 0, r = __float_as_uint(1.f), g = r, b = r;
+        unsigned flags = OPTIX_RAY_FLAG_ENFORCE_ANYHIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT;
+        optixTrace(project.scene, o, d, 0.f, limit, 0.f, 16, flags, 0, 1, 0, a, count, r, g, b);
+        if (count == BLOCKED) return f3(0.f);
+        if (count != RETRACE) {
+            float3 tr = f3(__uint_as_float(r), __uint_as_float(g), __uint_as_float(b));
+            return maxc(tr) < .0001f ? f3(0.f) : tr;
+        }
+    }
     float start = 0.f;
     for (unsigned k = 0; k <= unsigned(project.info.camera[7][0]) && k < 256; ++k) {
         if (start >= limit) return throughput;
@@ -66,9 +107,13 @@ NB_INLINE float3 visibility(float3 o, float3 d, float limit, unsigned depth, flo
         if (h.inst == ~0u) return throughput;
         ProjectMesh m = project_mesh(h.inst);
         if (!(m.flags & 1)) return f3(0.f);
-        SurfacePoint q = project_point(h, o + d * h.t, -d, m);
-        Surface s = project_surface(h, q, 2u, depth, 0.f, window, SHADOW);
-        throughput *= s.pass;
+        if (m.flags & 8u) {
+            throughput *= v3(project.buf.nodes + 4 * (m.shader - 1));
+        } else {
+            SurfacePoint q = project_point(h, o + d * h.t, -d, m);
+            Surface s = project_surface(h, q, 2u, depth, 0.f, window, SHADOW);
+            throughput *= s.pass;
+        }
         if (maxc(throughput) < .0001f) return f3(0.f);
         start = h.t + fmaxf(1.e-6f, h.t * 2.e-6f);
     }

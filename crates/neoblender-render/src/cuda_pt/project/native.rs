@@ -220,6 +220,58 @@ fn mark_dependencies(rows: &mut [Row]) {
     }
 }
 
+// A path switch can make shadow throughput constant even on a textured
+// surface. Propagate only values proved independent of the intersection.
+// Leave unrecognized data and nontrivial arithmetic to the device.
+fn uniform_shadow(rows: &[Row]) -> Option<Row> {
+    let mut regs: [Option<Row>; 192] = [None; 192];
+    let mut i = 12;
+    for dst in 0..rows[11][0] as usize {
+        let arg = |n: usize| regs[rows[i + 1][n] as usize];
+        let mode = rows[i][1] as u32;
+        let value = match rows[i][0] as u32 {
+            0 => Some(rows[i + 4]),
+            36 if mode < 8 => Some([u32::from(mode == 1) as f32; 4]),
+            3 => {
+                let a = arg(0).map(|r| r[0]);
+                let b = arg(1).map(|r| r[0].clamp(0., 1.));
+                let factor = b.map(|x| if mode == 0 { 1. - x } else { x });
+                match (a, factor) {
+                    (Some(0.), _) | (_, Some(0.)) => Some([0.; 4]),
+                    (Some(x), Some(y)) => Some([x * y; 4]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        regs[dst] = value;
+        i += 4 + rows[i][2] as usize;
+    }
+    let mut out = [0.; 4];
+    for _ in 0..rows[11][1] as usize {
+        let socket = |n: usize| regs[rows[i + 1 + n / 4][n % 4] as usize];
+        let kind = rows[i][0] as u32;
+        if matches!(kind, 0 | 6 | 11..=13) {
+            let alpha = if kind == 0 {
+                1. - socket(7)?[0].clamp(0., 1.)
+            } else {
+                1.
+            };
+            if alpha != 0. {
+                let w = socket(0)?[0].max(0.) * alpha;
+                if w > 0. {
+                    let base = if kind == 6 { socket(1)? } else { [1.; 4] };
+                    for c in 0..3 {
+                        out[c] = base[c].max(0.).mul_add(w, out[c]);
+                    }
+                }
+            }
+        }
+        i += 8;
+    }
+    out[..3].iter().all(|&v| (0. ..=1.).contains(&v)).then_some(out)
+}
+
 // Keep diagnostics next to the interpreter's accepted subset. A node outside
 // it cannot silently turn into a zero-valued socket.
 fn material(
@@ -340,10 +392,15 @@ fn material(
     if mask > 65535 {
         return Err("invalid compositor mask".into());
     }
+    let shadow = program.transparent.then(|| uniform_shadow(&program.rows)).flatten();
+    if let Some(transmittance) = shadow {
+        nodes.push(transmittance);
+    }
     let offset = u32::try_from(nodes.len()).map_err(|_| "node offset overflow")?;
     let attrs = program.rows[11][3] as usize;
     let channels = m["channels"].as_array().map_or(0, Vec::len);
     let flags = ((mask as u32) << 16)
+        | (u32::from(shadow.is_some()) << 3)
         | u32::from(program.transparent)
         | (u32::from(emissive) << 1)
         | (u32::from(m["channels"][0][0] == "uv") << 2);

@@ -151,3 +151,34 @@ fn validate_sensor_window_before_allocating_the_local_film() {
         assert!(film_window(256, 192, Some(window)).is_err());
     }
 }
+
+#[test]
+fn shadow_folding_requires_proven_bounded_transmission() {
+    let mut rows = vec![[0.; 4]; 12];
+    rows[11] = [4., 1., 0., 0.];
+    for value in [[1.; 4], [0.6, 0.2, 1., 1.]] {
+        rows.extend([[0.; 4]; 4]);
+        let base = rows.len() - 4;
+        rows[base][2] = 1.;
+        rows.push(value);
+    }
+    let path = rows.len();
+    rows.extend([[0.; 4]; 8]);
+    rows[path] = [36., 1., 0., 0.];
+    rows[path + 4] = [3., 1., 0., 0.];
+    rows[path + 5] = [0., 2., 0., 0.];
+    let leaf = rows.len();
+    rows.extend([[0.; 4]; 8]);
+    rows[leaf][0] = 6.;
+    rows[leaf + 1] = [3., 1., 0., 0.];
+    assert_eq!(uniform_shadow(&rows), Some([0.6, 0.2, 1., 0.]));
+    rows[path][1] = 0.;
+    assert_eq!(uniform_shadow(&rows), Some([0.; 4]));
+    rows[path][1] = 9.;
+    assert_eq!(uniform_shadow(&rows), None);
+    rows[path][1] = 1.;
+    rows[21][0] = 1.2;
+    assert_eq!(uniform_shadow(&rows), None);
+    rows[17][0] = 15.;
+    assert_eq!(uniform_shadow(&rows), None);
+}
