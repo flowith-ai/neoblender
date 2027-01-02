@@ -56,7 +56,9 @@ for every artifact in input order.
 
 Unsupported operations are deliberately not silently emulated. The historical corpus contains substantial uses of armatures, advanced constraints/parenting, arbitrary camera motion, custom node graphs and deprecated Blender operators; native *script* coverage is lower than the coverage of common bpy call names. Run the offline inventory in `bench/bpy_compat_bench.py --inventory-only --out /path/to/results`. Its kernel pass count comes from actual `--check-native` runs, not just Python capture. `bench/bpy_followup_geometry.py` compares newly accepted fixture families against the resident Blender path.
 
-For isolated local Blender sessions, set `NEOBLENDER_BLENDER_SOCKET=/tmp/neoblender-example.sock`. Unix-domain socket paths have a small platform-specific maximum length; the bridge rejects overlong paths before launching a daemon and reaps a newly launched daemon if startup fails.
+On Unix the default Blender worker is shared by matching CLI builds, Blender runtimes and bridge sources in the same checkout. Concurrent launches share one worker. A changed version starts separately, so an earlier export can finish. Managed workers stop after 10 idle minutes (`NEOBLENDER_BLENDER_IDLE` in positive integer seconds, read at startup). A worker from before this change is left alone.
+
+To pin a session to a caller-managed socket, set `NEOBLENDER_BLENDER_SOCKET=/tmp/neoblender-example.sock`. This opts out of automatic version selection and idle expiry. Use `neoblender blender shutdown` with the same setting to end that session. Unix-domain socket paths have a small platform-specific maximum length; the bridge rejects overlong paths before launching a daemon and reaps a newly launched daemon if startup fails.
 
 ### Zoom and focus pulls
 

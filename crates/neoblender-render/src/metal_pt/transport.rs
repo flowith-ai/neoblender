@@ -502,7 +502,7 @@ impl Trace {
                     },
                 );
                 enc.endEncoding();
-                cb.commit();
+                crate::metal_work::commit(&cb)?;
                 commands.push(cb);
             }
             s.finish_trace(&commands).map_err(|e| e.to_string())?;

@@ -264,6 +264,8 @@ fn api() -> Option<&'static Api> {
 }
 
 fn new_device(api: &'static Api, ty: i32, kind: &'static str) -> Option<Mutex<Device>> {
+    #[cfg(target_os = "macos")]
+    let _worker = (kind != "cpu").then(crate::metal_work::worker).transpose().ok()?;
     let dev = unsafe { (api.oidnNewDevice)(ty) };
     finish_device(api, dev, kind)
 }
@@ -273,8 +275,7 @@ fn finish_device(api: &'static Api, dev: Handle, kind: &'static str) -> Option<M
         return None;
     }
     unsafe { (api.oidnCommitDevice)(dev) };
-    let mut msg: *const c_char = std::ptr::null();
-    if unsafe { (api.oidnGetDeviceError)(dev, &mut msg) } != 0 {
+    if !unsafe { setup_ok(api, dev, kind) } {
         return None;
     }
     Some(Mutex::new(Device {
@@ -366,6 +367,7 @@ fn gpu_device() -> Option<&'static Mutex<Device>> {
         #[cfg(target_os = "macos")]
         if neoblender_ir::envvar::var_os("OIDN_OWN_QUEUE").is_none() {
             if let (Some(f), Some(q)) = (api.oidnNewMetalDevice, crate::metal_pt::queue_ptr()) {
+                let _worker = crate::metal_work::worker().ok()?;
                 let dev = unsafe { f(&q, 1) };
                 if let Some(d) = finish_device(api, dev, "metal") {
                     return Some(d);
@@ -574,6 +576,10 @@ static BUILDING: Mutex<Vec<Key>> = Mutex::new(Vec::new());
 
 /// Build + warm a Metal plan for `key` on a background thread (at most one per key).
 fn spawn_gpu_build(key: Key) {
+    #[cfg(target_os = "macos")]
+    let Ok(worker) = crate::metal_work::worker() else {
+        return;
+    };
     {
         let Ok(mut b) = BUILDING.lock() else { return };
         if b.contains(&key) {
@@ -582,6 +588,8 @@ fn spawn_gpu_build(key: Key) {
         b.push(key);
     }
     std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let _worker = worker;
         if let Some(gd) = gpu_device() {
             if let Ok(mut d) = gd.lock() {
                 if !d.plans.iter().any(|plan| plan.key == key) {
@@ -733,7 +741,7 @@ impl Plan {
             if b.is_null() {
                 // The first allocation can fail before there is a plan to
                 // release. Consume its setup error on this same thread.
-                let _ = check_device(api, dev);
+                let _ = setup_ok(api, dev, kind);
                 return None;
             }
             Some(b)
@@ -810,7 +818,7 @@ impl Plan {
         })();
         // Drain the setup error even if allocation returned a null handle.
         // Otherwise it can be mistaken for a later execution failure.
-        if check_device(api, dev).is_err() || ok.is_none() {
+        if !setup_ok(api, dev, kind) || ok.is_none() {
             plan.release(api);
             return None;
         }
@@ -822,6 +830,17 @@ impl Plan {
 enum PlanError {
     Unavailable,
     Device(String),
+}
+
+unsafe fn setup_ok(api: &Api, dev: Handle, _kind: &str) -> bool {
+    let status = check_device(api, dev);
+    #[cfg(target_os = "macos")]
+    if _kind == "metal" {
+        if let Err(PlanError::Device(message)) = &status {
+            crate::metal_work::setup_error(message);
+        }
+    }
+    status.is_ok()
 }
 
 unsafe fn check_device(api: &Api, dev: Handle) -> Result<(), PlanError> {
@@ -894,9 +913,13 @@ impl Drop for StillPlan {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn prepare_glass_plan(w: usize, h: usize) -> StillPlan {
+    let Ok(worker) = crate::metal_work::worker() else {
+        return StillPlan(None);
+    };
     let job = std::thread::Builder::new()
         .name("oidn-still-plan".into())
         .spawn(move || {
+            let _worker = worker;
             let start = std::time::Instant::now();
             let key: Key = (w, h, 6, Guides::BalancedPrefilter, true, true, None);
             if device().is_none() {
@@ -1102,6 +1125,17 @@ unsafe fn execute_plan(
     normal: Option<&[[f32; 3]]>,
     execution: Execution,
 ) -> Result<Vec<[f32; 3]>, PlanError> {
+    // OIDN submits its own Metal buffers. Hold an admission through its
+    // synchronous execution (or explicit async fence), including readback.
+    #[cfg(target_os = "macos")]
+    let metal = if d.kind == "cpu" {
+        None
+    } else {
+        Some((
+            crate::metal_work::worker().map_err(PlanError::Device)?,
+            crate::metal_work::Epoch::current(),
+        ))
+    };
     // Scope includes filter setup, transfers, both guide prefilters and colour.
     // Count one physical command window for the entire film, across all tiles.
     #[cfg(all(target_os = "macos", feature = "bench-oidn-commands"))]
@@ -1171,6 +1205,18 @@ unsafe fn execute_plan(
         )
     } else {
         execute_full(api, dev, d.kind, plan, color, albedo, normal, reuse, edit, dbg)
+    };
+    #[cfg(target_os = "macos")]
+    let out = if let Some((mut worker, epoch)) = metal {
+        if let Err(PlanError::Device(message)) = &out {
+            worker.device_error(message);
+        }
+        out.and_then(|pixels| {
+            epoch.check().map_err(PlanError::Device)?;
+            crate::metal_work::checked_rgb(pixels).map_err(PlanError::Device)
+        })
+    } else {
+        out
     };
     // Discard the entire plan, including the guide snapshot, on failure.
     if out.is_err() {

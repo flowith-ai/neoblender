@@ -89,6 +89,8 @@ pub(crate) fn isolated_dielectrics(tris: &[PackedTri], transmissive: impl Fn(u32
     struct Patch {
         min: [f32; 3],
         max: [f32; 3],
+        normal_min: [f32; 3],
+        normal_max: [f32; 3],
     }
     struct Cluster {
         object: u32,
@@ -122,11 +124,21 @@ pub(crate) fn isolated_dielectrics(tris: &[PackedTri], transmissive: impl Fn(u32
             }
         };
         if c.faces.len() % PATCH == 0 {
-            c.patches.push(Patch { min: a, max: b });
+            c.patches.push(Patch {
+                min: a,
+                max: b,
+                normal_min: t.geo_n,
+                normal_max: t.geo_n,
+            });
+        }
+        if !t.geo_n.iter().all(|v| v.is_finite()) {
+            return false;
         }
         let patch = c.patches.last_mut().unwrap();
         c.faces.push(i);
         for k in 0..3 {
+            patch.normal_min[k] = patch.normal_min[k].min(t.geo_n[k]);
+            patch.normal_max[k] = patch.normal_max[k].max(t.geo_n[k]);
             patch.min[k] = patch.min[k].min(a[k]);
             patch.max[k] = patch.max[k].max(b[k]);
             c.min[k] = c.min[k].min(a[k]);
@@ -163,6 +175,20 @@ pub(crate) fn isolated_dielectrics(tris: &[PackedTri], transmissive: impl Fn(u32
             broad_budget = left;
             for (patch, faces) in c.patches.iter().zip(c.faces.chunks(PATCH)) {
                 if disjoint(patch.min, patch.max) {
+                    continue;
+                }
+                // When a dense shell shrinks inside the ray offset, every
+                // patch passes the spatial test. Bound the same dot product
+                // as the face test below, with the minimizing corner of the
+                // normal box. No assumption about unit length or winding.
+                let corner = std::array::from_fn(|k| {
+                    if u.geo_n[k] < 0. {
+                        patch.normal_max[k]
+                    } else {
+                        patch.normal_min[k]
+                    }
+                });
+                if dot(corner, u.geo_n) >= -0.9999 {
                     continue;
                 }
                 let Some(left) = broad_budget.checked_sub(faces.len()) else {
@@ -838,6 +864,17 @@ mod tests {
         }
         assert!(isolated_dielectrics(&scene, glass));
         scene.push(tri(33., true, 1, 33));
+        assert!(!isolated_dielectrics(&scene, glass));
+    }
+
+    #[test]
+    fn dense_parallel_patches_stay_within_budget_and_keep_one_opposing_face() {
+        let glass = |m| m == 1;
+        let mut scene = vec![tri(0.25, false, 1, 1); 8192];
+        scene.extend(vec![tri(0.25, false, 0, 2); 1600]);
+        // More than the face budget, but all normals face the same way.
+        assert!(isolated_dielectrics(&scene, glass));
+        scene[8191] = tri(0.25, true, 1, 1);
         assert!(!isolated_dielectrics(&scene, glass));
     }
 

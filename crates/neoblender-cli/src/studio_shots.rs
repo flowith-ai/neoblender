@@ -3,7 +3,7 @@
 //! the same subject under several `shot(...)` presets, one draft render each, in one picture.
 use neoblender_dsl::SceneSession;
 use neoblender_kernel::evaluate_frame;
-use neoblender_render::{render_pathtrace_with_stats, ImageBuffer, PathTraceOptions, ViewTransform};
+use neoblender_render::{FilmBackground, ImageBuffer, PathTraceOptions, ViewTransform};
 
 /// View transform and exposure for a render: explicit values win, then the scene's grade, then AgX / 0.
 pub fn display_settings(
@@ -88,7 +88,7 @@ pub fn contact_sheet(
             exposure,
             ..PathTraceOptions::default()
         };
-        let (img, _) = render_pathtrace_with_stats(&s.scene, &ev, &opts);
+        let (img, _) = FilmBackground::Scene.render(&s.scene, &ev, &opts)?;
         let (cx, cy) = ((i as u32 % cols) * cell_w, (i as u32 / cols) * (cell_h + LABEL));
         sheet.blit(&img, cx, cy);
         sheet.draw_text_5x7(cx as i32 + 8, (cy + cell_h + 6) as i32, p, [230, 230, 235, 255], 2);

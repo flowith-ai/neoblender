@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
+mod choreography;
 mod editor;
 pub use editor::EditorSession;
 mod generation;
@@ -242,6 +243,27 @@ struct EvalArgs {
 }
 
 impl EvalArgs {
+    /// Required arguments may be positional or named. Optional ones are named.
+    fn validate_args(&self, name: &str, argc: usize, required: &[&str], options: &[&str]) -> Result<(), String> {
+        if self.pos.len() > required.len() || argc != self.pos.len() + self.kw.len() {
+            return Err(format!("{name}: extra positional or duplicate named argument"));
+        }
+        for (i, &key) in required.iter().enumerate() {
+            if self.pos.get(i).is_some() == self.kw.contains_key(key) {
+                return Err(format!("{name}: provide {key} exactly once"));
+            }
+        }
+        if let Some(key) = self
+            .kw
+            .keys()
+            .filter(|k| !required.contains(&k.as_str()) && !options.contains(&k.as_str()))
+            .min()
+        {
+            return Err(format!("{name}: unknown argument '{key}'"));
+        }
+        Ok(())
+    }
+
     fn get(&self, idx: usize, name: &str) -> Option<&Value> {
         self.kw.get(name).or_else(|| self.pos.get(idx))
     }
@@ -2582,6 +2604,22 @@ impl SceneSession {
             }
 
             // === Primitives ===
+            "stencil" => {
+                a.validate_args(name, raw_args.len(), &["text", "height", "depth"], &[])?;
+                let text = a.str_or(0, "text", "")?;
+                let mesh = stencil(&text, a.f64_or(1, "height", 0.)?, a.f64_or(2, "depth", 0.)?)?;
+                Ok(Value::Mesh(MeshPart::from_mesh(mesh)))
+            }
+            "housing" => {
+                a.validate_args(name, raw_args.len(), &["w", "d", "h", "r"], &["edge", "wall", "segs"])?;
+                let [w, d, h, r] = [0, 1, 2, 3].map(|i| a.get(i, ["w", "d", "h", "r"][i]).unwrap());
+                let size = [w.as_f64("w")?, d.as_f64("d")?, h.as_f64("h")?];
+                let radius = r.as_f64("r")?;
+                let edge = a.f64_or(99, "edge", radius.min(size[2]) * 0.12)?;
+                let wall = a.f64_or(99, "wall", 0.)?;
+                let mesh = housing(size, radius, edge, wall, a.count_or(99, "segs", 12)?)?;
+                Ok(Value::Mesh(MeshPart::from_mesh(mesh)))
+            }
             "box" => {
                 let w = a.f64_or(0, "w", 1.0)?;
                 let d = a.f64_or(1, "d", w)?;
@@ -2960,6 +2998,10 @@ impl SceneSession {
             }
 
             // === Animation Verbs ===
+            "rail_points" => choreography::rail_points(a, raw_args.len()),
+            "grid" | "stagger" | "dominoes" | "roll_path" | "follow_cam" | "rail_cam" | "rack_focus" | "dolly_zoom" => {
+                self.choreograph(name, a, raw_args.len())
+            }
             "anim" => self.animate_object(&a, raw_args.len()),
             "anim_cam" => self.animate_camera(&a, raw_args.len()),
             "turntable" => {
@@ -3426,6 +3468,8 @@ impl SceneSession {
                     "set_material",
                     "empty",
                     "pivot",
+                    "stencil",
+                    "housing",
                     "box",
                     "cube",
                     "cyl",
@@ -3450,6 +3494,15 @@ impl SceneSession {
                     "look",
                     "cam",
                     "anim",
+                    "grid",
+                    "stagger",
+                    "dominoes",
+                    "rail_points",
+                    "roll_path",
+                    "follow_cam",
+                    "rail_cam",
+                    "rack_focus",
+                    "dolly_zoom",
                     "anim_cam",
                     "turntable",
                     "orbit_cam",

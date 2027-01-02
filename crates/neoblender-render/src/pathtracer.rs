@@ -47,6 +47,8 @@ mod bump;
 mod cpu_panels;
 mod cpu_samples;
 mod cpu_shutter;
+#[cfg(not(target_family = "wasm"))]
+pub mod playblast;
 pub use cpu_shutter::CameraSequence;
 mod cpu_temporal;
 pub(crate) mod defocus;
@@ -5628,13 +5630,51 @@ pub fn render_pathtrace_with_stats(
     frame: &EvaluatedFrame,
     opts: &PathTraceOptions,
 ) -> (ImageBuffer, PathTraceStats) {
-    let result = render_pathtrace_traced(scene, frame, opts);
-    apply_still_look(scene, opts, result)
+    // Keep the legacy, infallible Rust API's CPU contract. File writers
+    // use FilmBackground::render so they can report an exhausted retry.
+    render_still(scene, frame, opts, false).unwrap_or_else(|error| {
+        eprintln!("nb: {error} Falling back to CPU.");
+        let cpu = PathTraceOptions {
+            device: RenderDevice::Cpu,
+            ..opts.clone()
+        };
+        let result = try_trace(scene, frame, &cpu, false, None, None).expect("CPU fallback always enabled");
+        apply_still_look(scene, opts, result)
+    })
 }
 
 /// Like render_pathtrace_with_stats, but fail before a CPU trace when no
 /// GPU can complete the job. Useful for benchmarks and long references.
 pub fn render_pathtrace_gpu_only(
+    scene: &Scene,
+    frame: &EvaluatedFrame,
+    opts: &PathTraceOptions,
+) -> Result<(ImageBuffer, PathTraceStats), String> {
+    render_still(scene, frame, opts, true)
+}
+
+fn render_still(
+    scene: &Scene,
+    frame: &EvaluatedFrame,
+    opts: &PathTraceOptions,
+    require_gpu: bool,
+) -> Result<(ImageBuffer, PathTraceStats), String> {
+    let metal = opts.trace_device() != Ok(RenderDevice::Cpu);
+    crate::recovery::run(metal, "still rendering", false, |attempt| {
+        let result = if require_gpu {
+            gpu_still_once(scene, frame, opts)?
+        } else {
+            let result = try_trace(scene, frame, opts, attempt.retrying, None, None)?;
+            apply_still_look(scene, opts, result)
+        };
+        // Include guide filtering, post and optional readbacks, even if a
+        // permissive filter policy produced a usable-looking result.
+        attempt.check()?;
+        Ok(result)
+    })
+}
+
+fn gpu_still_once(
     scene: &Scene,
     frame: &EvaluatedFrame,
     opts: &PathTraceOptions,
@@ -5965,16 +6005,6 @@ fn prepare_still_with_motion(
     (ctx, post_rays, aperture, focus)
 }
 
-/// The path-traced picture before `look(...)` (applied by [`render_pathtrace_with_stats`] for stills and by the
-/// video writer per frame).
-fn render_pathtrace_traced(
-    scene: &Scene,
-    frame: &EvaluatedFrame,
-    opts: &PathTraceOptions,
-) -> (ImageBuffer, PathTraceStats) {
-    try_trace(scene, frame, opts, false, None, None).expect("CPU fallback always enabled")
-}
-
 enum FilmPass<'a> {
     Movie,
     // Only the multi-part Metal caustic pass accumulates independent films.
@@ -6066,6 +6096,7 @@ fn try_trace(
     let mut pre_denoised: Option<PreDenoised> = None;
     #[cfg(target_os = "macos")]
     if device != RenderDevice::Cpu && !crate::metal_pt::disabled() {
+        let epoch = crate::metal_work::Epoch::current();
         let cam = crate::metal_pt::Camera {
             eye: eye_f,
             fwd: fwd_f,
@@ -6124,7 +6155,7 @@ fn try_trace(
                 gpu_out = Some((g.color, g.albedo, g.normal));
             }
             Err(e) => {
-                if require_gpu {
+                if require_gpu || (pass.is_none() && epoch.reset()) {
                     return Err(e);
                 }
                 if device == RenderDevice::Gpu || neoblender_ir::envvar::var_os("DEBUG").is_some() {
@@ -7450,7 +7481,11 @@ pub fn prewarm_gpu_for_still(denoise: bool, samples: u32, pixels: usize) {
     }
     #[cfg(target_os = "macos")]
     if RenderDevice::Auto.resolve() != RenderDevice::Cpu && !crate::metal_pt::disabled() {
+        let Ok(worker) = crate::metal_work::worker() else {
+            return;
+        };
         std::thread::spawn(move || {
+            let _worker = worker;
             let _ = crate::metal_pt::device_name();
             if denoise && !denoise_disabled_by_env() && pick_denoiser(true, samples, pixels, false) == Denoiser::MetalNn
             {
@@ -8838,6 +8873,10 @@ pub struct AnimRenderStats {
     /// Wall time for bidirectional reconstruction including sparse tracing.
     pub reproject_host_ms: f64,
     pub frames_rendered: usize,
+    /// Complete frames recovered without tracing them again.
+    pub resumed_frames: usize,
+    /// Timeline frame numbers delivered by CPU after GPU errors.
+    pub fallback_frames: Vec<u32>,
     pub total_tris: usize,
     pub total_moved_tris: usize,
     /// Host update call, including waiting to reuse a geometry slot.
@@ -9427,9 +9466,15 @@ impl AnimSequenceRenderer {
                 obj_inv: inc.obj_inv.clone(),
                 obj_tex: object_texspaces(scene, &inc.obj_ids),
                 env,
+                // Match the CPU shutter and still integrators. An empty
+                // scene here changes both bounce limits and the glossy
+                // response, even when the only light is the world.
+                transport: Transport {
+                    flat_lights: u32::from(lights.flat_lights),
+                    ..Transport::resolve(scene)
+                },
                 lights,
-                transport: Transport::resolve(&Scene::default()),
-                max_bounce: 12,
+                max_bounce: Transport::depth(scene, 12),
                 delta_glass: false,
                 stratify_glass: false,
                 sharp_caustics: false,
@@ -9763,6 +9808,68 @@ impl AnimSequenceRenderer {
         }
     }
 
+    pub(crate) fn save_movie_history(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        #[cfg(target_os = "macos")]
+        if let Some(post) = &self.postprocess {
+            if let Some(metal) = self.zero_copy_post.as_ref().or(post.metal_post.as_ref()) {
+                metal.save(out);
+            } else if let Some(tf) = &post.temporal {
+                tf.save(&post.lens, out);
+            }
+            if let Some(gpu) = &self.gpu {
+                gpu.save_radiance(out)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_movie_history(
+        &mut self,
+        data: &[u8],
+        _scene: &Scene,
+        _prior: Option<&EvaluatedFrame>,
+    ) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(post) = &mut self.postprocess {
+            let width = self.width;
+            let height = self.height;
+            let display_size =
+                std::mem::size_of::<crate::temporal::HistoryHeader>() + 40 * width as usize * height as usize;
+            let (data, raw) = data
+                .split_at_checked(display_size)
+                .ok_or("incomplete display history")?;
+            if !raw.is_empty() {
+                let gpu = self.gpu.as_mut().ok_or("no GPU to restore movie radiance")?;
+                let frame = _prior.ok_or("missing previous movie pose")?;
+                let upd = self.inc.update_for_refit(_scene, frame)?;
+                gpu.update_dirty(_scene, &self.inc.tris, &self.inc.obj_inv, &upd.dirty_ranges)?;
+                let (c, aperture, focus) = resolve_gpu_camera(_scene, frame, width as f64 / height as f64);
+                let cam = crate::metal_pt::Camera {
+                    eye: c.eye,
+                    fwd: c.fwd,
+                    right: c.right,
+                    up: c.up,
+                    half_w: c.half_w,
+                    half_h: c.half_h,
+                    aperture,
+                    focus,
+                };
+                gpu.restore_radiance(&cam, width, height, raw)?;
+            }
+            if let Some(metal) = self.zero_copy_post.as_mut().or(post.metal_post.as_mut()) {
+                return metal.restore(data);
+            }
+            if let Some(tf) = &mut post.temporal {
+                return tf.restore(&mut post.lens, data);
+            }
+        }
+        Err("movie history cannot be restored on the selected device".into())
+    }
+
     pub(crate) fn take_postprocess(&mut self) -> AnimPostprocess {
         self.postprocess.take().expect("postprocess already detached")
     }
@@ -9795,6 +9902,9 @@ impl AnimSequenceRenderer {
         frame_index: usize,
         require_gpu: bool,
     ) -> Result<PendingAnimFrame, String> {
+        // Strict and pipelined video can bypass render_frame. A one-step
+        // exposure still carries a midpoint refit and a start camera.
+        let frame = single_exposure_pose(frame, shutter_subframes, self.samples);
         #[cfg(any(target_os = "macos", feature = "cuda"))]
         let (w, h) = (self.width, self.height);
         #[cfg(any(target_os = "macos", feature = "cuda"))]
