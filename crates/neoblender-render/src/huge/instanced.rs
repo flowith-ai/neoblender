@@ -1424,6 +1424,7 @@ fn render_inner<'scope>(
         reconstruct,
         deferred,
         wave,
+        short_curves,
         query,
         source,
         entries,
@@ -1483,7 +1484,7 @@ fn render_inner<'scope>(
         change.update(dir, step, &spec, &mut placements, &mut corners)?;
     }
     let area_distribution = non_tree_clamp || mesh_only;
-    let draw_mesh = (mesh_only || (non_tree_clamp && wave)) && !shadows.scattering && !optical_tree;
+    let draw_mesh = (mesh_only || (non_tree_clamp && wave && !short_curves)) && !shadows.scattering && !optical_tree;
     let mut area_lights = motion::AreaLights::new(draw_mesh, shading.len());
     if mesh_only {
         area_lights.strength = spec.materials.iter().map(emitter_strength).collect();
@@ -1675,7 +1676,7 @@ fn render_inner<'scope>(
     // A shadow-VM wave normally has a permanent 4K ceiling. For large
     // grooms permit the dense-grid ceiling *only* under the local row
     // budget. Unseen strips retain the original launch bound.
-    let local_groom = dense_curves && !features.portals && (!wave || shadows.fallback);
+    let local_groom = dense_curves && !features.portals && (!wave || shadows.fallback || short_curves);
     let row_limit = if spec.project {
         let paths = bands::project_paths(wave, shadows.fallback && !local_groom, dense_scene);
         // Serial traversal has no stage fence. A strip crossing a dense
