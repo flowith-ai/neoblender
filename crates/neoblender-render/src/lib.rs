@@ -970,6 +970,80 @@ mod tests {
         assert!(psnr > 38., "coated movie differs between devices: {psnr:.2} dB");
     }
 
+    // The light lies below the triangle plane. Only the right half of
+    // this smooth convex patch faces it. Both halves of a flat patch
+    // must stay dark. No motion, neighbouring samples or denoiser needed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_still_sees_grazing_light_on_a_convex_patch() {
+        if crate::gpu_device_name().is_none() {
+            return;
+        }
+        let mut scene = build_rich_test_scene();
+        scene.environment.strength = 0.;
+        scene.objects.retain(|id, _| id == "ground");
+        let patch = scene.objects.get_mut("ground").unwrap();
+        patch.transform = Transform::IDENTITY;
+        scene
+            .materials
+            .insert(patch.material_id.clone(), Material::preset("matte_white"));
+        let id = patch.mesh_id.clone();
+        let mut mesh = TriMesh::new(
+            vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        mesh.source_normals = true;
+        let camera = &mut scene.cameras[0];
+        camera.position = [0., 0., 3.];
+        camera.target = [0.; 3];
+        camera.up = [0., 1., 0.];
+        scene.lights.truncate(1);
+        scene.lights[0].energy = 4.;
+        scene.lights[0].color = [1.; 3];
+        let opts = PathTraceOptions {
+            width: 96,
+            height: 64,
+            samples: 16,
+            denoise: false,
+            device: RenderDevice::Gpu,
+            ..Default::default()
+        };
+        for curved in [false, true] {
+            if curved {
+                mesh.normals = mesh
+                    .positions
+                    .iter()
+                    .map(|p| Vec3::new(p[0], p[1], 4.).normalized().to_array())
+                    .collect();
+            }
+            scene.meshes.insert(id.clone(), mesh.clone());
+            for angle_deg in [0., 1.] {
+                scene.lights[0].kind = LightKind::Sun {
+                    direction: [-1., 0., 0.025],
+                    angle_deg,
+                };
+                let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+                let (img, _) = crate::render_pathtrace_gpu_only(&scene, &frame, &opts).unwrap();
+                let mean = |x: usize| {
+                    let mut sum = 0u32;
+                    for y in 24..40 {
+                        for i in x..x + 8 {
+                            sum += u32::from(img.rgba[4 * (y * 96 + i)]);
+                        }
+                    }
+                    sum / 128
+                };
+                let (left, right) = (mean(20), mean(68));
+                assert!(left < 5, "light crossed the back of the patch: {left}");
+                if curved {
+                    assert!(right > 35, "missing convex light at {angle_deg} degrees: {right}");
+                } else {
+                    assert!(right < 5, "flat patch gained light: {right}");
+                }
+            }
+        }
+    }
+
     // Pinning the two existing defaults used to change the transport
     // convention on raw Metal stills, even with an identical camera,
     // mesh and sampling sequence. A coat makes this easy to detect.
