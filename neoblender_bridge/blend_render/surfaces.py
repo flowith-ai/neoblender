@@ -205,6 +205,9 @@ class ProjectSurface(Surface):
                 name = node.layer_name or "__ACTIVE_COLOR__"
             if name:
                 self.sources[name] = f"{node.name} ({node.type})"
+        if not node.mute and node.type == "UVMAP" and node.uv_map and shift:
+            require(not node.from_instancer, "instancer UV")
+            return self._shifted_uv(node.uv_map, shift)
         if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "OBJECT":
             return self.channel(
                 "object",
@@ -225,7 +228,35 @@ class ProjectSurface(Surface):
             vector = node.inputs["Vector"]
             uv = self.input(vector, shift) if vector.is_linked else self.coord("Generated", shift)
             return self.emit("white", [uv], 4 + int(out.name == "Color"))
-        return self._visit(node, super().output, out, shift)
+        result = self._visit(node, super().output, out, shift)
+        if node.type == "BUMP" and not node.mute:
+            op, _, inputs, _ = self.ops[result]
+            if op == "bump" and len(set(inputs[:3])) == 1 and self.ops[inputs[0]][0] != "constant":
+                warning = f"{node.name}: Height has no spatial derivatives, bump detail may be flat"
+                if warning not in self.issues:
+                    self.issues.append(warning)
+        return result
+
+    def _shifted_uv(self, name, shift):
+        # A named UV layer lives in a separate corner channel. Differentiate
+        # its barycentric interpolation, not the active UV map. Nested bumps
+        # translate in both directions before evaluating the texture.
+        center = self.channel("uv", name, 1)
+        base = self.ops[center][1] - 1
+        if isinstance(shift, tuple):
+            dx, dy = shift
+        else:
+            dx, dy = (self.bump_width, 0) if shift == 1 else (0, self.bump_width)
+        result = center
+        for field, width in ((5, dx), (6, dy)):
+            if width:
+                sample = self.emit("channel_data", mode=base + field, rows=[(width, 0, 0, 0)])
+                if result == center:
+                    result = sample
+                else:
+                    delta = self.emit("vector", [sample, center, self.zero, self.zero], 1)
+                    result = self.emit("vector", [result, delta, self.zero, self.zero], 0)
+        return result
 
     def _object_coordinates(self, node, shift):
         require(not node.from_instancer, "external instancer texture space")

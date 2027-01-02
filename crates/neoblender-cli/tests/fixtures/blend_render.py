@@ -61,6 +61,13 @@ portal.data.cycles.is_portal = True
 portal.data.energy = 100000
 bpy.ops.wm.save_as_mainfile(filepath=str(folder / "rolled camera.blend"))
 
+# Off-center render border. Keep the red marker and reject the green one.
+scene.render.use_border = scene.render.use_crop_to_border = True
+scene.render.border_min_x, scene.render.border_max_x = 0.5, 0.875
+scene.render.border_min_y, scene.render.border_max_y = 0.125, 0.625
+bpy.ops.wm.save_as_mainfile(filepath=str(folder / "crop.blend"))
+scene.render.use_border = scene.render.use_crop_to_border = False
+
 # The compositor should invert the native red and green markers. A
 # disconnected pass must not block Combined.
 scene.render.engine = "CYCLES"

@@ -25,9 +25,29 @@ pub(super) fn fit(widths: &[u32], first: u32, wanted: u32, capacity: u32) -> (u3
     (wanted, pixels)
 }
 
+/// Every live lane can enqueue at most one successor. Once a project
+/// band has fenced the head of its queue, pack a sparse tail into the
+/// work of at most one full stage. Preserve the two-stage base case.
+pub(super) fn tail_stages(primary: u32, alive: u32, remaining: usize) -> usize {
+    primary
+        .checked_div(alive)
+        .map_or(0, |n| remaining.min(n.max(2) as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fenced_tail_never_adds_more_work_than_the_dense_head() {
+        assert_eq!(tail_stages(8192, 0, 11), 0);
+        assert_eq!(tail_stages(8192, 1, 11), 11);
+        assert_eq!(tail_stages(8192, 8100, 11), 2);
+        for lanes in 1..=8192 {
+            let stages = tail_stages(8192, lanes, 11);
+            assert!(stages <= 11 && (stages <= 2 || stages * lanes as usize <= 8192));
+        }
+    }
 
     #[test]
     fn sparse_spans_respect_partial_rows_and_inactive_pixels() {
