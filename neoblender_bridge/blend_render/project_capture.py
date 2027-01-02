@@ -143,7 +143,9 @@ def configure(req):
         f"select one enabled --layer from {[v.name for v in scene.view_layers if v.use]}",
     )
     layer = bpy.context.scene.view_layers[layers[0].name]
-    bpy.context.window.view_layer = layer
+    # Rendering explicitly requests this layer. Activating it in a
+    # window would also build the viewport depsgraph, including modifiers
+    # hidden from the render. Only pencil conversion needs that graph.
     if getattr(layer, "world_override", None):
         scene.world = layer.world_override
     post["compositing"] = bool(post["pass_plan"])

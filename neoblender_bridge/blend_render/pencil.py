@@ -125,6 +125,8 @@ def prepare(scene, layer, notes):
     objects = [obj for obj in layer.objects if obj.type == "GREASEPENCIL" and not obj.hide_render]
     if not objects:
         return False
+    if bpy.context.view_layer != layer:
+        bpy.context.window.view_layer = layer
     graph = bpy.context.evaluated_depsgraph_get()
     pending = []
     for obj in objects:
