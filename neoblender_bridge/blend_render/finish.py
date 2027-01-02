@@ -115,10 +115,11 @@ primary = info["view_layer"]
 load_layer(folder, primary)
 if compositing:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from compositor import compose
+    from compositor import compose, image_only
 
     for name, path in job.get("layer_paths", {}).items():
         load_layer(Path(path), name)
-    compose(scene, scene.view_layers[primary], images, w, h, folder / "result.png")
+    compose(scene, scene.view_layers[primary], images, w, h, folder / "result.png",
+            film_only=image_only(scene, info["pass_plan"]))
 else:
     images[primary, "Image"].save_render(str(folder / "result.png"), scene=scene)

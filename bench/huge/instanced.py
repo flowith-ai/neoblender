@@ -1422,6 +1422,9 @@ if project and req.get("retain_writer"):
             # Depth, Mist and the other saved Render Layers sockets before
             # the compositor substitutes our own input images.
             if summary["compositing"]:
-                sc.render.engine = summary["saved_engine"]
+                from compositor import image_only
+
+                if not image_only(sc, summary["pass_plan"]):
+                    sc.render.engine = summary["saved_engine"]
             sc.render.use_compositing = project_post
             runpy.run_path(str(out / "finish.py"), init_globals={"retained_scene": sc})
