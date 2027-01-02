@@ -1566,9 +1566,8 @@ fn render_inner<'scope>(
         u32::MAX
     };
     // Amortize project stage fences over a full initial camera band.
-    // Dense builds retain their independent queue bound. A transparent
-    // shadow VM can evaluate a full graph per crossing, so keep those
-    // serial bands small. Preserve all per-stage accounting and retries.
+    // Dense builds retain their independent grid bound. Feedback,
+    // per-stage accounting and retry limits can further reduce the band.
     let row_limit = if spec.project {
         let paths = bands::project_paths(wave, shadows.fallback, dense_scene);
         row_limit.min((paths / w / dispatch_lanes).max(1))
