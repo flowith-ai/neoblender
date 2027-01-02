@@ -50,7 +50,7 @@ if req.get("project"):
     # The CLI supplies these modules in its private, embedded bridge.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import project_capture as project
-    from generated_coords import texture_bounds
+    from generated_coords import render_color, texture_bounds
     from surfaces import ProjectSurface
 
     try:
@@ -373,7 +373,7 @@ def channel(mesh, kind, name, corners, ix, material):
     # Cycles looks up the named geometry attribute even for UV Map. A
     # same-name corner color takes priority over an unrelated active UV.
     if project and name == "__ACTIVE_COLOR__":
-        layer = mesh.color_attributes.active_color
+        layer = render_color(mesh.color_attributes)
     else:
         layer = mesh.attributes.get(name)
     formats = {

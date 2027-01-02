@@ -35,6 +35,12 @@ def request_rest_positions(objects):
             obj.add_rest_position_attribute = True
 
 
+def render_color(colors):
+    """Blank Color Attribute names use the render selection, not the paint layer."""
+    index = getattr(colors, "render_color_index", -1)
+    return colors[index] if 0 <= index < len(colors) else colors.active_color
+
+
 def texture_bounds(mesh, lo, hi):
     """Explicit texture space can extend far outside the geometry bounds."""
     if getattr(mesh, "use_auto_texspace", True):
