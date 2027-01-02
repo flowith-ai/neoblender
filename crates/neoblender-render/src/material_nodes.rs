@@ -543,6 +543,12 @@ impl Program {
             // Only v2 instanced Glossy understands distribution 2 (Beckmann).
             let glossy = instanced && graph["version"] == 2 && kind == 2;
             let mode = index(&leaf[1], if glossy { 3 } else { 2 })?;
+            // Ray portals continue the current path across a transparent
+            // boundary. An opaque program drops the continuation in the
+            // visibility path. Only the v2 instanced layout supplies it.
+            if kind == 16 && (graph["version"] != 2 || mode != 0 || desc["node_transparent"] != true) {
+                return Err("ray portal requires a transparent v2 instanced material".into());
+            }
             rows.push([kind as f32, mode as f32, bump_reference as f32, 0.]);
             let mut inputs = [[0.; 4]; 7];
             refs(
@@ -745,6 +751,28 @@ mod tests {
             d["node_graph"]["ops"][i][1] = mode;
         }
         d["node_graph"]["leaves"][0][2][4] = json!(3);
+        assert!(read(&d).is_err());
+    }
+
+    #[test]
+    fn portal_requires_a_transparent_instanced_program_and_checked_sockets() {
+        let mut d = json!({"node_instance":vec![[0.;4];11],"node_transparent":true,
+          "node_graph":{"version":2,"ops":[["constant",0,[],[[1,1,1,1]]]],
+          "leaves":[[16,0,vec![0;28]]]}});
+        let read = |x: &Value| Program::read_instanced(Path::new("."), x, &mut Atlas::default());
+        assert!(Program::read(Path::new("."), &d, &mut Atlas::default()).is_err());
+        let portal = read(&d).unwrap();
+        assert!(portal.transparent && !portal.medium);
+        d["node_transparent"] = json!(false);
+        assert!(read(&d).is_err());
+        d["node_transparent"] = json!(true);
+        d["node_graph"]["leaves"][0][1] = json!(1);
+        assert!(read(&d).is_err());
+        d["node_graph"]["leaves"][0][1] = json!(0);
+        d["node_graph"]["leaves"][0][2][3] = json!(1);
+        assert!(read(&d).is_err());
+        d["node_graph"]["leaves"][0][2][3] = json!(0);
+        d["node_graph"]["leaves"][0][0] = json!(17);
         assert!(read(&d).is_err());
     }
 
