@@ -1482,11 +1482,18 @@ NB_COLD bool select_light(float3 p, float u, uint32_t &idx, float &psel, float3 
         psel = 1.0f;
         return light_local_weight(p, 0u, recv) > 0.0f;
     }
-    // Two passes over the (cheap) weights instead of a local array.
+    // Keep the first four weights in registers. The common small rig no
+    // longer evaluates area, distance and both cosines a second time.
+    // Keep the order of the sum and the selection CDF unchanged.
+    float4 front = make_float4(0.f, 0.f, 0.f, 0.f);
     float sum_w = 0.0f;
     uint32_t n_pos = 0u, last_pos = 0u;
     for (uint32_t i = 0u; i < n; i++) {
         float w = light_local_weight(p, i, recv);
+        if (i == 0u) front.x = w;
+        if (i == 1u) front.y = w;
+        if (i == 2u) front.z = w;
+        if (i == 3u) front.w = w;
         if (w > 0.0f) {
             sum_w += w;
             n_pos += 1u;
@@ -1497,7 +1504,8 @@ NB_COLD bool select_light(float3 p, float u, uint32_t &idx, float &psel, float3 
     const float inv_sum = (1.0f - LIGHT_MIX_FLOOR) / sum_w, floor_p = LIGHT_MIX_FLOOR / (float)n_pos;
     float acc = 0.0f;
     for (uint32_t i = 0u; i < n; i++) {
-        float w = light_local_weight(p, i, recv);
+        float w = i == 0u ? front.x : i == 1u ? front.y : i == 2u ? front.z :
+                  i == 3u ? front.w : light_local_weight(p, i, recv);
         if (w > 0.0f) {
             float prob = w * inv_sum + floor_p;
             acc += prob;

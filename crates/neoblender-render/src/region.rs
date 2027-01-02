@@ -335,6 +335,7 @@ pub fn remember_with_background(
     rec["denoiser"] = json!(st.denoiser);
     rec["denoise_scale"] = json!(st.denoise_scale);
     rec["optix_passes"] = json!(st.optix_passes);
+    rec["optix_narrow_halo"] = json!(st.optix_narrow_halo);
     save_record(pixel_hash(img), &rec);
 }
 
@@ -667,6 +668,7 @@ pub fn render_over_with_background(
     }
     let ropts = PathTraceOptions {
         window: Some(window),
+        optix_narrow_halo: record.as_ref().and_then(|r| r["optix_narrow_halo"].as_bool()),
         optix_passes: record
             .as_ref()
             .and_then(|r| r["optix_passes"].as_u64())
@@ -736,6 +738,7 @@ pub fn render_over_with_background(
         r["denoiser"] = json!(stats.denoiser);
         r["denoise_scale"] = Value::Null;
         r["optix_passes"] = json!(stats.optix_passes);
+        r["optix_narrow_halo"] = json!(stats.optix_narrow_halo);
         r
     });
     save_record(composite_hash, &rec);
