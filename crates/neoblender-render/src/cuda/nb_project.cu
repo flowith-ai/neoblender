@@ -565,13 +565,11 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     if (extended) film[3].w += 1.f;
     for (unsigned step = 0; step < 512; ++step) {
         ProjectHit hit = nearest(o, d, start, end, mask);
-        // Coalesce divergent path continuations before invoking the node
-        // interpreter. The hint is advisory. Keep the actual hit and the
-        // original sample stream intact on both SER and older devices.
-        if (depth != 0) {
-            unsigned key = hit.inst == ~0u ? 0u : 1u + (hash_u32(project_mesh(hit.inst).shader) & 127u);
-            optixReorder(key, 8);
-        }
+        // Primary hits also diverge at fine silhouettes and transparent
+        // boundaries. Regroup every hit before entering the interpreter.
+        // The hint never changes the pixel, sample index or material.
+        unsigned key = hit.inst == ~0u ? 0u : 1u + (hash_u32(project_mesh(hit.inst).shader) & 127u);
+        optixReorder(key, 8);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);
         if (hit.inst == ~0u) {
@@ -755,10 +753,6 @@ extern "C" __global__ void __raygen__project() {
             guide[1] = {};
         }
     }
-    float4 sum = film[0];
-    for (unsigned i = 0; i < project.batch; i++) {
-        Sampler rng = sampler_new(x, y, project.info.seed, project.sample + i);
-        sum += project_path(x, y, rng, film, guide, project.sample + i == 0);
-    }
-    film[0] = sum;
+    Sampler rng = sampler_new(x, y, info.seed, project.sample);
+    film[0] += project_path(x, y, rng, film, guide, project.sample == 0);
 }

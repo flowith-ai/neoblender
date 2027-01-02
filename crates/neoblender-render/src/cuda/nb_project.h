@@ -35,7 +35,7 @@ struct ProjectLaunch {
     ProjectBuffers buf;
     uint64_t scene;
     float *film;
-    uint32_t first, rows, sample, batch;
+    uint32_t first, rows, sample;
 };
 static_assert(sizeof(ProjectInfo) == 240 && sizeof(ProjectMesh) == 32, "project ABI");
 static_assert(sizeof(ProjectBuffers) == 12 * 8, "64-bit project pointers");
