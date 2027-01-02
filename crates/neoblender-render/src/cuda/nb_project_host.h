@@ -178,13 +178,15 @@ struct ProjectGpu {
         temp.free();
     }
 
-    void run(const ProjectInfo &info, const ProjectBuffers &src, const size_t *bytes, float *dst, double *seconds) {
+    void run(const ProjectInfo &info, const ProjectBuffers &src, const size_t *bytes, float *dst, double *seconds,
+             ProjectClock::time_point setup, int (*cancelled)()) {
         ProjectLaunch p = {};
         p.core.tab = g.tab.ptr;
         p.core.sobol = g.sobol.ptr;
         p.core.ftab = g.ftab.ptr;
         p.core.fc_transmission = 1;
         p.info = info;
+        auto start = ProjectClock::now();
         const void *host[12];
         CUdeviceptr device[12];
         memcpy(host, &src, sizeof host);
@@ -194,42 +196,56 @@ struct ProjectGpu {
         }
         memcpy(&p.buf, device, sizeof device);
         CK(cu.cuStreamSynchronize(g.stream));
-        auto start = ProjectClock::now();
+        seconds[5] = project_seconds(start);
+        start = ProjectClock::now();
         if (info.placements) scene(p, src);
         seconds[1] = project_seconds(start);
         const size_t total = size_t(info.width) * info.height * (info.planes + 2 * info.guides) * sizeof(float) * 4;
         film.reserve(total);
         p.film = reinterpret_cast<float *>(film.ptr);
         start = ProjectClock::now();
+        seconds[4] += project_seconds(setup);
         // Bound individual launches on display adapters with a watchdog.
         unsigned rows = 262144 / info.width;
         if (!rows) rows = 1;
         for (p.sample = 0; p.sample < info.samples; p.sample += p.batch) {
             p.batch = std::min(2u, info.samples - p.sample);
             for (p.first = 0; p.first < info.height; p.first += rows) {
+                // All preceding launches have completed at this point.
+                if (cancelled && cancelled()) fail("render interrupted");
                 p.rows = std::min(rows, info.height - p.first);
                 upload(params, &p, sizeof p, g.stream);
+                // The global render lock protects the reusable timing events.
+                CK(cu.cuEventRecord(g.ev[0], g.stream));
                 OX(optixLaunch(pipeline, g.stream, params.ptr, sizeof p, &sbt, info.width, p.rows, 1));
+                CK(cu.cuEventRecord(g.ev[1], g.stream));
                 CK(cu.cuStreamSynchronize(g.stream));
+                float ms = 0.f;
+                CK(cu.cuEventElapsedTime(&ms, g.ev[0], g.ev[1]));
+                seconds[3] += ms * .001;
             }
         }
         seconds[2] = project_seconds(start);
+        start = ProjectClock::now();
         CK(cu.cuMemcpyDtoHAsync(dst, film.ptr, total, g.stream));
         CK(cu.cuStreamSynchronize(g.stream));
+        seconds[6] = project_seconds(start);
     }
 };
 } // namespace
 
 extern "C" int nbc_project(const char *ptx, size_t size, const ProjectInfo *info, const ProjectBuffers *src,
-                           const size_t *bytes, float *film, double *seconds, char *err, int errlen) {
+                           const size_t *bytes, float *film, double *seconds, int (*cancelled)(), char *err, int errlen) {
+    auto setup = ProjectClock::now();
     std::lock_guard<std::mutex> lk(g.mu);
     try {
+        if (cancelled && cancelled()) fail("render interrupted");
         make_current();
         ProjectGpu gpu;
         auto start = ProjectClock::now();
         gpu.compile(ptx, size, bytes[3] != 0);
         seconds[0] = project_seconds(start);
-        gpu.run(*info, *src, bytes, film, seconds);
+        gpu.run(*info, *src, bytes, film, seconds, setup, cancelled);
         return 0;
     } catch (const Fail &f) {
         set_err(err, errlen, f.msg);

@@ -540,7 +540,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     const auto &info = project.info;
     const auto &cam = info.camera;
     float4 r = next4(rng);
-    float2 window = make_float2((x + r.x) / info.width, 1.f - (y + r.y) / info.height);
+    float2 window = make_float2((x + r.x) / info.full_width, 1.f - (y + r.y) / info.full_height);
     float3 plane =
         v3(cam[2]) * mixf(cam[4][0], cam[4][2], window.x) + v3(cam[3]) * mixf(cam[4][1], cam[4][3], window.y);
     float2 disk = project_disk(r.z, r.w);
@@ -755,6 +755,10 @@ extern "C" __global__ void __raygen__project() {
             guide[1] = {};
         }
     }
+    // Film indexing is local. Match rays, random numbers and texture
+    // differentials to the same pixels in an uncropped render.
+    x += info.left;
+    y += info.top;
     float4 sum = film[0];
     for (unsigned i = 0; i < project.batch; i++) {
         Sampler rng = sampler_new(x, y, project.info.seed, project.sample + i);

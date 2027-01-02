@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "macos", feature = "cuda", test))]
 mod diagnostics;
+#[cfg(all(windows, feature = "cuda"))]
+mod interrupt;
 
 pub(crate) fn is_blend(name: &str) -> bool {
     extension(Path::new(name), "blend")
@@ -80,6 +82,8 @@ pub(crate) fn run(input: &Path, args: &[String]) -> Result<(), String> {
         ));
     }
     job["blend"] = json!(project_path(input).map_err(|e| e.to_string())?);
+    #[cfg(all(windows, feature = "cuda"))]
+    let _interrupt = interrupt::watch();
     render(&output, job)
 }
 
@@ -193,7 +197,18 @@ mod project {
                         "blender".into()
                     }
                 });
-            let mut cmd = Command::new(exe);
+            let mut cmd = Command::new(&exe);
+            // On Windows even an exception handler inherited from Blender can
+            // pin its working directory after the writer exits. All project
+            // paths are absolute. Use the executable's directory when known,
+            // never the untrusted input file's directory.
+            #[cfg(windows)]
+            let cwd = Path::new(&exe)
+                .parent()
+                .filter(|dir| dir.is_absolute())
+                .unwrap_or(&self.0);
+            #[cfg(not(windows))]
+            let cwd = &self.0;
             cmd.args([
                 "-b",
                 "--factory-startup",
@@ -208,12 +223,14 @@ mod project {
             .arg("--")
             .arg(job.to_string())
             .env("NB_PACK_IMAGES", "1")
-            .current_dir(&self.0);
+            .current_dir(cwd);
             cmd
         }
 
         fn blender(&self, script: &str, job: &Value) -> Result<(), String> {
             let mut cmd = self.command(script, job);
+            #[cfg(windows)]
+            interrupt::check()?;
             let result = cmd.output().map_err(|e| {
                 format!(
                     "could not start Blender {:?}: {e}. Set NEOBLENDER_BLENDER to Blender 5.3",
@@ -251,6 +268,8 @@ mod project {
             self.1 = Some(child);
             let ready = self.0.join("writer-ready");
             while !ready.try_exists().map_err(|e| e.to_string())? {
+                #[cfg(windows)]
+                interrupt::check()?;
                 if self
                     .1
                     .as_mut()
@@ -536,8 +555,17 @@ mod project {
             #[cfg(not(target_os = "macos"))]
             scratch.preload(job, &details);
             #[cfg(not(target_os = "macos"))]
-            let report = neoblender_render::optix_project::render(&scratch.0, samples, seed, job["strict"] == true)
-                .map_err(native_error)?;
+            let report = neoblender_render::optix_project::render_interruptible(
+                &scratch.0,
+                samples,
+                seed,
+                job["strict"] == true,
+                #[cfg(windows)]
+                Some(interrupt::cancelled),
+                #[cfg(not(windows))]
+                None,
+            )
+            .map_err(native_error)?;
             #[cfg(not(target_os = "macos"))]
             {
                 warnings.extend(
@@ -620,6 +648,8 @@ mod project {
             }
         }
         let start = std::time::Instant::now();
+        #[cfg(windows)]
+        interrupt::check()?;
         let result = scratch.finish(&job).or_else(|error| {
             if details["retained_writer"] != true {
                 return Err(error);
@@ -659,6 +689,8 @@ mod project {
         }
         // Publish atomically on the same filesystem without overwriting a
         // concurrent writer, an existing symlink, or the input via an alias.
+        #[cfg(windows)]
+        interrupt::check()?;
         fs::hard_link(scratch.0.join("result.png"), output)
             .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
         details["samples"] = job["samples"].clone();

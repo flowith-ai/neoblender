@@ -277,6 +277,22 @@ fn native_combined_passes_through_the_saved_compositor() {
     assert!(details["timings"]["capture_ms"].as_f64().unwrap() > 0.);
     assert!(details["timings"]["finish_ms"].as_f64().unwrap() > 0.);
     assert!(details["timings"]["trace_gpu_ms"].is_number());
+    if details["engine"] == "neoblender-optix" {
+        for (key, phase) in [
+            ("pipeline_ms", "compile"),
+            ("acceleration_ms", "acceleration"),
+            ("trace_wall_ms", "trace"),
+            ("trace_gpu_ms", "gpu"),
+            ("setup_ms", "setup"),
+        ] {
+            let reported = details["timings"][key].as_f64().unwrap();
+            let native = details["optix"]["seconds"][phase].as_f64().unwrap();
+            assert!(
+                reported > 0. && (reported - native * 1000.).abs() < 1e-5,
+                "{key} {reported} vs {native}s"
+            );
+        }
+    }
     let mut reader = png::Decoder::new(fs::File::open(dir.join("negative.png")).unwrap())
         .read_info()
         .unwrap();

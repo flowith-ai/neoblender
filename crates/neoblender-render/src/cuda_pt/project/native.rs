@@ -16,6 +16,7 @@ struct Asset {
 }
 #[derive(Deserialize)]
 struct Spec {
+    border: Option<[u32; 4]>,
     width: u32,
     height: u32,
     camera: [Row; 10],
@@ -67,6 +68,22 @@ struct Emitter {
     area: f32,
 }
 
+fn film_window(width: u32, height: u32, border: Option<[u32; 4]>) -> Result<[u32; 4], String> {
+    let window @ [left, top, w, h] = border.unwrap_or([0, 0, width, height]);
+    if !(1..=65536).contains(&width)
+        || !(1..=65536).contains(&height)
+        || left >= width
+        || top >= height
+        || w == 0
+        || h == 0
+        || w > width - left
+        || h > height - top
+    {
+        return Err("invalid OptiX film window".into());
+    }
+    Ok(window)
+}
+
 #[repr(C)]
 struct Info {
     camera: [Row; 10],
@@ -86,8 +103,13 @@ struct Info {
     mattes: u32,
     normal: u32,
     guides: u32,
+    // Local film, full sensor. The window origin is measured from top left.
+    left: u32,
+    top: u32,
+    full_width: u32,
+    full_height: u32,
 }
-const _: () = assert!(std::mem::size_of::<Info>() == 240);
+const _: () = assert!(std::mem::size_of::<Info>() == 256);
 const _: () = assert!(std::mem::size_of::<Mesh>() == 32);
 
 unsafe extern "C" {
@@ -99,6 +121,7 @@ unsafe extern "C" {
         bytes: *const usize,
         film: *mut f32,
         seconds: *mut f64,
+        cancelled: Option<extern "C" fn() -> i32>,
         error: *mut u8,
         capacity: i32,
     ) -> i32;
@@ -386,11 +409,19 @@ fn mesh(s: &Asset, m: &Material, sizes: [usize; 4]) -> Result<Mesh, String> {
     })
 }
 
-pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value, String> {
+/// Poll a non-blocking cancellation callback between bounded launches.
+pub fn render_interruptible(
+    dir: &Path,
+    samples: u32,
+    seed: u32,
+    strict: bool,
+    cancelled: Option<extern "C" fn() -> i32>,
+) -> Result<Value, String> {
     let start = std::time::Instant::now();
     let file = fs::File::open(dir.join("native.json")).map_err(|e| e.to_string())?;
     let spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
-    let (w, h) = (spec.width as usize, spec.height as usize);
+    let [left, top, width, height] = film_window(spec.width, spec.height, spec.border)?;
+    let (w, h) = (width as usize, height as usize);
     if !cfg!(target_endian = "little")
         || !(1..=10_000_000).contains(&(w * h))
         || w > 65536
@@ -525,8 +556,12 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     let guides = u32::from(spec.project_guides || spec.project_denoise);
     let info = Info {
         camera: spec.camera,
-        width: spec.width,
-        height: spec.height,
+        width,
+        height,
+        left,
+        top,
+        full_width: spec.width,
+        full_height: spec.height,
         samples,
         seed,
         world: size,
@@ -560,7 +595,11 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     let bytes = buffers.map(<[u8]>::len);
     let mut film = vec![[0_f32; 4]; w * h * (planes + 2 * guides) as usize];
     let mut error = [0; 4096];
-    let mut seconds = [0_f64; 3];
+    // Compile, acceleration, synchronized trace, device events, time to
+    // first launch, input transfers and film readback. Setup includes this
+    // Rust reader as well as the native pipeline and acceleration work.
+    let mut seconds = [0_f64; 7];
+    seconds[4] = start.elapsed().as_secs_f64();
     let ptx = include_bytes!(concat!(env!("OUT_DIR"), "/nb_project.ptx"));
     // SAFETY: fixed-width POD ABI, spans checked above. nbc_project waits for
     // all copies and launches before returning, including on error.
@@ -573,6 +612,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
             bytes.as_ptr(),
             film.as_mut_ptr().cast(),
             seconds.as_mut_ptr(),
+            cancelled,
             error.as_mut_ptr(),
             error.len() as i32,
         )
@@ -610,10 +650,14 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
     }
     Ok(
         json!({"warnings":notes,"denoiser":if spec.project_denoise{"oidn_guided"}else{"none"},"shared_filter":false,
+            "pipeline_ready_ms":seconds[0]*1000., "bvh_ready_ms":seconds[1]*1000.,
+            "load_ms":seconds[4]*1000., "trace_ms":[seconds[3]*1000.], "ms":[seconds[2]*1000.],
         "optix":{"device":device,"geometry_structures":meshes.len(),"instances":placements.len(),
             "unique_triangles":corners.len()/3,"curve_points":points.len(),"mesh_lights":emitters.len(),
             "input_bytes":bytes.iter().sum::<usize>(),
-            "seconds":{"compile":seconds[0],"acceleration":seconds[1],"trace":seconds[2],"native":start.elapsed().as_secs_f64()}}}),
+            "seconds":{"compile":seconds[0],"acceleration":seconds[1],"trace":seconds[2],
+                "gpu":seconds[3],"setup":seconds[4],"upload":seconds[5],"readback":seconds[6],
+                "native":start.elapsed().as_secs_f64()}}}),
     )
 }
 

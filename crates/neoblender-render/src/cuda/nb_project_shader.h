@@ -28,7 +28,7 @@ NB_INLINE ProjectMesh project_mesh(unsigned inst) {
 // NodePoint. Pixel size depends on the hit, even across transparent sheets.
 NB_INLINE float project_pixel(float3 p) {
     const auto &c = project.info.camera;
-    float dx = (c[4][2] - c[4][0]) / project.info.width, dy = (c[4][3] - c[4][1]) / project.info.height;
+    float dx = (c[4][2] - c[4][0]) / project.info.full_width, dy = (c[4][3] - c[4][1]) / project.info.full_height;
     if (project.info.flags & 1) return .5f * (dx + dy);
     float3 d = p - v3(c[0]);
     float3 v = f3(dot(d, v3(c[2])), dot(d, v3(c[3])), dot(d, v3(c[1])));

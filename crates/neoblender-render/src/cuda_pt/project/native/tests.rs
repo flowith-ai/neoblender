@@ -133,3 +133,21 @@ fn unsupported_socket_reports_the_material_or_fails_in_strict_mode() {
         .any(|n| n.contains("Procedural finish") && n.contains("magic")));
     assert!(apply(true).unwrap_err().contains("magic"));
 }
+
+#[test]
+fn validate_sensor_window_before_allocating_the_local_film() {
+    assert_eq!(film_window(256, 192, None).unwrap(), [0, 0, 256, 192]);
+    for window in [[128, 72, 96, 96], [255, 191, 1, 1], [0, 0, 256, 192]] {
+        assert_eq!(film_window(256, 192, Some(window)).unwrap(), window);
+    }
+    for window in [
+        [0, 0, 0, 2],
+        [0, 0, 4, 0],
+        [0, 191, 4, 2],
+        [255, 0, 2, 2],
+        [u32::MAX, 0, 1, 1],
+        [0, 1, 1, u32::MAX],
+    ] {
+        assert!(film_window(256, 192, Some(window)).is_err());
+    }
+}
