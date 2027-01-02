@@ -2701,11 +2701,13 @@ inline bool smooth_dielectric_receiver(MatG m) {
 // Use the mesh normals before bump mapping. Reject flat faces, sharply
 // tilted normals and points above a vertex tangent plane. Edge differences
 // avoid subtracting large translated positions.
-inline float convex_shadow_height(TriG tri, TriV vertices, float3 bary) {
+inline float convex_shadow_height(TriG tri, TriV vertices, float3 bary, float3 dir) {
     float3 a = float3(tri.n0.xyz), b = float3(tri.n1.xyz), c = float3(tri.n2.xyz);
     float3 ng = tri.gn.xyz;
     if (all(a == b) && all(a == c)) return 0.f;
     if (min(dot(a, ng), min(dot(b, ng), dot(c, ng))) < 0.9f) return 0.f;
+    float3 raw = bary.x * a + bary.y * b + bary.z * c;
+    if (dot(raw, dir) <= 0.f) return 0.f;
     float3 dp = bary.y * vertices.e1.xyz + bary.z * vertices.e2.xyz;
     float3 h = float3(dot(-dp, a), dot(vertices.e1.xyz - dp, b), dot(vertices.e2.xyz - dp, c));
     if (any(h < 0.f)) return 0.f;
@@ -2714,13 +2716,16 @@ inline float convex_shadow_height(TriG tri, TriV vertices, float3 bary) {
 
 // Only direct analytic lighting can see the convex wedge below the face.
 // A perturbed normal alone must not admit a back light. Keep contacts,
-// overlays and transmissive materials on their original surface. Defer the
-// vertex fetch until both the unperturbed and shaded sides agree.
-inline float receiver_lift(thread const Ctx &c, TriG tri, uint index, float3 bary,
-                           MatG m, bool back, float3 raw, float3 n, float side, thread const LightSample &ls) {
-    if (side < 0.f && dot(n, ls.dir) > 0.f && !back && tri.gn.w == 0.f &&
-        ls.emitter < c.P->n_lights && smooth_dielectric_receiver(m) && dot(raw, ls.dir) > 0.f) {
-        return convex_shadow_height(tri, c.triv[index], bary);
+// overlays and transmissive materials on their original surface. Recover
+// the mesh normal only in the wedge, so the shader need not keep it live
+// across closure construction, roulette and light selection.
+inline float receiver_lift(thread const Ctx &c, uint index, float3 bary, MatG m, bool back,
+                           float3 n, float side, thread const LightSample &ls) {
+    if (side < 0.f && dot(n, ls.dir) > 0.f && !back && ls.emitter < c.P->n_lights &&
+        smooth_dielectric_receiver(m)) {
+        TriG tri = c.tris[index];
+        if (tri.gn.w == 0.f)
+            return convex_shadow_height(tri, c.triv[index], bary, ls.dir);
     }
     return 0.f;
 }
@@ -6035,7 +6040,7 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
                     float side = dot(ng, ls.dir);
                     float lift = 0.f;
                     if (!fiber && pair_mix == 0.f && metal <= WEIGHT_CUTOFF)
-                        lift = receiver_lift(c, tri, h.tri, float3(wgt, h.u, h.v), m, backfacing, nraw, n, side, ls);
+                        lift = receiver_lift(c, h.tri, float3(wgt, h.u, h.v), m, backfacing, n, side, ls);
                     float4 fe = eval_closure(cl, wi, ls.dir,0xffffffffu,
                                              background && P.fast_gi.z==11.f && !diffuse_ao ? &diffuse : nullptr, ls.hidden, lift > 0.f);
                     if (!is_zero(fe.xyz)) {
@@ -9656,7 +9661,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                 !reflect_all && !(projected_parent && ls.emitter == lamp) && !(mapped && bounce-start<cap && m.p1.z>0.f && isfinite(ls.dist))) {
                 if (ls.pdf > 0.0f && !is_zero(ls.le)) {
                     float side = dot(ng, ls.dir);
-                    float lift = receiver_lift(c, tri, htri, float3(wgt, wh.yz), m, backfacing, nraw, n, side, ls);
+                    float lift = receiver_lift(c, htri, float3(wgt, wh.yz), m, backfacing, n, side, ls);
                     float4 fe = eval_closure(cl, wi, ls.dir, 0xffffffffu, nullptr, ls.hidden, lift > 0.f);
                     if (!is_zero(fe.xyz)) {
                         float3 tr_med = has_vol ? fog_tr(c,sigma_t,p,ls.dir,ls.dist) : float3(1.0f);

@@ -151,9 +151,12 @@ kernel void shadow_patch(device const uint4 *input [[buffer(0)]],
         output[i] = uint2(0);
         return;
     }
-    float local_h = convex_shadow_height(tri, face, bary);
+    // Isolate the patch fit with front light, then reverse it on the
+    // same convex patch to verify that bump alone cannot grant visibility.
+    float3 dir = input[i].w == 3u ? -g : g;
+    float local_h = convex_shadow_height(tri, face, bary, dir);
     face.v0.xyz = float3(1.e6f);
-    output[i] = as_type<uint2>(float2(local_h, convex_shadow_height(tri, face, bary)));
+    output[i] = as_type<uint2>(float2(local_h, convex_shadow_height(tri, face, bary, dir)));
 }
 "#;
     let slope = 0.2_f32.to_bits();
@@ -166,6 +169,7 @@ kernel void shadow_patch(device const uint4 *input [[buffer(0)]],
         [slope, 0, 1, 0],
         [slope, 0, 0, 1],
         [slope, 0, 0, 2], // metal, glass, alpha
+        [slope, 1, 0, 3], // back light on a convex patch
     ];
     let Some(out) = shader_probe("shadow_patch", kernel, &inputs) else {
         return;
@@ -177,7 +181,7 @@ kernel void shadow_patch(device const uint4 *input [[buffer(0)]],
     let expected = 0.25 * 0.0075 * 0.2 / 1.04_f32.sqrt();
     assert!((height - expected).abs() < 1.0e-6_f32, "{height}");
     assert_eq!(out[0], out[1]);
-    assert_eq!(out[2..], [[0; 2]; 6]);
+    assert_eq!(out[2..], [[0; 2]; 7]);
 }
 
 pub(super) fn strip_flags(samples: u32, has_transmission: bool) -> u32 {
