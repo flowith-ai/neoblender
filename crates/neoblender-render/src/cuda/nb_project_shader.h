@@ -74,8 +74,10 @@ NB_INLINE SurfacePoint project_point(ProjectHit h, float3 p, float3 wi, const Pr
         q.bitangent = cross(q.n, q.tangent);
         q.uv = f3(r[0], r[1], 0);
         q.color = (m.flags & 4u) ? f4(q.uv, 1) : f4(v3(r + 4), r[7]);
-        q.strand = make_float4(mixf(project.buf.arcs[k], project.buf.arcs[k + 1], h.u), r[2], 2 * point.w,
-                               to_unit(hash_u32(unsigned(fabsf(r[3])))));
+        q.strand =
+            make_float4(mixf(project.buf.arcs[k], project.buf.arcs[k + 1], h.u), r[2], 2 * point.w,
+                        r[3] < 0.f ? float(hash_uint3(unsigned(-r[3]) - 1u - 4u, 0u - 4u, 0u - 4u)) / 4294967295.f
+                                   : to_unit(hash_u32(unsigned(r[3]))));
         return q;
     }
     const float *v = project.buf.corners + 8 * (m.base + 3 * h.prim);
@@ -465,6 +467,9 @@ NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
 struct Surface {
     float3 base, n, coat_normal, emission, pass;
     float spec_level;
+    float3 fiber;
+    float azimuth, offset;
+    bool hair;
     float rough, metal, eta, trans, coat, coat_rough, weight, holdout;
     bool translucent, glossy, beckmann, multi, velvet, glass, refract;
     float4 scatter;
@@ -840,6 +845,15 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         s.translucent = kind == 5;
         s.glass = kind == 3 || kind == 4;
         s.refract = kind == 4;
+        s.hair = kind == 14;
+        if (s.hair) {
+            // Legacy Hair BSDF's Normal input denotes the tangent.
+            s.n = q.n;
+            s.fiber = is_zero(n) ? (m.stride ? q.tangent : q.bitangent) : safe_normalize(n);
+            s.offset = is_zero(n) && !m.stride ? 0.f : -SOCKET(5).x;
+            s.azimuth = clampf(SOCKET(4).x, .001f, 1.f) * (s.multi ? -1.f : 1.f);
+            s.rough = fmaxf(s.rough, .001f);
+        }
         float4 scatter = SOCKET(26), profile = SOCKET(27);
         if (kind <= 1 && !m.stride && profile.x == 1.f && profile.y == 0.f &&
             fminf(scatter.x, fminf(scatter.y, scatter.z)) >= 1.e-8f)

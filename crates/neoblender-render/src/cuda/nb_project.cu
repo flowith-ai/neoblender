@@ -296,7 +296,36 @@ NB_INLINE float smith_beckmann(float cosine, float alpha) {
     float a = cosine / (alpha * sqrtf(fmaxf(1.e-12f, 1.f - cosine * cosine)));
     return a >= 1.6f ? 0.f : (1.f - 1.259f * a + .396f * a * a) / fmaxf(1.e-12f, 3.535f * a + 2.181f * a * a);
 }
+// Legacy Hair BSDF in huge/base.metal. Use its longitudinal truncated
+// Cauchy and separate reflection and transmission azimuth distributions.
+NB_INLINE float2 fiber_bounds(const Surface &s, float theta) {
+    float center = .5f * theta - s.offset;
+    return make_float2(atanf((center - .25f * PI_F) / s.rough), atanf((center + .25f * PI_F) / s.rough));
+}
+NB_INLINE float4 fiber_eval(const Surface &s, float3 wi, float3 wo, bool sampled) {
+    float3 t = s.fiber;
+    float a = clampf(dot(t, wi), -1.f, 1.f), b = clampf(dot(t, wo), -1.f, 1.f);
+    float ci = sqrtf(fmaxf(0.f, 1.f - b * b));
+    if (ci < .001f ||
+        (!sampled && ((s.azimuth < 0.f) != (dot(s.n, wo) < 0.f) || (s.azimuth > 0.f && dot(wi - t * a, wo) < 0.f))))
+        return f4(f3(0.f), 0.f);
+    float phi = acosf(clampf(dot(safe_normalize(wi - t * a), safe_normalize(wo - t * b)), -1.f, 1.f));
+    float width = fabsf(s.azimuth), az;
+    if (s.azimuth > 0.f) {
+        if (phi >= PI_F * width) return f4(f3(0.f), 0.f);
+        az = .25f * cosf(.5f * phi / width) / width;
+    } else {
+        float p = PI_F - phi;
+        az = width / (2.f * atanf(.5f * PI_F / width) * (p * p + width * width));
+    }
+    float incoming = asinf(a);
+    float2 bounds = fiber_bounds(s, incoming);
+    float delta = .5f * (incoming + asinf(b)) - s.offset;
+    float pdf = az * s.rough / (2.f * ci * (delta * delta + s.rough * s.rough) * (bounds.y - bounds.x));
+    return f4(s.base * pdf, pdf);
+}
 NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, float3 wo) {
+    if (s.hair) return fiber_eval(s, wi, wo, false);
     if (s.velvet) {
         // Ashikhmin velvet uses an exponential in the squared cotangent of
         // the half angle. A cosine diffuse substitute brightens grazing floors.
@@ -320,6 +349,20 @@ NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, fl
 }
 NB_INLINE bool project_sample(const Closure &cl, const Surface &s, float3 wi, float4 u, float3 &wo, float3 &f,
                               float &pdf, unsigned &label) {
+    if (s.hair) {
+        float z = clampf(dot(s.fiber, wi), -1.f, 1.f), incoming = asinf(z);
+        float2 bounds = fiber_bounds(s, incoming);
+        float theta = 2.f * (s.offset + s.rough * tanf(mixf(bounds.x, bounds.y, u.y))) - incoming;
+        float width = fabsf(s.azimuth), r = 2.f * u.z - 1.f;
+        float phi = s.azimuth > 0.f ? 2.f * width * asinf(r) : PI_F + width * tanf(atanf(.5f * PI_F / width) * r);
+        float3 e = safe_normalize(wi - s.fiber * z);
+        wo = s.fiber * sinf(theta) + (e * cosf(phi) + cross(s.fiber, e) * sinf(phi)) * cosf(theta);
+        label = s.azimuth > 0.f ? L_GLOSSY : L_TRANSMIT;
+        float4 v = fiber_eval(s, wi, wo, true);
+        pdf = v.w;
+        f = xyz(v);
+        return pdf > 0.f && !is_zero(f);
+    }
     if (s.velvet) {
         float3 t, b;
         make_frame(s.n, t, b);
@@ -640,8 +683,8 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                 if ((l.mask & 14u) != 14u) {
                     // Retain the full sampling PDF. Visibility affects radiance
                     // alone, so the competing light hit keeps the same weight.
-                    if (s.beckmann || s.velvet || s.translucent) {
-                        unsigned bit = s.beckmann ? 4u : s.velvet ? 2u : 8u;
+                    if (s.hair || s.beckmann || s.velvet || s.translucent) {
+                        unsigned bit = s.hair ? (s.azimuth > 0.f ? 4u : 8u) : s.beckmann ? 4u : s.velvet ? 2u : 8u;
                         if (!(l.mask & bit)) continue;
                     } else {
                         float3 visible = f3(0.f);

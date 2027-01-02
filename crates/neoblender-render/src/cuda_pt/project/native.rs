@@ -257,7 +257,8 @@ fn material(
             9 => "Toon (diffuse)",
             10 => continue,
             11..=13 => "volume boundary (no volume transport)",
-            14 | 15 => "Hair (diffuse fiber)",
+            14 => continue,
+            15 => "Principled Hair (diffuse fiber)",
             _ => return Err(format!("unsupported closure {kind}")),
         };
         approximations.insert(limit);
