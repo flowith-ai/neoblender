@@ -27,7 +27,7 @@ def animated(owner):
     )
 
 
-def animated_shader(owner, *, world=False):
+def animated_shader(owner, *, world=False, mirrored=None):
     if animated(owner):
         return True
     pending = [getattr(owner, "node_tree", None)]
@@ -37,7 +37,7 @@ def animated_shader(owner, *, world=False):
         if not tree or tree in seen:
             continue
         seen.add(tree)
-        if animated(tree):
+        if animated(tree) and tree != mirrored:
             return True
         for node in tree.nodes:
             if node.type == "INPUT_SCENE_TIME":
@@ -66,6 +66,66 @@ def animated_shader(owner, *, world=False):
             if node.type == "TEX_COORD" and node.object:
                 return True
     return False
+
+
+def mirror_volume_action(world, proxy):
+    """Mirror only keyed defaults that belong exclusively to the copied fog.
+
+    The world surface must stay constant. A shared animation slot drives
+    the in-memory boundary during frame_set. Never edit the source action.
+    Drivers, NLA, shared nodes and partial copies keep the full reader.
+    """
+    tree = world.node_tree
+    anim = tree.animation_data
+    if (
+        not anim
+        or not anim.action
+        or not anim.action_slot
+        or anim.drivers
+        or anim.nla_tracks
+        or anim.action_blend_type != "REPLACE"
+        or anim.action_influence != 1
+    ):
+        return False
+    if animated_shader(world, world=True, mirrored=tree):
+        return False
+    output = tree.get_output_node("CYCLES")
+
+    def reachable(socket):
+        nodes = set()
+        pending = [socket]
+        while pending:
+            for link in pending.pop().links:
+                if link.from_node not in nodes:
+                    nodes.add(link.from_node)
+                    pending.extend(link.from_node.inputs)
+        return nodes
+
+    ports = []
+    for node in reachable(output.inputs[1]) - reachable(output.inputs[0]):
+        dest = proxy.nodes.get(node.name)
+        if dest and dest.type == node.type:
+            sockets = node.outputs if node.type in {"VALUE", "RGB"} else node.inputs
+            for socket in sockets:
+                if socket.enabled and hasattr(socket, "default_value"):
+                    ports.append(socket.path_from_id("default_value"))
+    keys = {
+        f.data_path
+        for layer in anim.action.layers
+        for strip in layer.strips
+        for bag in strip.channelbags
+        for f in bag.fcurves
+    }
+    if not keys or not keys.issubset(ports):
+        return False
+    try:
+        target = proxy.animation_data_create()
+        target.action = anim.action
+        target.action_slot = anim.action_slot
+        return True
+    except (TypeError, RuntimeError, ValueError):
+        proxy.animation_data_clear()
+        return False
 
 
 def allowed_animation(obj):
@@ -382,7 +442,9 @@ def capture_shutter(engine, dg, scene, reader):
         check(not project.post.get("stroke_geometry"), "view-dependent strokes")
         check(not (fragments.textures or fragments.pending), "UV field baking")
         check(not scene["stats"]["strands"], "hair")
-        world_changes = animated_shader(dg.scene_eval.world, world=True)
+        world_changes = not project.mirrored_volume and animated_shader(
+            dg.scene_eval.world, world=True
+        )
         if world_changes:
             check(project.world_medium is None, "animated world medium")
             pixels = sum(

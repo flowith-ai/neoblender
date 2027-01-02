@@ -191,6 +191,12 @@ def configure(req):
             post["stroke_geometry"] = True
     fragments.prepare(req, scene, notes)
     world_medium = make_world_medium(scene)
+    global mirrored_volume
+    mirrored_volume = False
+    if world_medium and post.get("shutter") and not req.get("shutter_index"):
+        from temporal import mirror_volume_action
+
+        mirrored_volume = mirror_volume_action(scene.world, world_medium.node_tree)
 
 
 def make_world_medium(scene):

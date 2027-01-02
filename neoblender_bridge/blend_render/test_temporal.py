@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace as Stub
 
 import numpy as np
-from temporal import Recapture, deformed, identity
+from temporal import Recapture, deformed, identity, mirror_volume_action
 
 
 class TemporalTests(unittest.TestCase):
@@ -41,6 +41,42 @@ class TemporalTests(unittest.TestCase):
             return np.asarray(items[name], dtype=dtype).reshape(-1, width)
 
         return dict(deformed(self.obj, self.capture, [0, 1], (1, 5), data))
+
+    def test_only_mirror_fog_keys_when_independent_of_surface(self):
+        class Block:
+            pass
+
+        tree = Block()
+        fog = Block()
+        fog.name, fog.type = "fog", "VOLUME_SCATTER"
+        path = 'nodes["fog"].inputs[0].default_value'
+        fog.inputs = [
+            Stub(links=[], enabled=True, default_value=0.0, path_from_id=lambda _: path)
+        ]
+        tree.nodes = [fog]
+        surface = Stub(links=[])
+        volume = Stub(links=[Stub(from_node=fog)])
+        tree.get_output_node = lambda _: Stub(inputs=[surface, volume])
+        key = Stub(data_path=path)
+        strip = Stub(channelbags=[Stub(fcurves=[key])])
+        anim = tree.animation_data = Stub(
+            action=Stub(layers=[Stub(strips=[strip])]),
+            action_slot=object(),
+            drivers=[],
+            nla_tracks=[],
+            action_blend_type="REPLACE",
+            action_influence=1.0,
+        )
+        target = Stub()
+        proxy = Stub(nodes={"fog": fog}, animation_data_create=lambda: target)
+        world = Stub(node_tree=tree)
+        self.assertTrue(mirror_volume_action(world, proxy))
+        self.assertIs(target.action_slot, anim.action_slot)
+        surface.links = volume.links
+        self.assertFalse(mirror_volume_action(world, proxy))
+        surface.links = []
+        key.data_path = "other"
+        self.assertFalse(mirror_volume_action(world, proxy))
 
     def test_interleaved_faces_and_unused_slots(self):
         result = self.sample()
