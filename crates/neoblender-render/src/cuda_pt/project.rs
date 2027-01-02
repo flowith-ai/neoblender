@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 
 #[cfg(not(nb_cuda_built))]
-pub fn render(_: &Path, _: u32, _: u32) -> Result<Value, String> {
+pub fn render(_: &Path, _: u32, _: u32, _: bool) -> Result<Value, String> {
     Err("this build lacks the CUDA toolkit or OptiX SDK; rebuild with both and --features cuda".into())
 }
 

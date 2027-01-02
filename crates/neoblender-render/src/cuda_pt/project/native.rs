@@ -36,6 +36,14 @@ struct Spec {
     light_links: bool,
     #[serde(default)]
     project_denoise: bool,
+    #[serde(default)]
+    project_guides: bool,
+    #[serde(default)]
+    project_normal: bool,
+    #[serde(default)]
+    project_mattes: u32,
+    camera_passes: Option<Row>,
+    depth_alpha_threshold: Option<f32>,
 }
 
 #[repr(C)]
@@ -72,9 +80,14 @@ struct Info {
     meshes: u32,
     placements: u32,
     flags: u32,
-    reserved: u32,
+    planes: u32,
+    passes: Row,
+    alpha_cut: f32,
+    mattes: u32,
+    normal: u32,
+    guides: u32,
 }
-const _: () = assert!(std::mem::size_of::<Info>() == 208);
+const _: () = assert!(std::mem::size_of::<Info>() == 240);
 const _: () = assert!(std::mem::size_of::<Mesh>() == 32);
 
 unsafe extern "C" {
@@ -150,15 +163,16 @@ fn material(
     atlas: &mut Atlas,
     nodes: &mut Vec<Row>,
     notes: &mut BTreeSet<String>,
+    strict: bool,
 ) -> Result<Material, String> {
-    let program = Program::read_instanced(dir, m, atlas)?;
+    let mut replacements = Vec::new();
     let graph = &m["node_graph"];
     let ops = graph["ops"].as_array().ok_or("missing node operations")?;
     if ops.len() > 192 {
         return Err(format!("{} shader operations exceed the OptiX limit of 192", ops.len()));
     }
     let mut approximations = BTreeSet::new();
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
         let name = op[0].as_str().ok_or("unlabelled node")?;
         let mode = op[1].as_u64().unwrap_or_default();
         let supported = match name {
@@ -169,10 +183,20 @@ fn material(
             "gradient" => mode <= 6,
             "coord" => mode % 32 <= 16,
             "falloff" | "camera" => mode <= 2,
+            "magic" | "spectrum" | "wire" | "tangent" | "occlusion" | "gabor" | "ies" | "to_hue" | "from_hue"
+            | "voronoi4" | "raycast" => false,
             _ => true,
         };
         if !supported {
-            return Err(format!("unsupported OptiX node {name}, mode {mode}"));
+            if strict {
+                return Err(format!("unsupported OptiX node {name}, mode {mode}"));
+            }
+            replacements.push(i);
+            notes.insert(format!(
+                "OptiX / {} / {name} [{i}]: approximating mode {mode} with a constant socket",
+                m["name"]
+            ));
+            continue;
         }
         match name {
             "scatter" => {
@@ -193,6 +217,26 @@ fn material(
             other => return Err(format!("unsupported OptiX node {other}")),
         }
     }
+    // Use #109's baker and per-socket approximations first. Some operations
+    // implemented on Metal have no OptiX equivalent yet. Preserve every other
+    // node and its index, including references from the output closures.
+    let mut replacement;
+    let input = if replacements.is_empty() {
+        m
+    } else {
+        replacement = m.clone();
+        for i in replacements {
+            let op = &mut replacement["node_graph"]["ops"][i];
+            let val = match op[0].as_str() {
+                Some("occlusion" | "ies") => 1.,
+                Some("wire" | "raycast") => 0.,
+                _ => 0.5,
+            };
+            *op = json!(["constant", 0, [], [[val, val, val, 1.]]]);
+        }
+        &replacement
+    };
+    let program = Program::read_instanced(dir, input, atlas)?;
     let mut emissive = false;
     for leaf in graph["leaves"].as_array().ok_or("missing surface closures")? {
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;
@@ -211,7 +255,8 @@ fn material(
             8 if leaf[1] == 1 => "Velvet (Ashikhmin)",
             8 => "Sheen (diffuse)",
             9 => "Toon (diffuse)",
-            10..=13 => "volume boundary (no volume transport)",
+            10 => continue,
+            11..=13 => "volume boundary (no volume transport)",
             14 | 15 => "Hair (diffuse fiber)",
             _ => return Err(format!("unsupported closure {kind}")),
         };
@@ -224,11 +269,17 @@ fn material(
             approximations.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
+    let mask = m["matte_mask"].as_u64().unwrap_or(0);
+    if mask > 65535 {
+        return Err("invalid compositor mask".into());
+    }
     let offset = u32::try_from(nodes.len()).map_err(|_| "node offset overflow")?;
     let attrs = program.rows[11][3] as usize;
     let channels = m["channels"].as_array().map_or(0, Vec::len);
-    let flags =
-        u32::from(program.transparent) | (u32::from(emissive) << 1) | (u32::from(m["channels"][0][0] == "uv") << 2);
+    let flags = ((mask as u32) << 16)
+        | u32::from(program.transparent)
+        | (u32::from(emissive) << 1)
+        | (u32::from(m["channels"][0][0] == "uv") << 2);
     nodes.extend(program.rows);
     if nodes.len() >= 1 << 29 {
         return Err("OptiX program buffer too large".into());
@@ -291,7 +342,7 @@ fn mesh(s: &Asset, m: &Material, sizes: [usize; 4]) -> Result<Mesh, String> {
     })
 }
 
-pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
+pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value, String> {
     let file = fs::File::open(dir.join("native.json")).map_err(|e| e.to_string())?;
     let spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
     let (w, h) = (spec.width as usize, spec.height as usize);
@@ -300,7 +351,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
         || w > 65536
         || h > 65536
         || !(1..=8192).contains(&samples)
-        || spec.assets.is_empty()
+        || spec.project_mattes > 16
         || spec.assets.len() > 1 << 24
     {
         return Err("invalid or oversized OptiX project".into());
@@ -318,8 +369,9 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
     let mut nodes = Vec::new();
     let mut materials = Vec::new();
     for m in &spec.materials {
-        materials
-            .push(material(dir, m, &mut atlas, &mut nodes, &mut notes).map_err(|e| format!("{}: {e}", m["name"]))?);
+        materials.push(
+            material(dir, m, &mut atlas, &mut nodes, &mut notes, strict).map_err(|e| format!("{}: {e}", m["name"]))?,
+        );
     }
     let corners = read::<8>(dir, "corners.bin")?;
     let points = read::<4>(dir, "points.bin")?;
@@ -344,7 +396,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
         )?);
     }
     let placements = read::<16>(dir, "instances.bin")?;
-    if placements.is_empty() || placements.len() > 1 << 24 {
+    if placements.len() > 1 << 24 {
         return Err("invalid OptiX instance count".into());
     }
     let mut emitters = Vec::new();
@@ -415,6 +467,17 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
         lights.extend_from_slice(lamp);
         lights.push(profile);
     }
+    // The first three float4 planes are always present. Extra passes
+    // follow finish.py's layout, then any auxiliary guides in a separate tail.
+    let planes = if spec.camera_passes.is_some() {
+        4 + spec.project_mattes.div_ceil(4) + u32::from(spec.project_normal)
+    } else {
+        if spec.project_mattes != 0 || spec.project_normal {
+            return Err("missing camera pass settings".into());
+        }
+        3
+    };
+    let guides = u32::from(spec.project_guides || spec.project_denoise);
     let info = Info {
         camera: spec.camera,
         width: spec.width,
@@ -427,7 +490,12 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
         meshes: meshes.len() as u32,
         placements: placements.len() as u32,
         flags,
-        reserved: 0,
+        planes,
+        passes: spec.camera_passes.unwrap_or_default(),
+        alpha_cut: spec.depth_alpha_threshold.unwrap_or(0.),
+        mattes: spec.project_mattes,
+        normal: u32::from(spec.project_normal),
+        guides,
     };
     let buffers: [&[u8]; 12] = [
         cast_slice(&meshes),
@@ -445,7 +513,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
     ];
     let ptrs = buffers.map(<[u8]>::as_ptr);
     let bytes = buffers.map(<[u8]>::len);
-    let mut film = vec![[0_f32; 12]; w * h];
+    let mut film = vec![[0_f32; 4]; w * h * (planes + 2 * guides) as usize];
     let mut error = [0; 4096];
     let ptx = include_bytes!(concat!(env!("OUT_DIR"), "/nb_project.ptx"));
     // SAFETY: fixed-width POD ABI, spans checked above. nbc_project waits for
@@ -468,19 +536,33 @@ pub fn render(dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
     if film.iter().flatten().any(|v| !v.is_finite()) {
         return Err("nonfinite OptiX film".into());
     }
-    fs::write(dir.join("combined-0.film"), cast_slice(&film)).map_err(|e| e.to_string())?;
+    let (film, aux) = film.split_at(w * h * planes as usize);
+    fs::write(dir.join("combined-0.film"), cast_slice(film)).map_err(|e| e.to_string())?;
+    let guide = |i: usize| {
+        aux.chunks_exact(2)
+            .map(|p| std::array::from_fn::<_, 3, _>(|j| p[i][j] / samples as f32))
+            .collect::<Vec<_>>()
+    };
+    let albedo = guide(0);
+    let normal = guide(1);
+    if spec.project_guides {
+        for (name, values) in [("albedo.rgb", &albedo), ("normal.rgb", &normal)] {
+            fs::write(dir.join(name), cast_slice(values)).map_err(|e| e.to_string())?;
+        }
+    }
     if spec.project_denoise {
         let rgb = film
             .iter()
+            .step_by(planes as usize)
             .map(|v| std::array::from_fn(|i| v[i] / samples as f32))
             .collect::<Vec<_>>();
-        let clean = crate::oidn::denoise(w, h, &rgb, None, None, samples)
+        let clean = crate::oidn::denoise(w, h, &rgb, Some(&albedo), Some(&normal), samples)
             .ok_or("project requires OpenImageDenoise; install OIDN or use --no-denoise")?;
         fs::write(dir.join("denoised.rgb"), cast_slice(&clean)).map_err(|e| e.to_string())?;
-        notes.insert("OptiX preview: OIDN color-only denoising without auxiliary passes".into());
+        notes.insert("OptiX preview: OIDN with first-surface albedo and camera-space normals".into());
     }
     Ok(
-        json!({"warnings":notes,"denoiser":if spec.project_denoise{"oidn_color"}else{"none"},"shared_filter":false,
+        json!({"warnings":notes,"denoiser":if spec.project_denoise{"oidn_guided"}else{"none"},"shared_filter":false,
         "optix":{"device":device,"geometry_structures":meshes.len(),"instances":placements.len(),
             "unique_triangles":corners.len()/3,"curve_points":points.len(),"mesh_lights":emitters.len(),
             "input_bytes":bytes.iter().sum::<usize>()}}),

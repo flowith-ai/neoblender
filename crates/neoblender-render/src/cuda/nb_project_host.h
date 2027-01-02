@@ -173,7 +173,7 @@ struct ProjectGpu {
         temp.free();
     }
 
-    void run(const ProjectInfo &info, const ProjectBuffers &src, const size_t *bytes, ProjectFilm *dst) {
+    void run(const ProjectInfo &info, const ProjectBuffers &src, const size_t *bytes, float *dst) {
         ProjectLaunch p = {};
         p.core.tab = g.tab.ptr;
         p.core.sobol = g.sobol.ptr;
@@ -188,10 +188,10 @@ struct ProjectGpu {
             device[i] = input[i].ptr;
         }
         memcpy(&p.buf, device, sizeof device);
-        scene(p, src);
-        const size_t total = size_t(info.width) * info.height * sizeof(ProjectFilm);
+        if (info.placements) scene(p, src);
+        const size_t total = size_t(info.width) * info.height * (info.planes + 2 * info.guides) * sizeof(float) * 4;
         film.reserve(total);
-        p.film = reinterpret_cast<ProjectFilm *>(film.ptr);
+        p.film = reinterpret_cast<float *>(film.ptr);
         // Bound individual launches on display adapters with a watchdog.
         unsigned rows = 262144 / info.width;
         if (!rows) rows = 1;
@@ -211,7 +211,7 @@ struct ProjectGpu {
 } // namespace
 
 extern "C" int nbc_project(const char *ptx, size_t size, const ProjectInfo *info, const ProjectBuffers *src,
-                           const size_t *bytes, ProjectFilm *film, char *err, int errlen) {
+                           const size_t *bytes, float *film, char *err, int errlen) {
     std::lock_guard<std::mutex> lk(g.mu);
     try {
         make_current();

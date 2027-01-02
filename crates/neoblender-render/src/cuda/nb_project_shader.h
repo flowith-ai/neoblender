@@ -373,7 +373,7 @@ NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
 }
 struct Surface {
     float3 base, n, emission, pass;
-    float rough, metal, eta, trans, coat, coat_rough, weight;
+    float rough, metal, eta, trans, coat, coat_rough, weight, holdout;
     bool translucent, glossy, beckmann, multi, velvet;
     float4 scatter;
 };
@@ -703,7 +703,11 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
 #define SOCKET(k) regs[unsigned(in[k])]
         float w = fmaxf(0, SOCKET(0).x);
         float3 base = max3(f3(0.f), xyz(SOCKET(1)));
-        if (k == 6 || (k >= 10 && k <= 13)) {
+        if (k == 10) {
+            s.holdout += w;
+            continue;
+        }
+        if (k == 6 || (k >= 11 && k <= 13)) {
             s.pass += (k == 6 ? base : f3(1.f)) * w;
             continue;
         }

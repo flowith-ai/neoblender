@@ -31,6 +31,7 @@ extern "C" __global__ void __closesthit__strand() {
 
 NB_INLINE ProjectHit nearest(float3 o, float3 d, float start, float end, unsigned mask) {
     unsigned i = ~0u, j = 0, t = 0, u = 0, v = 0;
+    if (!project.info.placements) return {~0u, 0, 0, 0, 0};
     optixTrace(project.scene, o, d, start, end, 0.f, OptixVisibilityMask(mask), OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0,
                i, j, t, u, v);
     return {i, j, __uint_as_float(t), __uint_as_float(u), __uint_as_float(v)};
@@ -455,7 +456,9 @@ NB_INLINE bool scatter_surface(ProjectHit hit, const Surface &s, SurfacePoint &q
     return true;
 }
 
-NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
+// The same film layout is consumed by the shared compositor for each view
+// layer. Accumulate camera visibility before any transparent branch draw.
+NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film, float4 *guide, bool first) {
     const auto &info = project.info;
     const auto &cam = info.camera;
     float4 r = next4(rng);
@@ -475,20 +478,60 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
     float3 tp = f3(1.f), radiance = f3(0.f);
     unsigned depth = 0, mask = 1, ray = 1, transparent = 0, counts[3] = {};
     float previous = 0.f, coverage = 1.f;
+    bool extended = info.planes > 3;
+    if (extended) film[3].w += 1.f;
     for (unsigned step = 0; step < 512; ++step) {
         ProjectHit hit = nearest(o, d, start, end, mask);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);
         if (hit.inst == ~0u) {
+            float3 sky = project_clamp(tp * environment_radiance(d, mask == 1, window), cam[8][depth > 1 ? 1 : 0]);
+            if (mask == 1 && extended) film[3] += f4(sky, 0);
             if (mask == 1 && cam[5][3] > 0)
-                coverage = 0.f;
+                coverage -= avg3(tp);
             else
-                radiance += project_clamp(tp * environment_radiance(d, mask == 1, window), cam[8][depth > 1 ? 1 : 0]);
+                radiance += sky;
             break;
         }
         ProjectMesh m = project_mesh(hit.inst);
         SurfacePoint q = project_point(hit, o + d * hit.t, -d, m);
         Surface s = project_surface(hit, q, ray, depth, next1(rng), window);
+        bool provisional = false;
+        if (mask == 1) {
+            coverage -= avg3(tp) * sat(s.holdout);
+            float3 opacity = clamp3(f3(1.f) - s.pass, 0, 1);
+            float weight = avg3(tp * opacity);
+            if (guide) {
+                float3 n = s.n;
+                guide[0] += f4(clamp3(s.base, 0, 1) * weight, 0);
+                guide[1] += f4(f3(dot(n, v3(cam[2])), dot(n, v3(cam[3])), dot(n, v3(cam[1]))) * weight, 0);
+            }
+            if (extended) {
+                float3 delta = q.p - v3(cam[0]);
+                if (first && film[1].w == 1.e10f) {
+                    film[1].w = dot(delta, v3(cam[1]));
+                    provisional = avg3(opacity) < info.alpha_cut;
+                }
+                film[1] += f4(tp * s.emission, 0);
+                float mist = sat((length(delta) - info.passes[0]) * info.passes[1]);
+                if (info.passes[2] == 2.f) mist *= mist;
+                if (info.passes[2] == .5f) mist = sqrtf(mist);
+                film[3].w -= weight * (1.f - mist);
+                for (unsigned i = 0; i < info.mattes; i++)
+                    if (m.flags & (1u << (16u + i))) reinterpret_cast<float *>(film + 4)[i] += weight;
+                if (info.normal) film[info.planes - 1] += f4(q.n * weight, 0);
+                if (info.passes[3] != 0 && weight > 0) {
+                    Sampler ao = rng;
+                    ao.pixel_seed ^= 0xd91c4965u;
+                    float4 v = next4(ao);
+                    float3 t, b;
+                    make_frame(q.n, t, b);
+                    float3 dir = to_world(sample_cos_hemisphere(v.x, v.y), t, b, q.n);
+                    float3 tr = visibility(shift_origin(q.p, q.ng, dir), dir, cam[9][0], depth, window);
+                    film[2] += f4(tp * opacity * tr, 0);
+                }
+            }
+        }
         if (!is_zero(s.emission)) {
             float weight = previous > 0.f ? power_mis(previous, mesh_competitor(hit, dot(q.ng, q.wi))) : 1.f;
             radiance += project_clamp(tp * s.emission * weight, cam[8][depth > 1 ? 1 : 0]);
@@ -498,6 +541,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
             float probability = pass / (pass + s.weight);
             if (next1(rng) < probability) {
                 if (++transparent > unsigned(cam[7][0])) break;
+                if (provisional) film[1].w = 1.e10f;
                 tp *= s.pass / probability;
                 // Keep the predecessor and its PDF at a null interface.
                 start = hit.t + fmaxf(hit.t * 1.e-6f, 1.e-6f);
@@ -582,20 +626,29 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng) {
         start = 0;
         end = 1.e20f;
     }
-    return f4(radiance, coverage);
+    return f4(radiance, sat(coverage));
 }
 extern "C" __global__ void __raygen__project() {
     uint3 id = optixGetLaunchIndex();
     unsigned x = id.x, y = id.y + project.first;
-    ProjectFilm &film = project.film[y * project.info.width + x];
-    if (!project.sample) film = {};
-    float4 sum = f4(v3(film.rgba), film.rgba[3]);
+    const auto &info = project.info;
+    unsigned pixel = y * info.width + x;
+    float4 *buf = reinterpret_cast<float4 *>(project.film);
+    float4 *film = buf + pixel * info.planes;
+    float4 *guide = info.guides ? buf + info.width * info.height * info.planes + pixel * 2 : nullptr;
+    if (!project.sample) {
+        for (unsigned i = 0; i < info.planes; i++)
+            film[i] = {};
+        if (info.planes > 3) film[1].w = 1.e10f;
+        if (guide) {
+            guide[0] = {};
+            guide[1] = {};
+        }
+    }
+    float4 sum = film[0];
     for (unsigned i = 0; i < project.batch; i++) {
         Sampler rng = sampler_new(x, y, project.info.seed, project.sample + i);
-        sum += project_path(x, y, rng);
+        sum += project_path(x, y, rng, film, guide, project.sample + i == 0);
     }
-    film.rgba[0] = sum.x;
-    film.rgba[1] = sum.y;
-    film.rgba[2] = sum.z;
-    film.rgba[3] = sum.w;
+    film[0] = sum;
 }

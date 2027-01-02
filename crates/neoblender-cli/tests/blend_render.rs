@@ -268,9 +268,9 @@ fn native_combined_passes_through_the_saved_compositor() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3 and a supported Metal or OptiX device"]
 fn material_mask_gates_a_second_native_layer() {
     let dir = fixture("masks");
     let result = invoke(
@@ -293,9 +293,9 @@ fn material_mask_gates_a_second_native_layer() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[test]
-#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+#[ignore = "requires Blender 5.3 and a supported Metal or OptiX device"]
 fn extra_pass_is_named_and_the_compositor_is_skipped() {
     let dir = fixture("pass");
     let passes = invoke(

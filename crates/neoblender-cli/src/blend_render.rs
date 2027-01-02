@@ -431,7 +431,8 @@ mod project {
             #[cfg(not(target_os = "macos"))]
             scratch.preload(job, &details);
             #[cfg(not(target_os = "macos"))]
-            let report = neoblender_render::optix_project::render(&scratch.0, samples, seed).map_err(native_error)?;
+            let report = neoblender_render::optix_project::render(&scratch.0, samples, seed, job["strict"] == true)
+                .map_err(native_error)?;
             #[cfg(not(target_os = "macos"))]
             {
                 warnings.extend(
