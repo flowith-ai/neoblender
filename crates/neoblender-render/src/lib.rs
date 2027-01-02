@@ -781,6 +781,43 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn metal_movie_filters_both_frames_with_fresh_guides() {
+        let side = 512;
+        if crate::gpu_device_name().is_none()
+            || neoblender_ir::envvar::var("METAL_VIDEO_OIDN").as_deref() == Ok("0")
+            || neoblender_ir::envvar::var("METAL_QUALITY").as_deref() == Ok("0")
+            || neoblender_ir::envvar::var_os("DENOISER").is_some()
+            || !crate::metal_pt::still_memory_available(side * side)
+            || !crate::oidn::resident_metal_available(true)
+        {
+            return;
+        }
+        let scene = coated_scene();
+        let first = evaluate_static(&scene, 0., &BTreeMap::new());
+        let mut last = first.clone();
+        last.camera_pos[0] += 0.4;
+        let mut movie = crate::pathtracer::AnimSequenceRenderer::new_for_video(
+            &scene,
+            &first,
+            side as u32,
+            side as u32,
+            32,
+            true,
+            true,
+            true,
+            true,
+            RenderDevice::Gpu,
+        );
+        let a = movie.render_frame(&scene, &first, None, &[], 0);
+        let b = movie.render_frame(&scene, &last, None, &[], 1);
+        assert_eq!(movie.stats.cpu_frames, 0);
+        assert_eq!(movie.stats.frames_rendered, 2);
+        assert_eq!(movie.stats.denoiser, "oidn-balanced-metal");
+        assert!(a.rgba != b.rgba, "moving the camera must produce a fresh frame");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn gpu_matches_cpu_and_still_for_coated_movie() {
         if crate::gpu_device_name().is_none() {
             eprintln!("no Metal device for coated movie test");

@@ -1681,6 +1681,7 @@ pub(crate) fn denoise_scaled<E>(
         policy,
         OidnDevice::Edit
             | OidnDevice::PreferMetal
+            | OidnDevice::PreferMetalMovie
             | OidnDevice::PreferMetalCleanGuides
             | OidnDevice::PreferMetalPlane
             | OidnDevice::PreferMetalBalancedGuides
@@ -1692,6 +1693,13 @@ pub(crate) fn denoise_scaled<E>(
         if let Some(gd) = gpu_device() {
             if let Ok(mut g) = gd.lock() {
                 let mut gpu_key = key;
+                // One resident colour pass with the balanced network.
+                // Use the noisy-guide contract. Animated observations
+                // never borrow a previous frame's guide prefilters.
+                if policy == OidnDevice::PreferMetalMovie {
+                    gpu_key.2 = 5;
+                    gpu_key.3 = Guides::Noisy;
+                }
                 if quality && albedo.is_some() && normal.is_some() {
                     gpu_key.3 = match policy {
                         OidnDevice::PreferMetalCleanGuides | OidnDevice::PreferMetalPlane => Guides::Clean,

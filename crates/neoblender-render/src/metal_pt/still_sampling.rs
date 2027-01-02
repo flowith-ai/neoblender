@@ -1,4 +1,4 @@
-//! Sampling for the default Metal still profile. The environment keeps the
+//! Sampling shared by Metal stills and resident OIDN movies. The environment keeps the
 //! original mass of every texel. The panel proposal changes its selection
 //! probability in both the forward draw and the reverse MIS weight.
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
     envmap::AliasEntry,
 };
 // Low three bits of Params.env_solid already describe the background.
-// All other pass types leave these still-only options zero.
+// Other pass types leave these sampling flags zero.
 pub(super) const ORDERED: u32 = 8;
 pub(super) const RECEIVER: u32 = 16;
 pub(super) const QUALITY: u32 = 32;

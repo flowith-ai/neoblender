@@ -7572,6 +7572,8 @@ enum Output {
         partial_coverage: bool,
     },
     PinholeMovie,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MetalOidnMovie,
     // Sparse temporal observations share the still colour network.
     TemporalKey,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -7630,6 +7632,9 @@ impl Output {
     }
 
     fn filter(self, metal: bool, spp: u32, pixels: usize, transmissive: bool) -> Denoiser {
+        if self == Self::MetalOidnMovie {
+            return Denoiser::Oidn;
+        }
         if matches!(self, Self::MetalCyclesStill | Self::MetalQualityStill { .. }) {
             return Denoiser::OidnQuality;
         }
@@ -7658,6 +7663,7 @@ pub(crate) enum OidnDevice {
     PreferMetalCleanGuides,
     PreferMetalPlane,
     PreferMetalBalancedGuides,
+    PreferMetalMovie,
     PreferMetalSymmetric,
     // Only compress quiet margins. Use the accurate network for both
     // auxiliary images on a packed frame and on a full-frame fallback.
@@ -7686,6 +7692,42 @@ fn resident_metal_still(
             cycles && spp >= 64 && (1_048_576..=2_097_152).contains(&pixels)
         }
         && automatic()
+}
+
+// Validate the full film before allocating either device. Only use the
+// resident path in the tested HD range. A packed sample index leaves
+// 21 low bits for the current sample and 11 for the previous receiver.
+#[cfg(any(test, target_os = "macos"))]
+fn resident_movie(samples: u32, pixels: usize, switch: Option<&str>, ready: impl FnOnce() -> bool) -> bool {
+    matches!(switch, None | Some("1"))
+        && (32..=1 << 20).contains(&samples)
+        && (262_144..=2_097_152).contains(&pixels)
+        && ready()
+}
+
+#[test]
+fn metal_movie_respects_filter_limits_before_opening_a_device() {
+    for pixels in [1280 * 720, 1920 * 1080] {
+        assert!(resident_movie(32, pixels, None, || true));
+        assert!(resident_movie(64, pixels, Some("1"), || true));
+        assert!(!resident_movie(64, pixels, None, || false));
+        for switch in ["0", "unknown"] {
+            assert!(!resident_movie(64, pixels, Some(switch), || unreachable!()));
+        }
+    }
+    for (samples, pixels) in [
+        (16, 1280 * 720),
+        (1_048_577, 1280 * 720),
+        (64, 320 * 200),
+        (32, 3840 * 2160),
+    ] {
+        assert!(!resident_movie(samples, pixels, None, || unreachable!()));
+    }
+    assert!(!Output::MetalOidnMovie.is_still());
+    assert_eq!(
+        Output::MetalOidnMovie.filter(true, 64, 1920 * 1080, false),
+        Denoiser::Oidn
+    );
 }
 
 #[test]
@@ -8229,7 +8271,9 @@ fn finish_hdr<E>(
         if out.is_none() && !matches!(choice, Denoiser::Atrous | Denoiser::Guided) {
             // OIDN on Metal can slow the next trace on an M6. Use a fixed policy per
             // request and keep the existing preview threshold outside dedicated plans.
-            let policy = if matches!(output, Output::MetalQualityStill { .. }) {
+            let policy = if output == Output::MetalOidnMovie {
+                OidnDevice::PreferMetalMovie
+            } else if matches!(output, Output::MetalQualityStill { .. }) {
                 OidnDevice::PreferMetalSymmetric
             } else if output == Output::MetalCyclesStill {
                 OidnDevice::PreferMetalBalancedGuides
@@ -8319,7 +8363,9 @@ fn finish_hdr<E>(
             )? {
                 drop(padded);
                 let v = if pad { win.extract_plane(v) } else { v };
-                denoiser = if policy == OidnDevice::PreferMetalSymmetric && on == "metal" {
+                denoiser = if policy == OidnDevice::PreferMetalMovie && on == "metal" {
+                    "oidn-balanced-metal"
+                } else if policy == OidnDevice::PreferMetalSymmetric && on == "metal" {
                     "oidn-symmetric-metal"
                 } else if on.starts_with("oidn-packed-")
                     || matches!(on, "oidn-full-joint-metal" | "oidn-balanced" | "oidn-still")
@@ -8335,10 +8381,10 @@ fn finish_hdr<E>(
                     "oidn"
                 };
                 // OIDN does not report its autoexposure; the same measurement, for region renders to reuse.
-                denoise_scale = Some(
+                denoise_scale = (output != Output::MetalOidnMovie).then(|| {
                     opts.denoise_scale
-                        .unwrap_or_else(|| crate::denoiser::oidn_autoexposure(wu, h as usize, &color)),
-                );
+                        .unwrap_or_else(|| crate::denoiser::oidn_autoexposure(wu, h as usize, &color))
+                });
                 #[cfg(target_os = "macos")]
                 let v = {
                     let mut v = v;
@@ -9268,6 +9314,8 @@ pub struct AnimSequenceRenderer {
     #[cfg(target_os = "macos")]
     separate_filter: bool,
     #[cfg(target_os = "macos")]
+    movie_output: Output,
+    #[cfg(target_os = "macos")]
     alternate_slots: bool,
     /// NVIDIA session (`--features cuda`), used when there is no Metal session.
     #[cfg(feature = "cuda")]
@@ -9502,12 +9550,46 @@ impl AnimSequenceRenderer {
         let denoise = denoise && !denoise_disabled_by_env() && w >= 4 && h >= 4;
         #[cfg_attr(not(any(target_os = "macos", feature = "cuda")), allow(unused_mut))]
         let mut gpu_session_error = None;
-        // The resident fast network is the normal animation filter. A requested
-        // OIDN or wavelet pass needs linear colour and guides, even without TAA.
-        #[cfg(target_os = "macos")]
-        let separate_filter = denoise && explicit_video_filter(neoblender_ir::envvar::var("DENOISER").as_deref().ok());
         #[cfg(target_os = "macos")]
         let resident = device != RenderDevice::Cpu && !inc.tris.is_empty() && scene.environment.bloom.is_none();
+        // Keep sparse observations, shot caches and explicit filters on
+        // their dedicated paths. A resident OIDN movie needs both fresh
+        // auxiliary planes, no still snapshots and one geometry slot.
+        #[cfg(target_os = "macos")]
+        let movie_output = if resident
+            && denoise
+            && temporal_stability
+            && !crate::renderer_core_enabled()
+            && !physics_reference()
+            && neoblender_ir::envvar::var("METAL_QUALITY").as_deref() != Ok("0")
+            && [
+                "DENOISER",
+                "OIDN_DEVICE",
+                "OIDN_QUALITY",
+                "OIDN_PREFILTER",
+                "OIDN_VERIFY_GUIDES",
+                "VIDEO_DENOISE",
+                "ANIM_SHOT",
+                "ANIM_TRANSPORT",
+            ]
+            .iter()
+            .all(|key| neoblender_ir::envvar::var_os(key).is_none())
+            && resident_movie(
+                samples,
+                w as usize * h as usize,
+                neoblender_ir::envvar::var("METAL_VIDEO_OIDN").ok().as_deref(),
+                || {
+                    crate::metal_pt::still_memory_available(w as usize * h as usize)
+                        && crate::oidn::resident_metal_available(true)
+                },
+            ) {
+            Output::MetalOidnMovie
+        } else {
+            Output::Still
+        };
+        #[cfg(target_os = "macos")]
+        let separate_filter = movie_output == Output::MetalOidnMovie
+            || (denoise && explicit_video_filter(neoblender_ir::envvar::var("DENOISER").as_deref().ok()));
         #[cfg(target_os = "macos")]
         let (gpu, secondary) = if resident {
             let mut textures = TextureLoader::default().with_scene(scene);
@@ -9576,7 +9658,11 @@ impl AnimSequenceRenderer {
             };
             // Both in-flight slots copy transport when the session is built.
             resolve_native_coat(&mut ctx);
-            let gpu = match crate::metal_pt::GpuAnimSession::new(&ctx, inc.had_opaque_ties) {
+            let gpu = match crate::metal_pt::GpuAnimSession::new(
+                &ctx,
+                inc.had_opaque_ties,
+                movie_output == Output::MetalOidnMovie,
+            ) {
                 Ok(gpu) => Some(gpu),
                 Err(e) => {
                     gpu_session_error = Some(format!("Metal animation session unavailable: {e}"));
@@ -9593,7 +9679,7 @@ impl AnimSequenceRenderer {
                 && total_tris <= 250_000
                 && neoblender_ir::envvar::var_os("NN_PROFILE").is_none()
             {
-                crate::metal_pt::GpuAnimSession::new(&ctx, inc.had_opaque_ties)
+                crate::metal_pt::GpuAnimSession::new(&ctx, inc.had_opaque_ties, false)
                     .ok()
                     .map(|s| (crate::bvh::IncrementalSceneTris::for_metal(scene, first_frame), s))
             } else {
@@ -9670,6 +9756,8 @@ impl AnimSequenceRenderer {
             metal_failed: false,
             #[cfg(target_os = "macos")]
             separate_filter,
+            #[cfg(target_os = "macos")]
+            movie_output,
             #[cfg(target_os = "macos")]
             alternate_slots: true,
             #[cfg(feature = "cuda")]
@@ -10116,7 +10204,7 @@ impl AnimSequenceRenderer {
                         ..Default::default()
                     };
                     let (color, stats) = finish_hdr(
-                        Output::Still,
+                        self.movie_output,
                         &opt,
                         Window::new(w, h, None),
                         self.samples,

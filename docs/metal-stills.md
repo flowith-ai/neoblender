@@ -29,6 +29,14 @@ Re-render the entire shot before combining frames with older footage. Even a coa
 
 The previous sampling and denoising path remains available with `NB_METAL_QUALITY=0`. Set it before launching a CLI, Studio or MCP process. Unsupported sizes, insufficient memory headroom, missing OIDN support, explicit denoiser settings, the optional render core and reference transport keep their existing paths.
 
+## Animation and transparent surfaces
+
+For a normal denoised, path-traced Metal movie with temporal stability enabled, 32 to 1,048,576 samples and 262,144 to 2,097,152 pixels, the renderer can reuse the Metal OIDN device and film sampler. The movie uses one balanced colour pass on fresh, noisy albedo and normal guides. The JSON denoiser is `oidn-balanced-metal`. Stills keep their two orientations and auxiliary prefilters. This can change the grain and highlights of existing shots.
+
+Set `NB_METAL_VIDEO_OIDN=0` to keep the previous video path. Explicit denoisers, special animation modes and the CPU retain their own paths. When memory or Metal OIDN is unavailable at setup the renderer keeps the old video filter. For an A/B comparison, render the full shot with the same frame range and exposure each time.
+
+For stills with alpha traversal, including the default glass presets, `NB_METAL_ALPHA_QUEUE=1` opts into the same larger queue as other quality stills when memory permits. The standard setting is off. Unset it or set it to `0` to disable it. The queue can hold up to 1,048,576 paths instead of 262,144 for a large tiled render. It reuses storage between strips and leaves the sample order, initial transmission grant, pressure checks and command time limit in place. This opt-in needs verification on each device.
+
 ## Earlier quality measurements
 
 Only complete renders that passed the predefined quality checks appear below. [See #72 for all outcomes and limitations](https://github.com/flowith-ai/neoblender/pull/72). We tested `4bc4a94f` on Apple M6. Each pair used the same seed, camera and sample cap, with adaptive sampling and denoising enabled. Both images were scored against an independent high-sample Cycles reference.
