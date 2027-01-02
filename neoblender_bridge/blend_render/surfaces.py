@@ -42,10 +42,40 @@ class ProjectSurface(Surface):
 
     project = True
 
+    def compile(self, n, mat):
+        result = super().compile(n, mat)
+        graph = result["node_graph"]
+        if len(self.ops) > 384:
+            # The backend reuses a destination only *after* the previous
+            # value's last read. Check before handing off so that an unusually
+            # wide graph can fall back within this slot, not the whole film.
+            live = {0, graph.get("bump_reference", 0)}
+            for _, _, args in self.leaves:
+                live.update(args)
+            for i in reversed(range(len(self.ops))):
+                live.add(i)
+                live.update(self.ops[i][2])
+                require(len(live) <= 384, "node instructions exceed 384 live registers")
+                live.remove(i)
+        return result
+
     def material(self, mat):
         self.sources = {}
         self.material_name = mat.name_full
-        result = self._material(mat)
+        try:
+            result = self._material(mat)
+        except Unsupported as error:
+            if fragments.strict or "node instructions" not in str(error):
+                raise
+            # Duplicating the entire height graph at two shifted points can
+            # overflow even after register reuse. Retry this material only,
+            # preserving its base color, transparency and other closures.
+            super().__init__(self.out, self.images, self.atlas, self.bindings, self.previous)
+            self.sources = {}
+            self.material_name = mat.name_full
+            self.omit_bump = True
+            self.issues.append(f"{error}: skipping bump derivatives to preserve surface color")
+            result = self._material(mat)
         result["input_nodes"] = self.sources
         output = mat.node_tree.get_output_node("CYCLES")
         surface = output.inputs[0]
@@ -183,6 +213,10 @@ class ProjectSurface(Surface):
 
     def output(self, out, shift):
         node = out.node
+        if not node.mute and node.type == "BUMP" and getattr(self, "omit_bump", False):
+            self.issues.append(f"{node.name}: skipping bump derivatives")
+            normal = node.inputs["Normal"]
+            return self.input(normal, shift) if normal.is_linked else self.coord("Normal", shift)
         if not node.mute and node.type == "INPUT_SCENE_TIME":
             import bpy
 

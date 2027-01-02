@@ -1160,7 +1160,13 @@ fn render_inner<'scope>(
         .filter_map(|m| m["node_graph"]["ops"].as_array().map(Vec::len))
         .max()
         .unwrap_or(0);
-    if !(1..=if spec.project { 1024 } else { 384 }).contains(&registers) {
+    if !(1..=if spec.project {
+        crate::material_nodes::INSTANCE_OP_LIMIT
+    } else {
+        384
+    })
+        .contains(&registers)
+    {
         return Err("node instruction count".into());
     }
     // Node images are also uploaded as Metal textures and filtered by the

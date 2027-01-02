@@ -52,6 +52,9 @@ struct Streams {
 pub(crate) const TEXTURE_TABLE_ROWS: usize = 2048;
 /// Largest side of a hardware-sampled node image.
 pub(crate) const TEXTURE_MAX_SIDE: usize = 16384;
+// Imported projects compact the live ranges before upload. Keep a
+// separate ceiling on the amount of bytecode the interpreter can run.
+pub(crate) const INSTANCE_OP_LIMIT: usize = 4096;
 
 /// A node image that the instanced renderer samples through a Metal texture.
 /// It is read from its own file and takes no atlas rows.
@@ -352,7 +355,7 @@ impl Program {
         let ops = list(&graph["ops"])?;
         let leaves = list(&graph["leaves"])?;
         if (graph["version"] != 1 && graph["version"] != 2)
-            || !(1..=if instanced { 1024 } else { 64 }).contains(&ops.len())
+            || !(1..=if instanced { INSTANCE_OP_LIMIT } else { 64 }).contains(&ops.len())
             || !(1..=8).contains(&leaves.len())
         {
             return Err("invalid node program size or version".into());

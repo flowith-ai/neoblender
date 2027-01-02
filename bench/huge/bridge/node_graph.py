@@ -189,7 +189,9 @@ class Compiler:
         key = (op, mode, tuple(args), tuple(map(tuple, rows)))
         if key in self.emitted:
             return self.emitted[key]
-        limit = 1024 if self.project else 384 if self.instanced else 64
+        # The project VM reuses slots at last use. Bound the bytecode
+        # separately from its peak live register count.
+        limit = 4096 if self.project else 384 if self.instanced else 64
         require(len(self.ops) < limit, f"over {limit} node instructions")
         self.emitted[key] = len(self.ops)
         self.ops.append([op, mode, list(args), list(rows)])
