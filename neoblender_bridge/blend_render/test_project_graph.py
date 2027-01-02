@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,23 @@ with patch.object(sys, "path", [*map(str, paths), *sys.path]):
 
 
 class Graph(unittest.TestCase):
+    def test_float_curve_keeps_domain_and_extrapolation(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        points = [SimpleNamespace(location=SimpleNamespace(x=x)) for x in (2, 6)]
+        mapping = SimpleNamespace(
+            initialize=lambda: None,
+            curves=[SimpleNamespace(points=points)],
+            evaluate=lambda _, x: x * x + x,
+            extend="EXTRAPOLATED",
+        )
+        node = SimpleNamespace(mapping=mapping, inputs=[c.one, c.literal(4)])
+        with patch.object(c, "input", side_effect=lambda index, _: index):
+            c._float_curve(node, None)
+        (lookup,) = [op for op in c.ops if op[0] == "curves"]
+        self.assertEqual([v[0] for v in lookup[3][::128]], [6, 20, 42])
+        self.assertEqual(c.ops[lookup[2][1]][3][0][0], 0.5)
+        self.assertEqual([op[1] for op in c.ops if op[1] in (11, 12)], [11, 12])
+
     def test_long_chain_reuses_registers(self):
         c = ProjectSurface(bench, {}, None, {}, None)
         tail = c.one

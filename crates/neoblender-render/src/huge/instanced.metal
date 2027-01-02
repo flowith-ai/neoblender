@@ -235,6 +235,10 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
     q.p=r.origin+h.distance*r.direction;
     q.wi=-r.direction;
     q.emitter=inst.offset;
+#ifdef NB_OBJECT_TRANSFORM
+    q.objectToWorld=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
+    q.normalToWorld=covectors(q.objectToWorld);
+#endif
     q.ray=info;q.ray.distance=h.distance;
     q.window=window;
     q.view=q.p-b.cam[0].xyz;
@@ -461,6 +465,11 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
         NodePoint q={};
         q.p=origin+dir*((float(i)+.5f)*step);
         q.localPosition=inv*(q.p-float3(place.offset));
+#ifdef NB_OBJECT_TRANSFORM
+        q.objectToWorld=float3x3(float3(place.x),float3(place.y),float3(place.z));
+        q.normalToWorld=transpose(inv);
+        q.emitter=place.offset;
+#endif
 #ifdef NB_PROJECT_CAPTURE
         q.ray.flags=flags;
         q.wi=-dir;

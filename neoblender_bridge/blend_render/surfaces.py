@@ -217,6 +217,8 @@ class ProjectSurface(Surface):
             self.issues.append(f"{node.name}: skipping bump derivatives")
             normal = node.inputs["Normal"]
             return self.input(normal, shift) if normal.is_linked else self.coord("Normal", shift)
+        if not node.mute and node.type == "CURVE_FLOAT":
+            return self._visit(node, self._float_curve, node, shift)
         if not node.mute and node.type == "INPUT_SCENE_TIME":
             import bpy
 
@@ -256,6 +258,14 @@ class ProjectSurface(Surface):
             and {node.convert_from, node.convert_to} == {"CAMERA", "WORLD"}
         ):
             return self._visit(node, self._camera_space, node, shift)
+        if (
+            not node.mute
+            and node.type == "VECT_TRANSFORM"
+            and {node.convert_from, node.convert_to} == {"OBJECT", "WORLD"}
+        ):
+            # Instances and shutter samples can each use a different basis.
+            mode = enum(node.vector_type, "POINT VECTOR NORMAL") + 3 * int(node.convert_from == "WORLD")
+            return self.emit("object_transform", [self.input(node.inputs[0], shift)], mode)
         if not node.mute and node.type == "VECTOR_ROTATE":
             return self._visit(node, self._rotation, node, shift)
         if node.type == "TEX_WHITE_NOISE" and node.noise_dimensions == "2D" and not node.mute:
@@ -291,6 +301,39 @@ class ProjectSurface(Surface):
                     delta = self.emit("vector", [sample, center, self.zero, self.zero], 1)
                     result = self.emit("vector", [result, delta, self.zero, self.zero], 0)
         return result
+
+    def _float_curve(self, node, shift):
+        # The same 257-entry linear interpolation as RGB Curves, but
+        # retain the mapping's input range and endpoint extension.
+        mapping = node.mapping
+        mapping.initialize()
+        curve = mapping.curves[0]
+        lo, hi = curve.points[0].location.x, curve.points[-1].location.x
+        require(hi > lo, "empty Float Curve range")
+        rows = [
+            (mapping.evaluate(curve, lo + (hi - lo) * j / 256),) * 4
+            for j in range(257)
+        ]
+        value = self.input(node.inputs[1], shift)
+        fac = self.input(node.inputs[0], shift)
+
+        def op(code, x, y):
+            return self.emit("math", [x, y, self.zero], code)
+
+        x = value if lo == 0 else op(1, value, self.literal(lo))
+        if hi - lo != 1:
+            x = op(3, x, self.literal(hi - lo))
+        mapped = self.emit("curves", [self.one, x], rows=rows)
+        if mapping.extend == "EXTRAPOLATED":
+            for side, end, bound in ((-1, lo, 11), (1, hi, 12)):
+                delta = side * (hi - lo)
+                slope = (mapping.evaluate(curve, end + delta) - mapping.evaluate(curve, end)) / delta
+                if slope:
+                    distance = op(bound, op(1, value, self.literal(end)), self.zero)
+                    mapped = op(0, mapped, op(2, self.literal(slope), distance))
+        if fac == self.one:
+            return mapped
+        return op(0, value, op(2, fac, op(1, mapped, value)))
 
     def _object_coordinates(self, node, shift):
         require(not node.from_instancer, "external instancer texture space")
