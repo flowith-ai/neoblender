@@ -228,6 +228,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn enclosed_cut_keeps_both_smooth_walls_intact() {
+        // A bevel blends into the long wall at its *original* vertices.
+        // Splitting an untouched wall changes its interpolated normals.
+        let shell = bevel_mesh(&make_cylinder(0.3, 0.8, 96), 0.025, &Selector::All, 3);
+        let inner = bevel_mesh(&make_cylinder(0.25, 0.56, 96), 0.03, &Selector::All, 3)
+            .transformed(&Mat4::from_translation(Vec3::new(0., 0., 0.05)));
+        let cut = csg_boolean(&shell, &inner, CsgOp::Difference);
+        assert_eq!(cut.indices.len(), shell.indices.len() + inner.indices.len());
+        assert!(cut.is_watertight());
+        assert!((cut.signed_volume() - (shell.signed_volume() - inner.signed_volume())).abs() < 1e-7);
+    }
+
+    #[test]
+    fn nested_bounds_still_clip_a_cut_crossing_an_inside_wall() {
+        let cube = |x| make_box(1., 1., 1.).transformed(&Mat4::from_translation(Vec3::new(x, 0., 0.)));
+        let mut pair = cube(-1.);
+        pair.merge(&cube(1.));
+        // The tool is strictly inside the combined bounds in both cases.
+        for (width, expected) in [(0.75, 2.), (1.5, 1.875)] {
+            let cut = csg_boolean(&pair, &make_box(width, 0.5, 0.5), CsgOp::Difference);
+            assert!(cut.is_watertight());
+            assert!((cut.signed_volume() - expected).abs() < 1e-7);
+        }
+    }
+
     /// Regression (hs06): an extruded L-bracket with two small holes left `TOPO nm=2 bnd=4`; the corners of
     /// the 32-segment, r = 0.025 hole sit ~2e-4 from the neighbouring facets' lines.
     #[test]

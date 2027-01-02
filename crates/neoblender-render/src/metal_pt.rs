@@ -1831,6 +1831,30 @@ fn needs_source_query(xyz: [f32; 3]) -> bool {
     xyz.into_iter().any(|v| v.abs() >= 16.)
 }
 
+fn long_triangle(t: &crate::bvh::PackedTri) -> bool {
+    needs_source_query(t.v0)
+        || needs_source_query(std::array::from_fn(|k| t.v0[k] + t.e1[k]))
+        || needs_source_query(std::array::from_fn(|k| t.v0[k] + t.e2[k]))
+}
+
+#[test]
+fn movie_precision_follows_each_endpoint_on_refit() {
+    let mut t = crate::bvh::PackedTri {
+        v0: [1., 2., 0.],
+        e1: [14., 0., 0.],
+        e2: [0., -17., 0.],
+        ..Default::default()
+    };
+    assert!(!long_triangle(&t));
+    t.e2[1] = -18.;
+    assert!(long_triangle(&t));
+    t.e2[1] = -17.;
+    t.e1[0] = 15.;
+    assert!(long_triangle(&t));
+    t.e1[0] = 14.;
+    assert!(!long_triangle(&t));
+}
+
 // A refit can keep the shared corners from the original Metal build, even
 // when the descriptor has no index buffer. Equal triangle counts alone
 // cannot guarantee that two former copies of a vertex still coincide.
@@ -3544,6 +3568,24 @@ fn gpu() -> Result<&'static Gpu, String> {
 // Room for the first opaque wave or a transmission wave after it has
 // earned the same grant. Budget::wave and pressure still cap each strip.
 const QUALITY_QUEUE_PATHS: usize = 1 << 20;
+
+// On the regular still route alpha traversal still starts at
+// the *smaller* wave grant. The scheduler, not the allocation, sets the
+// path count of each command. Check memory again after scene upload.
+fn alpha_queue_enabled(value: Option<&str>, fits: impl FnOnce() -> bool) -> bool {
+    matches!(value, None | Some("1")) && fits()
+}
+
+#[test]
+fn alpha_queue_defaults_on_only_with_headroom() {
+    for v in [Some("0"), Some(""), Some("true")] {
+        assert!(!alpha_queue_enabled(v, || panic!("unexpected device check")));
+    }
+    assert!(alpha_queue_enabled(None, || true));
+    assert!(!alpha_queue_enabled(None, || false));
+    assert!(!alpha_queue_enabled(Some("1"), || false));
+    assert!(alpha_queue_enabled(Some("1"), || true));
+}
 
 #[test]
 fn still_queue_allows_the_opaque_grant_without_bypassing_transmission_ramp() {
@@ -7649,12 +7691,22 @@ fn render_attempt(
             neoblender_ir::envvar::var("WF_TILE_PATHS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(if need_paths <= 393_216 {
-                    0
-                } else if quality && !track_emitters && !has_transparent && !progress.backed_off {
-                    QUALITY_QUEUE_PATHS
-                } else {
-                    crate::metal_still::TRACE_PATHS
+                .unwrap_or_else(|| {
+                    if need_paths <= 393_216 {
+                        0
+                    } else if quality
+                        && !track_emitters
+                        && !progress.backed_off
+                        && (!has_transparent
+                            || alpha_queue_enabled(
+                                neoblender_ir::envvar::var("METAL_ALPHA_QUEUE").ok().as_deref(),
+                                || still_memory_available(film_npx),
+                            ))
+                    {
+                        QUALITY_QUEUE_PATHS
+                    } else {
+                        crate::metal_still::TRACE_PATHS
+                    }
                 })
         } else {
             0
@@ -10121,6 +10173,9 @@ pub(crate) struct GpuAnimSession {
     env_entry: i32,
     mesh_entry: i32,
     env_hdri: bool,
+    quality_flags: u32,
+    large_geometry: bool,
+    movie_shade: Option<ShadeSpec>,
     env_w: u32,
     env_h: u32,
     env_strength: f32,
@@ -10441,7 +10496,7 @@ impl GpuAnimSession {
             .collect()
     }
 
-    pub(crate) fn new(ctx: &Ctx, had_opaque_ties: bool) -> Result<Self, String> {
+    pub(crate) fn new(ctx: &Ctx, had_opaque_ties: bool, quality: bool) -> Result<Self, String> {
         let epoch = crate::metal_work::Epoch::current();
         if ctx.mats.iter().any(|m| m.m.anisotropic > 0.0 || m.m.graph.is_some()) {
             return Err("anisotropic / node-graph materials render on the CPU path tracer".into());
@@ -10460,7 +10515,15 @@ impl GpuAnimSession {
         let env = &ctx.env;
         let env_px = environment_data(ctx);
         let b_env = buf_with(dev, &env_px).ok_or("buffer")?;
-        let b_env_alias = buf_with(dev, &env.alias).ok_or("buffer")?;
+        // ORDERED and the additional cumulative tables must travel together.
+        let mut quality_flags = if quality { still_sampling::ALL } else { 0 };
+        let b_env_alias = if quality && env.solid.is_none() && !env.alias.is_empty() {
+            buf_with(dev, &still_sampling::distribution(env.width, &env.alias))
+        } else {
+            quality_flags &= !still_sampling::ORDERED;
+            buf_with(dev, &env.alias)
+        }
+        .ok_or("buffer")?;
 
         let classes = surface_classes(ctx, &mats);
         let (flags, partners) = paired_flags(tris, &classes);
@@ -10489,12 +10552,16 @@ impl GpuAnimSession {
         let mut verts: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
         let mut ids: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
         let mut tri_to_slot = Vec::with_capacity(tris.len());
+        let mut large_geometry = false;
         for (i, t) in tris.iter().enumerate() {
             let k = usize::from(classes[t.mat_idx as usize] & MASKED);
             let local_idx = ids[k].len() as u32;
             tri_to_slot.push((k as u8, local_idx));
             let v1 = [t.v0[0] + t.e1[0], t.v0[1] + t.e1[1], t.v0[2] + t.e1[2]];
             let v2 = [t.v0[0] + t.e2[0], t.v0[1] + t.e2[1], t.v0[2] + t.e2[2]];
+            if quality && !large_geometry {
+                large_geometry = needs_source_query(t.v0) || needs_source_query(v1) || needs_source_query(v2);
+            }
             verts[k].extend_from_slice(&t.v0);
             verts[k].extend_from_slice(&v1);
             verts[k].extend_from_slice(&v2);
@@ -10616,6 +10683,29 @@ impl GpuAnimSession {
             n_mesh: meshl.len() as u32,
             env_entry: ls.env_entry.map_or(-1, |e| e as i32),
             mesh_entry: ls.mesh_entry.map_or(-1, |e| e as i32),
+            quality_flags,
+            large_geometry,
+            // Match the existing directional closure only when all slots
+            // are ordinary. Alpha, textured paths, fog and raster shading
+            // use the general shader. No change to the transport model.
+            movie_shade: (quality
+                && ctx.transport.directional != 0
+                && ids[1].is_empty()
+                && ordinary_lobes(&mats)
+                && has_transmission
+                && crate::pathtracer::reciprocal_bsdf())
+            .then(|| {
+                let mut shade = ShadeSpec::for_still(true, 1, &lights, ls.sel_pdf.len() as u32);
+                // The packed directional variant and a fixed rectangle
+                // table have distinct shader layouts. Mixed lights may
+                // still use the material's proven bound on lobe count.
+                if shade.rect_entries == 0 {
+                    shade.lobe_limit = still_lobe_limit(mats.iter().map(|m| (m.p1, m.flags, m.proc_)));
+                    shade.fixed_lobes = shade.lobe_limit == 0;
+                }
+                shade.directional = true;
+                shade
+            }),
             env_hdri: env.device_kind() == 2,
             env_w: env.width as u32,
             env_h: env.height as u32,
@@ -10777,6 +10867,11 @@ impl GpuAnimSession {
                 let old = unsafe { std::slice::from_raw_parts(tri_v_ptr, tris.len()) };
                 state.moved(tris, old, dirty_ranges);
             }
+        }
+        if !dirty_ranges.is_empty() && self.quality_flags != 0 {
+            // Recompute from this pose. Remembering a previous maximum
+            // would make a range render depend on the preceding frames.
+            self.large_geometry = tris.iter().any(long_triangle);
         }
         let flags = if self.has_transmission && !dirty_ranges.is_empty() {
             let classes = &self.classes;
@@ -11003,7 +11098,7 @@ impl GpuAnimSession {
             env_h: self.env_h,
             env_strength: self.env_strength,
             env_total: self.env_total,
-            env_solid: if self.env_hdri { 2 } else { self.env_solid },
+            env_solid: (if self.env_hdri { 2 } else { self.env_solid }) | self.quality_flags,
             n_sel: self.n_sel,
             env_solid_color: self.env_solid_color,
             camera_bg: self.camera_bg,
@@ -11041,7 +11136,13 @@ impl GpuAnimSession {
             film_h: win.film_h,
             sample_group: 0,
             pad_g: [0; 2],
-            precise_hit: hit_modes(crate::renderer_core_enabled(), false),
+            precise_hit: hit_modes(
+                crate::renderer_core_enabled(),
+                self.quality_flags != 0
+                    && (self.large_geometry
+                        || needs_source_query(cam0.eye)
+                        || cam1.is_some_and(|cam| needs_source_query(cam.eye))),
+            ),
             fog_box: self.fog_box,
             volume_bounces: self.volume_bounces,
             medium: self.medium,
@@ -11119,7 +11220,15 @@ impl GpuAnimSession {
                 || match neoblender_ir::envvar::var("WAVEFRONT").ok().as_deref() {
                     Some("0") => false,
                     Some("1") => true,
-                    _ => self.has_transmission || self.has_transparent || has_volume,
+                    _ => {
+                        self.has_transmission
+                            || self.has_transparent
+                            || has_volume
+                            // Use the wavefront path for the resident sampler
+                            // on opaque films as well. Honour the explicit
+                            // WAVEFRONT override and dedicated raster program.
+                            || (self.quality_flags != 0 && !self.raster_lighting.iter().any(|x| *x != 0.))
+                    }
                 });
 
         let grid = ShutterGrid { width: w, height: h };
@@ -11322,14 +11431,21 @@ impl GpuAnimSession {
                 raster,
                 false,
                 params.precise_hit != 0,
-                ShadeSpec {
-                    animation_lights: if repair.is_some() {
-                        fixed_light_count(params.n_sel)
-                    } else {
-                        0
-                    },
-                    ..Default::default()
-                },
+                self.movie_shade
+                    .filter(|shade| {
+                        !has_volume
+                            && !raster
+                            && repair.is_none()
+                            && (shade.rect_entries == 0 || shade.rect_entries == params.n_sel)
+                    })
+                    .unwrap_or_else(|| ShadeSpec {
+                        animation_lights: if repair.is_some() || self.quality_flags != 0 {
+                            fixed_light_count(params.n_sel)
+                        } else {
+                            0
+                        },
+                        ..Default::default()
+                    }),
                 false,
                 params.medium.liquid_offset != 0,
                 params.single_fog_mode(),

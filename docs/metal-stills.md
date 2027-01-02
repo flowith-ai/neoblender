@@ -29,6 +29,16 @@ Re-render the entire shot before combining frames with older footage. Even a coa
 
 The previous sampling and denoising path remains available with `NB_METAL_QUALITY=0`. Set it before launching a CLI, Studio or MCP process. Unsupported sizes, insufficient memory headroom, missing OIDN support, explicit denoiser settings, the optional render core and reference transport keep their existing paths.
 
+## Animation and transparent surfaces
+
+For a normal denoised, path-traced Metal movie with temporal stability enabled, 32 to 1,048,576 samples and 262,144 to 2,097,152 pixels, the renderer can reuse the Metal OIDN device and film sampler. The movie uses one balanced colour pass on fresh, noisy albedo and normal guides. The JSON denoiser is `oidn-balanced-metal`. Stills keep their two orientations and auxiliary prefilters. This can change the grain and highlights of existing shots.
+
+Set `NB_METAL_VIDEO_OIDN=0` to keep the previous video path. Explicit denoisers, special animation modes and the CPU retain their own paths. When memory or Metal OIDN is unavailable at setup the renderer keeps the old video filter. For an A/B comparison, render the full shot with the same frame range and exposure each time.
+
+The first large trace strip in a resident movie starts in smaller, aligned pieces. Subsequent strips use the regular budget. After a GPU reset, recovery discards the interrupted output and the preceding frame. A resident movie must recover with the same Metal filter. If it cannot, rendering stops before publishing the movie.
+
+Stills with alpha traversal, including the default glass presets, now use the larger queue when memory permits. Set `NB_METAL_ALPHA_QUEUE=0` to disable it. Unset the variable or set it to `1` to restore automatic selection. A large tiled render can hold up to 1,048,576 paths in place of 262,144. Strips reuse storage. The renderer checks memory and system pressure again after scene upload. Sample order, the initial transmission grant and the command time limit are unchanged.
+
 ## Earlier quality measurements
 
 Only complete renders that passed the predefined quality checks appear below. [See #72 for all outcomes and limitations](https://github.com/flowith-ai/neoblender/pull/72). We tested `4bc4a94f` on Apple M6. Each pair used the same seed, camera and sample cap, with adaptive sampling and denoising enabled. Both images were scored against an independent high-sample Cycles reference.

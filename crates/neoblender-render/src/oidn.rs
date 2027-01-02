@@ -1249,6 +1249,10 @@ unsafe fn execute_plan(
             worker.device_error(message);
         }
         out.and_then(|pixels| {
+            // Place the test notification after a real filter has finished
+            // but before any cross-reset pixels could escape this plan.
+            #[cfg(test)]
+            crate::metal_work::oidn_completed();
             epoch.check().map_err(PlanError::Device)?;
             crate::metal_work::checked_rgb(pixels).map_err(PlanError::Device)
         })
@@ -1728,6 +1732,7 @@ pub(crate) fn denoise_scaled<E>(
         policy,
         OidnDevice::Edit
             | OidnDevice::PreferMetal
+            | OidnDevice::PreferMetalMovie
             | OidnDevice::PreferMetalCleanGuides
             | OidnDevice::PreferMetalPlane
             | OidnDevice::PreferMetalBalancedGuides
@@ -1739,6 +1744,13 @@ pub(crate) fn denoise_scaled<E>(
         if let Some(gd) = gpu_device() {
             if let Ok(mut g) = gd.lock() {
                 let mut gpu_key = key;
+                // One resident colour pass with the balanced network.
+                // Use the noisy-guide contract. Animated observations
+                // never borrow a previous frame's guide prefilters.
+                if policy == OidnDevice::PreferMetalMovie {
+                    gpu_key.2 = 5;
+                    gpu_key.3 = Guides::Noisy;
+                }
                 if quality && albedo.is_some() && normal.is_some() {
                     gpu_key.3 = match policy {
                         OidnDevice::PreferMetalCleanGuides | OidnDevice::PreferMetalPlane => Guides::Clean,

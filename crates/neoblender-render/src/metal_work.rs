@@ -258,7 +258,15 @@ block2::global_block! {
 thread_local! {
     static TEST_EPOCH: std::cell::Cell<Epoch> = const { std::cell::Cell::new(Epoch { faults: 0, resets: 0 }) };
     pub(crate) static RESET_ON_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static RESET_ON_OIDN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FAULT_ON_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn oidn_completed() {
+    if RESET_ON_OIDN.replace(false) {
+        simulate(Outcome::Reset);
+    }
 }
 
 #[cfg(test)]

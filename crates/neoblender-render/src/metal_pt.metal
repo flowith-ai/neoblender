@@ -208,7 +208,7 @@ inline float2 film_size(constant Params &P) {
 }
 
 struct AliasEntry { float prob; uint alias; };
-// Params.env_solid high bits are set only for the standalone still path.
+// Params.env_solid high bits select the shared still / resident movie sampler.
 constant uint STILL_ORDERED = 8u;
 constant uint STILL_RECEIVER = 16u;
 constant uint STILL_QUALITY = 32u;
