@@ -910,6 +910,28 @@ pub fn union_disjoint_components(a: &TriMesh, b: &TriMesh) -> Option<TriMesh> {
     Some(result)
 }
 
+/// The infinite cutting planes of a BSP can split a smooth surface even when
+/// the two closed shells never meet. Reject a triangle pair only if one face
+/// plane strictly separates it. Any uncertain pair keeps the normal BSP path.
+fn separated_surfaces(a: &TriMesh, b: &TriMesh, ba: &MeshBvh, bb: &MeshBvh) -> bool {
+    let triangle = |m: &TriMesh, i: usize| m.indices[i].map(|v| Vec3::from_array(m.positions[v as usize]));
+    let separates = |[p, q, r]: [Vec3; 3], other: [Vec3; 3]| {
+        let Some(plane) = Plane::from_points(p, q, r) else {
+            return false;
+        };
+        let d = other.map(|v| plane.signed_dist(v));
+        d.iter().all(|&t| t > 1e-5) || d.iter().all(|&t| t < -1e-5)
+    };
+    let mut separated = true;
+    ba.visit_overlaps(bb, |i, j| {
+        let x = triangle(a, i);
+        let y = triangle(b, j);
+        separated = separates(x, y) || separates(y, x);
+        separated
+    });
+    separated
+}
+
 /// BVH-localized Hybrid BSP + Generalized Winding Number Watertight CSG Boolean.
 pub fn csg_boolean(a: &TriMesh, b: &TriMesh, op: CsgOp) -> TriMesh {
     if a.indices.is_empty() {
@@ -948,7 +970,13 @@ pub fn csg_boolean(a: &TriMesh, b: &TriMesh, op: CsgOp) -> TriMesh {
     }
 
     let (bvh_a, bvh_b) = rayon::join(|| MeshBvh::build(a), || MeshBvh::build(b));
+    let nested = op == CsgOp::Difference
+        && (aabb_b.min - aabb_a.min).min_elem() > 1e-5
+        && (aabb_a.max - aabb_b.max).min_elem() > 1e-5;
+    // Bounds alone do not prove containment. Keep the per-face winding
+    // classification below, including for non-convex or disconnected tools.
     let (ov_a_mask, ov_b_mask) = bvh_a.overlapping_tri_masks(&bvh_b, 1e-4);
+    let skip_split = nested && ov_a_mask.iter().any(|&x| x) && separated_surfaces(a, b, &bvh_a, &bvh_b);
 
     let to_poly = |mesh: &TriMesh, ti: usize| -> Option<Poly> {
         let [i0, i1, i2] = mesh.indices[ti];
@@ -963,7 +991,7 @@ pub fn csg_boolean(a: &TriMesh, b: &TriMesh, op: CsgOp) -> TriMesh {
     let mut untouched_a = Vec::new();
     for ti in 0..a.indices.len() {
         if let Some(p) = to_poly(a, ti) {
-            if ov_a_mask[ti] {
+            if !skip_split && ov_a_mask[ti] {
                 overlap_a.push(p);
             } else {
                 untouched_a.push(p);
@@ -975,7 +1003,7 @@ pub fn csg_boolean(a: &TriMesh, b: &TriMesh, op: CsgOp) -> TriMesh {
     let mut untouched_b = Vec::new();
     for ti in 0..b.indices.len() {
         if let Some(p) = to_poly(b, ti) {
-            if ov_b_mask[ti] {
+            if !skip_split && ov_b_mask[ti] {
                 overlap_b.push(p);
             } else {
                 untouched_b.push(p);
