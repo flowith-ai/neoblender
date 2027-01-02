@@ -2,6 +2,8 @@
 //! restored into a new private scratch directory and traced normally.
 //! Never execute code, read arbitrary file names or restore renderer state
 //! from an entry. Failure to verify an input always falls back to Blender.
+#[path = "snapshot_blocks.rs"]
+mod blocks;
 #[path = "snapshot_space.rs"]
 mod space;
 
@@ -123,6 +125,7 @@ struct Manifest {
     sources: BTreeMap<PathBuf, Stamp>,
     missing: Vec<PathBuf>,
     streams: BTreeMap<String, String>,
+    packed: BTreeMap<String, u64>,
     post: Option<(String, String)>,
 }
 
@@ -423,12 +426,21 @@ impl Ticket {
         for name in ["summary.json", "native.json", "corners.bin", "instances.bin"] {
             ensure(manifest.streams.contains_key(name))?;
         }
+        let mut remaining = self.store.limit;
         for (name, hash) in &manifest.streams {
             ensure(stream(name))?;
             let src = entry.join(name);
             let dst = scratch.join(name);
-            ensure(!dst.try_exists()? && plain(&src)? <= self.store.limit)?;
-            fs::copy(src, &dst)?;
+            let size = plain(&src)?;
+            let decoded = manifest.packed.get(name).copied().unwrap_or(size);
+            ensure(!dst.try_exists()? && size <= self.store.limit && decoded <= remaining)?;
+            remaining -= decoded;
+            if manifest.packed.contains_key(name) {
+                ensure(space::can_stage(space::available(scratch)?, decoded))?;
+                blocks::unpack(&src, &dst, decoded, &mut buf)?;
+            } else {
+                fs::copy(src, &dst)?;
+            }
             ensure(content(&dst, &mut buf)? == *hash)?;
         }
         if let Some((_, hash)) = &manifest.post {
@@ -529,6 +541,7 @@ impl Ticket {
         builder.create(&pending)?;
         let mut streams = BTreeMap::new();
         let mut plan = Vec::new();
+        let mut packed = BTreeMap::new();
         let mut size = 0u64;
         for item in fs::read_dir(scratch)? {
             let item = item?;
@@ -551,8 +564,20 @@ impl Ticket {
                 return Ok(Staged::Skipped("low disk space".into()));
             }
             let dst = pending.join(&name);
-            size = size.saturating_sub(fs::copy(path, &dst)?);
-            streams.insert(name, content(&dst, &mut buf)?);
+            // Multi-layer scenes often share huge interpolated attribute
+            // arrays. Bound each decoder allocation and leave small streams
+            // on the fast filesystem copy path.
+            let bytes = plain(&path)?;
+            let hash = if name == "channels.bin" && bytes >= 256 << 20 {
+                blocks::pack(&path, &dst, &mut buf)?;
+                packed.insert(name.clone(), bytes);
+                content(&path, &mut buf)?
+            } else {
+                ensure(fs::copy(path, &dst)? == bytes)?;
+                content(&dst, &mut buf)?
+            };
+            size = size.saturating_sub(bytes);
+            streams.insert(name, hash);
         }
         Ok(Staged::Ready(Manifest {
             key,
@@ -562,6 +587,7 @@ impl Ticket {
             sources,
             missing: inputs.missing,
             streams,
+            packed,
             post: None,
         }))
     }
@@ -861,6 +887,23 @@ mod tests {
             assert_ne!(film, previous);
             assert!(!t.post_matches(&film));
         }
+    }
+
+    #[test]
+    fn packed_streams_preserve_partial_blocks_and_reject_invalid_lengths() {
+        let fx = Fixture::new();
+        let mut buf = vec![0; CHUNK];
+        let source = fx.0.join("channels.bin");
+        let packed = fx.0.join("blocks");
+        let output = fx.0.join("restored");
+        let data = vec![43; CHUNK + 3];
+        fs::write(&source, &data).unwrap();
+        blocks::pack(&source, &packed, &mut buf).unwrap();
+        assert!(plain(&packed).unwrap() < CHUNK as u64);
+        blocks::unpack(&packed, &output, data.len() as u64, &mut buf).unwrap();
+        assert_eq!(fs::read(output).unwrap(), data);
+        fs::write(&packed, u32::MAX.to_le_bytes()).unwrap();
+        assert!(blocks::unpack(&packed, &fx.0.join("bad"), CHUNK as u64, &mut buf).is_err());
     }
 
     #[test]

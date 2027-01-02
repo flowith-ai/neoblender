@@ -38,6 +38,7 @@ jpeg-encoder = "0.7.1"
 bytemuck = "1"
 foldhash = "0.2"
 memchr = "2"
+lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
 
 # The evaluated .blend backend uses Metal acceleration structures.
 [target.'cfg(target_os = "macos")'.dependencies]
