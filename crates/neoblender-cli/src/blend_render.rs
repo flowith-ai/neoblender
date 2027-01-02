@@ -287,7 +287,7 @@ mod project {
                 .and_then(|p| fs::metadata(p).ok())
                 .is_some_and(|m| m.len() >= 128 << 20);
             cmd.args(["-b", "--factory-startup", "--disable-autoexec"]);
-            if large && script == "instanced.py" && job["strict"] != true {
+            if large && matches!(script, "instanced.py" | "animation.py") && job["strict"] != true {
                 cmd.arg("--disable-depsgraph-on-file-load");
             }
             // Extra workers help procedural evaluation. Keep the original
@@ -887,7 +887,24 @@ mod project {
         session: &mut Option<Session>,
     ) -> Result<(Scratch, Value, Vec<String>), String> {
         let mut motion = None;
-        Ok(match private_layer(output, job, &mut motion, session) {
+        let saved = session.as_ref().is_some_and(Session::has_deltas).then(|| job.clone());
+        let mut result = private_layer(output, job, &mut motion, session);
+        if let (Err(reason), Some(mut fresh), Some(movie)) = (&result, saved, session.as_mut()) {
+            // A change detected by the native loader may need the complete
+            // snapshot. Retry the same frame with all shutter samples intact.
+            #[cfg(windows)]
+            interrupt::check()?;
+            movie.reset();
+            fresh.as_object_mut().unwrap().remove("sequence_frames");
+            *job = fresh;
+            motion = None;
+            let why = reason.clone();
+            result = private_layer(output, job, &mut motion, session);
+            if let Ok((_, details, _)) = &mut result {
+                details["sequence_cache"] = json!({"captures":0,"reason":why});
+            }
+        }
+        Ok(match result {
             Ok(result) => result,
             Err(error) => {
                 #[cfg(windows)]
@@ -930,6 +947,7 @@ mod project {
                 }
                 let mut other = original.clone();
                 other["layer"] = json!(name);
+                other.as_object_mut().unwrap().remove("sequence_frames");
                 match trace_layer(output, &mut other, session) {
                     Ok((film, info, notes)) => {
                         if info["pass_plan"] != details["pass_plan"] || info["view_layer"] != *name {

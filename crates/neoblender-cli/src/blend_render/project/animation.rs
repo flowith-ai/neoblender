@@ -72,6 +72,10 @@ impl Session {
         }
     }
 
+    pub(super) fn has_deltas(&self) -> bool {
+        self.template.is_some() && self.previous.is_some()
+    }
+
     pub(super) fn reset(&mut self) {
         self.previous = None;
         self.template = None;

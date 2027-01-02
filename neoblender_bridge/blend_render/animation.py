@@ -86,37 +86,54 @@ def capture(job, loaded):
     bpy.utils.unregister_class(result["Export"])
 
 
-def finish(job):
+def finish(job, prepared):
     # Composition rewrites nodes. A layered graph, shutter subframe or
     # animated display setting needs the pristine project at the output time.
     meta = json.loads((Path(job["out"]) / "summary.json").read_text())
     scene = bpy.context.scene
-    if ((meta["compositing"] and job.get("compositor", True)) or meta.get("shutter")
-            or scene.animation_data or job.get("layer_paths")):
+    compose = meta["compositing"] and job.get("compositor", True)
+    if not prepared and (compose or scene.animation_data or job.get("layer_paths")):
         scene = open_file()
         scene.frame_set(job["frame"])
+    original = None
+    if compose and not scene.animation_data and not job.get("layer_paths"):
+        sys.path.insert(0, str(root))
+        from compositor import image_only, trees
+
+        tree = scene.compositing_node_group
+        if tree and image_only(scene, meta["pass_plan"]) and len(list(trees(tree))) == 1:
+            # Only the native image changes. Give compose a private top-level
+            # graph each time so replacing the Render Layers sockets is safe.
+            original = tree
+            scene.compositing_node_group = tree.copy()
     existing = {im.as_pointer() for im in bpy.data.images}
     sys.argv[-1] = json.dumps(job)
     try:
         runpy.run_path(str(root / "finish.py"), init_globals={"retained_scene": scene})
     finally:
+        if original:
+            used = scene.compositing_node_group
+            scene.compositing_node_group = original
+            bpy.data.node_groups.remove(used)
         for im in list(bpy.data.images):
             if im.as_pointer() not in existing and im.source == "GENERATED":
                 bpy.data.images.remove(im)
+    return original is not None
 
 
 def serve():
     reply(identify())
-    loaded = True
+    loaded, prepared = True, False
     for request in sys.stdin.buffer:
         msg = json.loads(request)
         clear_reader()
         try:
             if msg["task"] == "capture":
-                first, loaded = loaded, False
+                first, loaded, prepared = loaded, False, False
                 capture(msg["job"], first)
             elif msg["task"] == "finish":
-                finish(msg["job"])
+                reuse, prepared = prepared, False
+                prepared = finish(msg["job"], reuse)
             else:
                 raise ValueError("unknown animation operation")
         except Exception as exc:
