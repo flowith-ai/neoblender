@@ -105,6 +105,10 @@ settings.media_type = "IMAGE"
 settings.file_format = "PNG"
 settings.color_mode = "RGBA"
 settings.color_depth = "8"
+if os.name == "nt":
+    # High saved PNG compression levels can take seconds after tracing.
+    # Keep the lossless pixels and OCIO transform, and honor lower levels.
+    settings.compression = min(settings.compression, 25)
 scene.render.dither_intensity = 0
 # EOF is cancellation, including when the CLI exits unexpectedly. The
 # parent only signals after all strata and denoising completed.

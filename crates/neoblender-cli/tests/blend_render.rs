@@ -516,5 +516,38 @@ fn matched_indices_and_stratified_glass_reflections() {
         }
     }
     drop(reader);
+
+    // Half the red card and (0.1 + 0.7)/4 of the blue environment, i.e.
+    // linear (0.5, 0, 0.2), independent of the order of the two mirrors.
+    invoke(
+        &dir,
+        &["mirrors.blend", "--out", "mix.png", "--samples", "256", "--no-denoise"],
+        true,
+    );
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("mix.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let info = reader.next_frame(&mut data).unwrap();
+    assert_eq!(
+        (info.width, info.height, info.color_type),
+        (80, 40, png::ColorType::Rgba)
+    );
+    for start in [6, 46] {
+        let mut sum = [0u32; 3];
+        for y in 6..34 {
+            for x in start..start + 28 {
+                let i = 4 * (80 * y + x);
+                for channel in 0..3 {
+                    sum[channel] += u32::from(data[i + channel]);
+                }
+            }
+        }
+        let [r, g, b] = sum.map(|s| (s + 392) / 784);
+        assert!(
+            (186..=190).contains(&r) && g <= 1 && (122..=126).contains(&b),
+            "mirrors {start}: {r} {g} {b}"
+        );
+    }
+    drop(reader);
     fs::remove_dir_all(dir).unwrap();
 }

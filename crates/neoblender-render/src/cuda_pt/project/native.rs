@@ -118,8 +118,9 @@ struct Info {
     full_width: u32,
     full_height: u32,
     camera_glow: Row,
+    features: u32,
 }
-const _: () = assert!(std::mem::size_of::<Info>() == 272);
+const _: () = assert!(std::mem::size_of::<Info>() == 276);
 const _: () = assert!(std::mem::size_of::<Mesh>() == 32);
 
 unsafe extern "C" {
@@ -190,11 +191,34 @@ struct Material {
     glow: Option<Row>,
 }
 
+// Matched by ProjectFeatures in nb_project.h. Bind only discrete shader
+// choices. Resolution, lights, materials and sample settings remain data.
+const ONE_DRAW: u32 = 1;
+const SIMPLE_FILM: u32 = 2;
+const NO_WALK: u32 = 4;
+const NO_GLOW: u32 = 8;
+const NO_LAMPS: u32 = 16;
+
+fn project_features(lamps: &[[Row; 6]], mesh_lights: bool, auxiliary: bool, scatter: bool, glow: bool) -> u32 {
+    // Distant lights have no receiver-dependent distance falloff. For
+    // finite lights keep a separate mesh draw to avoid adding selection
+    // noise near a light. A single source family always takes one draw.
+    let single = !mesh_lights || lamps.iter().all(|l| l[0][3] == 2.);
+    u32::from(single) * ONE_DRAW
+        | (u32::from(!auxiliary) * SIMPLE_FILM)
+        | (u32::from(!scatter) * NO_WALK)
+        | (u32::from(!glow) * NO_GLOW)
+        | (u32::from(lamps.is_empty()) * NO_LAMPS)
+}
+
 // Project-only annotations on the validated program. Shadow rays consume
 // null transmission, sampled mesh lights consume radiance. Mark the reverse
 // dependency closure of those outputs in spare header components. Keep the
 // shared program layout, register numbers and texture payloads intact.
-fn mark_dependencies(rows: &mut [Row]) {
+// Also check whether any diffuse closure could enter the random walk.
+// Only a constant profile that rules it out lets us drop that device code.
+fn mark_dependencies(rows: &mut [Row]) -> bool {
+    let mut scatter = false;
     const SHADOW: u8 = 1;
     const LIGHT: u8 = 2;
     let count = rows[11][0] as usize;
@@ -212,6 +236,10 @@ fn mark_dependencies(rows: &mut [Row]) {
         // not change register alpha or infer the node type from RGB values.
         let normal = rows[i + 1][2] as usize;
         rows[i][2] = u8::from(rows[i][0] == 0. && normal < count && rows[headers[normal]][0] == 14.) as f32;
+        if rows[i][0] <= 1. {
+            let profile = headers[rows[i + 7][3] as usize];
+            scatter |= rows[profile][0] != 0. || rows[profile + 4][..2] == [1., 0.];
+        }
         let (shadow, light): (&[usize], &[usize]) = match rows[i][0] as u32 {
             0 => (&[0, 7], &[0, 7, 23, 24]),
             6 => (&[0, 1], &[]),
@@ -233,6 +261,7 @@ fn mark_dependencies(rows: &mut [Row]) {
             uses[arg as usize] |= mask;
         }
     }
+    scatter
 }
 
 // A path switch can make shadow throughput constant even on a textured
@@ -420,14 +449,14 @@ fn material(
         &replacement
     };
     let mut program = Program::read_instanced(dir, input, atlas)?;
-    mark_dependencies(&mut program.rows);
+    let scatter = mark_dependencies(&mut program.rows);
     let glow = camera_glow(graph);
     let mut emissive = false;
     for leaf in graph["leaves"].as_array().ok_or("missing surface closures")? {
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;
         let limit = match kind {
             0 => "Principled (no anisotropy, sheen or thin film)",
-            1 => "Diffuse (Lambert)",
+            1 => "Diffuse (Lambert, rough diffuse in shared GGX pairs)",
             2 => "Glossy (isotropic GGX or Beckmann)",
             3 => "Glass (GGX)",
             4 => "Refraction (GGX glass)",
@@ -471,6 +500,7 @@ fn material(
     // length in the mesh record to avoid a dependent global load at SER.
     let flags = ((mask as u32) << 16)
         | ((ops.len() as u32) << 8)
+        | (u32::from(scatter) << 5)
         | (u32::from(shadow.is_some()) << 3)
         | u32::from(program.transparent)
         | (u32::from(emissive) << 1)
@@ -479,7 +509,10 @@ fn material(
     if nodes.len() >= 1 << 29 {
         return Err("OptiX program buffer too large".into());
     }
-    let power = if emissive {
+    // NONE removes the material from direct light sampling, not from
+    // visible emission. In particular it must not take a share of a
+    // clamped lamp draw or compete with BSDF hits in the light PDF.
+    let power = if emissive && m["emission_sampling"] != "NONE" {
         m["emission_strength"].as_f64().unwrap_or(1.).max(0.001) as f32
     } else {
         0.
@@ -748,6 +781,13 @@ fn trace(
         }
     }
     let info = Info {
+        features: project_features(
+            &spec.lamps,
+            !emitters.is_empty(),
+            guides != 0 || planes > 3,
+            meshes.iter().any(|m| m.flags & 32 != 0),
+            camera_glow.iter().any(|&x| x != 0.),
+        ),
         camera_glow,
         camera: spec.camera,
         width,

@@ -1,5 +1,35 @@
 use super::*;
 
+#[test]
+fn project_specialization_keeps_mixed_local_lights_and_required_passes() {
+    let local = [[0.; 4]; 6];
+    let mut sun = local;
+    sun[0][3] = 2.;
+    let single = |lamps: &[[Row; 6]], mesh| project_features(lamps, mesh, true, true, true);
+    assert_eq!(single(&[], true), ONE_DRAW | NO_LAMPS);
+    assert_eq!(single(&[], false), ONE_DRAW | NO_LAMPS);
+    assert_eq!(single(&[local], false), ONE_DRAW);
+    assert_eq!(single(&[sun, sun], true), ONE_DRAW);
+    assert_eq!(single(&[sun, local], true), 0);
+    assert_eq!(
+        project_features(&[local], true, false, false, false),
+        SIMPLE_FILM | NO_WALK | NO_GLOW
+    );
+}
+
+#[test]
+fn dynamic_or_enabled_scattering_profiles_keep_the_random_walk() {
+    let mut rows = vec![[0.; 4]; 25];
+    rows[11] = [1., 1., 0., 0.];
+    rows[12][2] = 1.;
+    assert!(!mark_dependencies(&mut rows));
+    rows[16][0] = 1.;
+    assert!(mark_dependencies(&mut rows));
+    rows[16][0] = 0.;
+    rows[12][0] = 3.;
+    assert!(mark_dependencies(&mut rows));
+}
+
 fn triangle() -> (Asset, Material) {
     (
         Asset {
@@ -103,6 +133,38 @@ fn shadow_and_light_dependencies_are_distinct_and_transitive() {
         [0., 0., 2., 1., 0., 3.]
     );
     assert_eq!(rows[zero + 4], [1.; 4]);
+}
+
+#[test]
+fn disabled_light_sampling_preserves_the_emission_program() {
+    let mut m = json!({
+        "name": "Glow", "node_instance": vec![[0.;4];11],
+        "node_graph": {
+            "version": 2, "ops": [["constant", 0, [], [[1., 1., 1., 1.]]]],
+            "leaves": [[7, 0, vec![0;28]]]
+        }
+    });
+    let read = |input: &Value| {
+        let mut nodes = Vec::new();
+        let mat = material(
+            Path::new("."),
+            input,
+            &mut Atlas::default(),
+            &mut nodes,
+            &mut BTreeSet::new(),
+            false,
+        )
+        .unwrap();
+        (mat.power, nodes)
+    };
+    let (power, code) = read(&m);
+    assert!(power > 0.);
+    m["emission_sampling"] = json!("NONE");
+    let (disabled, unchanged) = read(&m);
+    assert_eq!(disabled, 0.);
+    assert_eq!(unchanged, code);
+    m["emission_sampling"] = json!("AUTO");
+    assert_eq!(read(&m).0, power);
 }
 
 #[test]

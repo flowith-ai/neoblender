@@ -10,6 +10,14 @@ struct ProjectMesh {
 struct ProjectInstance {
     float a[16];
 };
+// Matched by project_features in cuda_pt/project/native.rs.
+enum ProjectFeatures : uint32_t {
+    PROJECT_ONE_DRAW = 1,
+    PROJECT_SIMPLE_FILM = 2,
+    PROJECT_NO_WALK = 4,
+    PROJECT_NO_GLOW = 8,
+    PROJECT_NO_LAMPS = 16,
+};
 struct ProjectInfo {
     float camera[10][4];
     uint32_t width, height, samples, seed;
@@ -19,6 +27,7 @@ struct ProjectInfo {
     uint32_t mattes, normal, guides;
     uint32_t left, top, full_width, full_height;
     float camera_glow[4];
+    uint32_t features;
 };
 struct ProjectEmitter {
     uint32_t placement, primitive;
@@ -39,5 +48,5 @@ struct ProjectLaunch {
     float *film;
     uint32_t first, rows, sample;
 };
-static_assert(sizeof(ProjectInfo) == 272 && sizeof(ProjectMesh) == 32, "project ABI");
+static_assert(sizeof(ProjectInfo) == 276 && sizeof(ProjectMesh) == 32, "project ABI");
 static_assert(sizeof(ProjectBuffers) == 12 * 8, "64-bit project pointers");

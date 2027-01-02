@@ -38,7 +38,7 @@ struct ProjectGpu {
     }
 
     static constexpr unsigned build_flags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
-    void compile(const char *ptx, size_t size, bool hair) {
+    void compile(const char *ptx, size_t size, bool hair, const ProjectInfo &info) {
         auto pco = pipeline_options();
         pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
         pco.pipelineLaunchParamsVariableName = "project";
@@ -46,6 +46,15 @@ struct ProjectGpu {
         OptixModuleCompileOptions mco = {};
         mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_LEVEL_3;
         mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
+        // As in the still renderer, let OptiX remove unreachable branches.
+        // This word is immutable across every launch, including hair setup.
+        OptixModuleCompileBoundValueEntry bound = {};
+        bound.pipelineParamOffsetInBytes = offsetof(ProjectLaunch, info) + offsetof(ProjectInfo, features);
+        bound.sizeInBytes = sizeof(info.features);
+        bound.boundValuePtr = &info.features;
+        bound.annotation = "project features";
+        mco.boundValues = &bound;
+        mco.numBoundValues = 1;
         char log[4096] = {};
         size_t len = sizeof log;
         auto r = optixModuleCreate(g.optix, &mco, &pco, ptx, size, log, &len, &module);
@@ -54,6 +63,8 @@ struct ProjectGpu {
             OptixBuiltinISOptions opts = {};
             opts.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
             opts.buildFlags = build_flags;
+            mco.boundValues = nullptr;
+            mco.numBoundValues = 0;
             OX(optixBuiltinISModuleGet(g.optix, &mco, &pco, &opts, &curves));
         }
         OptixProgramGroupDesc d[4] = {};
@@ -251,7 +262,7 @@ extern "C" int nbc_project(const char *ptx, size_t size, const ProjectInfo *info
         make_current();
         ProjectGpu gpu;
         auto start = ProjectClock::now();
-        gpu.compile(ptx, size, bytes[3] != 0);
+        gpu.compile(ptx, size, bytes[3] != 0, *info);
         seconds[0] = project_seconds(start);
         gpu.run(*info, *src, bytes, film, seconds, setup, cancelled);
         return 0;

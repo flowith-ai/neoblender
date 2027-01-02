@@ -292,6 +292,17 @@ NB_INLINE float3 project_clamp(float3 v, float limit) {
     float value = avg3(v);
     return limit > 0.f && value > limit ? v * (limit / value) : v;
 }
+// In the single-draw estimator the two source families each get half
+// the unit interval. Apply the same density to an explicit light sample
+// and to its reciprocal BSDF hit, including through null interfaces.
+NB_INLINE bool mixed_draw() {
+    const auto &info = project.info;
+    return (info.features & PROJECT_ONE_DRAW) && info.lamps && info.emitters;
+}
+NB_INLINE float light_density(float conditional) {
+    return mixed_draw() ? .5f * conditional : conditional;
+}
+
 // A BSDF can also see the emitting disk or rectangle, including through
 // mirror reflections. Combine both proposals with the same area Jacobian.
 NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool miss, unsigned mask, unsigned depth,
@@ -343,7 +354,10 @@ NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool 
                     for (unsigned j = 0; j < project.info.lamps; j++)
                         total += lamp_weight(lights + 7 * j, p, depth - 1);
             }
-            if (total > 0.f) gain *= power_mis(pdf, lamp_weight(l, p, depth - 1) / (total * area * jac));
+            if (total > 0.f) {
+                float conditional = lamp_weight(l, p, depth - 1) / (total * area * jac);
+                gain *= power_mis(pdf, light_density(conditional));
+            }
         }
         sum += project_clamp(throughput * xyz(l[4]) * (gain / area), clamp);
     }
@@ -384,6 +398,30 @@ NB_INLINE float4 fiber_eval(const Surface &s, float3 wi, float3 wo, bool sampled
     float pdf = az * s.rough / (2.f * ci * (delta * delta + s.rough * s.rough) * (bounds.y - bounds.x));
     return f4(s.base * pdf, pdf);
 }
+// Energy-preserving Oren-Nayar (EON) for the diffuse half of the fused
+// Diffuse/GGX closure. Work in terms of lost directional energy to avoid
+// subtracting nearly equal floats at small roughness. The rationalized
+// form of (1 - sin^3)/cos is finite at grazing angles.
+NB_INLINE float diffuse_loss(float mu) {
+    float d = sqrtf(fmaxf(0.f, 1.f - mu * mu));
+    return .5f * PI_F - 2.f / 3.f -
+           d * (acosf(mu) - 2.f / 3.f - d * mu + 2.f / 3.f * mu * (d + 1.f / (1.f + d)));
+}
+// The shared closure already includes Lambert. Correct the response for
+// both direct and sampled directions while keeping its cosine proposal.
+NB_COLD float3 rough_diffuse_delta(const Closure &cl, const Surface &s, float3 wi, float3 wo) {
+    float l = sat(dot(cl.n_diff, wo)), v = sat(dot(cl.n_diff, wi));
+    if (l == 0.f || dot(cl.ng, wo) < 0.f) return f3(0.f);
+    float tangent = dot(wi, wo) - l * v;
+    if (tangent > 0.f) tangent /= fmaxf(v, l);
+    constexpr float k = .5f * PI_F - 2.f / 3.f;
+    float b = s.diffuse_sigma / (PI_F + s.diffuse_sigma * k);
+    float avg_loss = b * (k - (TAU_F - 5.6f) / 3.f);
+    float3 rho = clamp3(cl.wt[S_DIFF] / s.diffuse_weight, 0.f, 1.f);
+    float3 recovery = divide3(rho, f3(1.f) - rho * avg_loss);
+    float gain = INV_PI_F * (1.f - avg_loss) / avg_loss * (b * diffuse_loss(l)) * (b * diffuse_loss(v));
+    return (cl.wt[S_DIFF] * l) * (f3(b * (tangent - k * INV_PI_F)) + recovery * gain);
+}
 NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, float3 wo) {
     if (s.hair) return fiber_eval(s, wi, wo, false);
     if (s.velvet) {
@@ -397,7 +435,11 @@ NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, fl
         float G = sat(2.f * fmaxf(nh / vh, 1.e-5f) * fminf(ci, co));
         return f4(s.base * (.25f * D * G / ci), .5f * INV_PI_F);
     }
-    if (!s.beckmann) return eval_closure(cl, wi, s.translucent ? -wo : wo);
+    if (!s.beckmann) {
+        float4 value = eval_closure(cl, wi, s.translucent ? -wo : wo);
+        if (s.diffuse_sigma >= 1.e-5f) value += f4(rough_diffuse_delta(cl, s, wi, wo), 0.f);
+        return value;
+    }
     float3 n = cl.n_spec, h = safe_normalize(wi + wo);
     float ci = dot(n, wi), co = dot(n, wo), ch = dot(n, h), vh = dot(wi, h);
     if (ci <= 0 || co <= 0 || ch <= 0 || vh <= 0 || dot(cl.ng, wo) <= 0) return f4(f3(0.f), 0.f);
@@ -433,7 +475,11 @@ NB_INLINE bool project_sample(const Closure &cl, const Surface &s, float3 wi, fl
         label = L_DIFFUSE;
         return pdf > 0.f && !is_zero(f);
     }
-    if (!s.beckmann) return sample_closure(cl, wi, u, wo, f, pdf, label);
+    if (!s.beckmann) {
+        if (!sample_closure(cl, wi, u, wo, f, pdf, label)) return false;
+        if (s.diffuse_sigma >= 1.e-5f) f += rough_diffuse_delta(cl, s, wi, wo);
+        return true;
+    }
     float3 t, b;
     make_frame(cl.n_spec, t, b);
     float r = fmaxf(.0005f, cl.alpha[S_METAL]) * sqrtf(-logf(1.f - u.y));
@@ -622,6 +668,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     float start = cam[0][3] * camera_scale, end = cam[3][3] * camera_scale;
     float3 tp = f3(1.f), radiance = f3(0.f);
     unsigned depth = 0, mask = 1, ray = 1, transparent = 0, counts[3] = {};
+    float min_pdf = 1.e20f;
     float previous = 0.f, coverage = 1.f;
     bool in_volume = info.camera_glow[3] > 0.f;
     // Keep the residual of one stratified variate along a chain of
@@ -629,7 +676,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     // destroy stratification of rare paths (e.g. Fresnel reflection
     // through a Transparent/Glass mix). Refresh after continuous draws.
     float branch = -1.f;
-    bool extended = info.planes > 3;
+    bool extended = !(info.features & PROJECT_SIMPLE_FILM) && info.planes > 3;
     if (extended) film[3].w += 1.f;
     for (unsigned step = 0; step < 512; ++step) {
         ProjectHit hit = nearest(o, d, start, end, mask);
@@ -637,12 +684,14 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         // through silhouettes and repeated materials with different constants.
         // This scheduling hint never selects a shader or a random stream.
         unsigned key = hit.inst == ~0u ? 0u : 1u + ((project_mesh(hit.inst).flags >> 8) & 255u);
-        optixReorder(key, 8);
+        // A miss can still see a lamp. Without analytic lights there is
+        // no light loop or material to group on that lane, only the sky.
+        if (hit.inst != ~0u || !(info.features & PROJECT_NO_LAMPS)) optixReorder(key, 8);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);
         // Integrate only to the first visible surface or the far clip.
         // Transparent surfaces retain the medium and update throughput.
-        if (mask == 1 && in_volume) {
+        if (!(info.features & PROJECT_NO_GLOW) && mask == 1 && in_volume) {
             float span = fmaxf(0.f, (hit.inst == ~0u ? end : hit.t) - start);
             radiance += project_clamp(tp * v3(info.camera_glow) * span, cam[8][0]);
         }
@@ -658,13 +707,13 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         ProjectMesh m = project_mesh(hit.inst);
         SurfacePoint q = project_point(hit, o + d * hit.t, -d, m);
         Surface s = project_surface(hit, q, ray, depth, next1(rng), window);
-        if (mask == 1 && (m.flags & 16u)) in_volume = !q.back;
+        if (!(info.features & PROJECT_NO_GLOW) && mask == 1 && (m.flags & 16u)) in_volume = !q.back;
         bool provisional = false;
         if (mask == 1) {
             coverage -= avg3(tp) * sat(s.holdout);
             float3 opacity = clamp3(f3(1.f) - s.pass, 0, 1);
             float weight = avg3(tp * opacity);
-            if (guide) {
+            if (!(info.features & PROJECT_SIMPLE_FILM) && guide) {
                 float3 n = s.n;
                 guide[0] += f4(clamp3(s.base + s.diffuse, 0, 1) * weight, 0);
                 guide[1] += f4(f3(dot(n, v3(cam[2])), dot(n, v3(cam[3])), dot(n, v3(cam[1]))) * weight, 0);
@@ -696,12 +745,14 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             }
         }
         if (!is_zero(s.emission)) {
-            float weight = previous > 0.f ? power_mis(previous, mesh_competitor(hit, dot(q.ng, q.wi))) : 1.f;
+            float weight = previous > 0.f
+                               ? power_mis(previous, light_density(mesh_competitor(hit, dot(q.ng, q.wi))))
+                               : 1.f;
             radiance += project_clamp(tp * s.emission * weight, cam[8][depth > 1 ? 1 : 0]);
         }
         float pass = maxc(s.pass);
         if (pass > 0.f) {
-            float probability = pass / (pass + s.weight);
+            float probability = pass / (pass + s.surface_mass);
             if (branch < 0.f) branch = next1(rng);
             if (probability == 1.f || branch < probability) {
                 branch /= probability;
@@ -720,7 +771,13 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         float3 f, wo;
         float pdf = 1.f;
         unsigned label;
-        bool delta = project_delta(s);
+        // With both types of caustics disabled, regularize indirect glass
+        // using Blender's Filter Glossy setting and the path's minimum PDF.
+        // Leave intentional sharp caustics and index-matched glass alone.
+        float blur = 0.f;
+        if (s.glass && !cam[8][2] && !cam[8][3] && cam[7][2] > 0.f)
+            blur = .5f * sqrtf(fmaxf(0.f, 1.f - min_pdf / cam[7][2]));
+        bool delta = project_delta(s) && (!blur || (s.glass && s.eta == 1.f));
         if (delta) {
             if (branch < 0.f) branch = next1(rng);
             if (depth >= unsigned(cam[6][0]) || !delta_sample(s, q, branch, wo, f, label)) break;
@@ -733,7 +790,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             mat.p2[0] = s.coat_rough;
             Aov aux;
             aov_clear(aux);
-            Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, 0.f, false, aux, s.metal, f3(0.f),
+            Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, blur, false, aux, s.metal, f3(0.f),
                                        false, f3(1.f), s.coat_normal, s.spec_level);
             // Glossy has a constant reflectance. Principled metallic has a
             // view-dependent Fresnel term and a distinct multiscatter gain.
@@ -760,11 +817,23 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                                                                 cl.glass_eta, f3(1.f))
                                       : f3(1.f));
             }
-            if (s.scatter.w > 0.f && !scatter_surface(hit, s, q, cl, tp, rng)) break;
-            for (unsigned light = 0; light < 2; light++) {
+            if (!(info.features & PROJECT_NO_WALK) && s.scatter.w > 0.f && !scatter_surface(hit, s, q, cl, tp, rng))
+                break;
+            bool single = info.features & PROJECT_ONE_DRAW;
+            for (unsigned index = 0; index < (single ? 1u : 2u); ++index) {
+                unsigned light = single ? unsigned(!info.lamps) : index;
                 if (!(light ? info.emitters : info.lamps)) continue;
                 float4 u = next4(rng);
+                if (mixed_draw()) {
+                    light = unsigned(u.x >= .5f);
+                    u.x = 2.f * u.x - float(light);
+                    ++rng.group; // Keep subsequent BSDF dimensions aligned with two draws.
+                }
                 ProjectLight l = light ? draw_emitter(q.p, depth, u, window) : draw_lamp(q.p, depth, u);
+                if (mixed_draw()) {
+                    l.energy *= 2.f;
+                    l.pdf *= .5f;
+                }
                 if (is_zero(l.energy)) continue;
                 if (!(l.mask & 14u) || (s.translucent && !(l.mask & 8u))) continue;
                 float4 f = project_eval(cl, s, q.wi, l.dir);
@@ -782,6 +851,8 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                             unsigned bit = trans ? 8u : i == S_DIFF ? 2u : 4u;
                             if ((l.mask & bit) && cl.sw[i] > 0.f) visible += xyz(eval_slot(cl, i, q.wi, l.dir, trans));
                         }
+                        if (s.diffuse_sigma >= 1.e-5f && (l.mask & 2u))
+                            visible += rough_diffuse_delta(cl, s, q.wi, l.dir);
                         f = f4(visible, f.w);
                     }
                 }
@@ -792,10 +863,9 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                     float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
                     contribution *= visibility(org, l.dir, limit, depth, window);
                 }
-                // We stratify the analytic and mesh proposals, drawing both.
-                // Apply the clamp to each one's share of the original draw.
+                // Split the clamp only when both proposals are actually drawn.
                 float limit = cam[8][depth ? 1 : 0];
-                if (!depth && info.lamps && info.emitters && (info.flags & 64u)) limit *= .5f;
+                if (!single && !depth && info.lamps && info.emitters && (info.flags & 64u)) limit *= .5f;
                 radiance += project_clamp(contribution, limit);
             }
             if (depth >= unsigned(cam[6][0])) break;
@@ -813,6 +883,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             if (next1(rng) >= survive) break;
             tp *= 1.f / survive;
         }
+        if (!delta) min_pdf = fminf(min_pdf, pdf);
         previous = delta ? 0.f : pdf;
         mask = label == L_DIFFUSE ? 2 : label == L_GLOSSY ? 4 : 8;
         ray = mask == 2 ? 36 : mask == 4 ? 40 : 64;
