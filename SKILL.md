@@ -67,6 +67,7 @@ neoblender eval out/shot.nb --pathtrace out/final.png --quality final -W 1920 -H
 2. Presets: `hero_dark` (black, glossy floor, gradients, edge strips), `closeup` (product-page close-up on
    black: long lens, the body overfills the frame and is cut at the bottom on purpose, as product pages
    do; frame on the body, e.g. a watch case; do not lower its fill to show the whole product),
+   `white_studio` (white sweep, bounce card and black flags for metal and glass),
    `hero_light` (white sweep, soft contact shadow; pale subjects get a light grey sweep), `packshot`
    (catalogue: pure white, one clean directional shadow), `float_light` (floating over its shadow),
    `glass_dark` (glass and liquids: black velvet, edges drawn white, liquid backlit), `lineup`
@@ -287,6 +288,55 @@ For delivery, pass `--require-expect` to native CLI `eval` or `require_expect: t
 - Objects: variables, ids (`"bolt_1_0"`) or `*` patterns (`"bolt_*"`, all must pass); `_helpers` are not objects; a misspelled name is a DSL error. Lengths in scene units, `tol=` default 0.1 mm, `frame=` on every kind. MCP: `nb_eval` appends failing ones after every call (they persist across incremental calls until `reset`); `nb_observe` `mode: "expect"` lists all (`frame` moves those without their own).
 
 ## Compact DSL Cheatsheet
+
+### Rounded products and white studio photography
+
+Each block is a complete scene. Render with `neoblender eval product.nb --pathtrace product.png -W 1920 -H 1080`.
+The existing silver and space grey anodized finishes are isotropic. Use `brushed_aluminum` for a directional grain.
+Use `frosted_glass` for rough transmission and `matte_glass` for an opaque surface.
+
+```nb
+case = housing(.18,.11,.03,.02) | material("anodized_aluminum")
+shot("white_studio")
+```
+
+For a stronger rim, use the existing edges balance. Match `aspect` to the output (here `-W 1200 -H 1500`).
+
+```nb
+case = housing(.18,.11,.03,.02) | material("space_gray_aluminum")
+shot("white_studio",balance="edges",aspect="4:5")
+```
+
+When comparing glass with Cycles, keep the same physical interfaces in both scenes.
+Two faces at exactly the same depth leave the first hit ambiguous. NeoBlender resolves
+opposing glass and metal surfaces as a thin air gap. For a separate cover, model that
+gap explicitly on both sides. Here the cover sits 0.2 mm above the plate in metre units.
+Keep the preset's alpha (0.45) and transmission weight (0.85) as distinct inputs.
+
+```nb
+plate = housing(.086,.066,.002,.013,edge=.0005) | ground() | material("polished_aluminum")
+lens = housing(.09,.07,.022,.015) | ground() | move(0,0,.0022) | material("frosted_glass")
+shot("white_studio",angle=(40,25))
+```
+
+The white set puts three cards in glossy reflections only. The floor receives shadows and stays out
+of reflections. `side="left"` mirrors the lights and cards. Use `cam="mine"` for an existing camera.
+For plain soft light without cards use `shot("hero_light")`, or `env("studio_softbox")` for just a world.
+
+`housing(w,d,h,r)` is centred like a box. The plan radius must be less than half the shorter side.
+Use `edge` for the smaller top and bottom fillets (below both r and h/2), `segs` for samples per
+quarter turn (2–128, default 12). It is solid by default. For an open underside use a wall thicker
+than the edge radius and thinner than both r and h/2. Use ordinary Boolean tools for holes and engraving.
+
+```nb
+_blank = housing(.18,.11,.03,.02,edge=.003,wall=.005)
+_drilled = _blank | cut(cyl(.008,.06),at=[(.034,0,0)])
+case = _drilled | cut(stencil("A1",.013,.002),at=[(-.03,0,.015)]) | material("anodized_aluminum")
+shot("white_studio")
+```
+
+`stencil(text,height,depth)` is a centred segmented cutter for short serials (A–Z, 0–9, space,
+hyphen, 32 characters max). Centre it on the face to recess half its depth. Rotate it for side walls.
 
 ### Primitives
 `box(w, d, h)` · `cube(s)` · `cyl(r, h, segs=32)` · `cone(r1, r2, h, segs=32)` · `prism(sides, r, h)` · `sphere(r, segs=32)` · `torus(major, minor, segs=32, minor_segs=16)` · `capsule(r, h)` · `plane(w, d)` · `extrude(pts=[(x,y),...], h=1)` · `revolve(profile=[(r,z),...], segs=36, closed=false)` · `tube(path=[(x,y,z),...], r=0.1, segs=16)` · `loft(rings=[[...],...])` · `load("asset.glb"|"asset.gltf"|"a.obj"|"a.stl")`
