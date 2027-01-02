@@ -1,5 +1,6 @@
 """Reject mismatched bias settings and unpaired measurements before comparing energy."""
 
+import io
 import json
 import os
 import tempfile
@@ -8,12 +9,57 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import run
 from compare_controls import PROFILES, spikes, validate
 from run import light_proposal, require_panoramas, sampling_environment, scene_transport
 from score import check_transport
 
 
 class MatchedTests(unittest.TestCase):
+    def test_portable_capture_cannot_bypass_timing_guard(self):
+        for mode in ("cycles", "neo"):
+            with (
+                self.subTest(mode=mode),
+                patch.object(run, "quiet", None),
+                patch("sys.argv", ["run.py", mode, "classroom"]),
+                patch("sys.stderr", new_callable=io.StringIO) as errors,
+                self.assertRaises(SystemExit),
+            ):
+                run.main()
+            self.assertIn("guarded benchmark runs require macOS", errors.getvalue())
+
+    def test_portable_capture_uses_existing_snapshot_and_atlas(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, NEOBLENDER_BLENDER="blender-test"),
+            patch.object(run, "ROOT", Path(tmp)),
+            patch.object(run, "quiet", None),
+            patch.dict(run.SCENES, fixture=str(Path(tmp).resolve() / "test")),
+            patch("sys.argv", ["run.py", "capture", "fixture", "--fresh"]),
+            patch("shutil.which", return_value="blender-bin") as which,
+            patch("subprocess.run") as launch,
+            patch("height_fields.finish_capture") as finish,
+            patch.object(run, "Snapshot") as snapshot,
+        ):
+            (Path(tmp) / "test.blend").touch()
+            snapshot.return_value.version = "test"
+            snapshot.return_value.save.return_value = True
+
+            def capture(cmd, *, stdout, stderr, env):
+                self.assertEqual(cmd[0], "blender-bin")
+                self.assertIn("-Y", cmd)
+                self.assertIn("bench/production/capture.py", cmd)
+                row = dict(launch_ns=int(env["NB_BENCH_LAUNCH_NS"]), atlas_side=16, tiles=[])
+                print("RESULT", json.dumps(row), file=stdout)
+                return run.subprocess.CompletedProcess(cmd, 0)
+
+            launch.side_effect = capture
+            run.main()
+            which.assert_called_once_with("blender-test")
+            launch.assert_called_once()
+            snapshot.return_value.save.assert_called_once()
+            finish.assert_called_once_with(Path(tmp) / "fixture" / "r1", 16, [])
+
     def test_clamp_and_blur_follow_scene_and_profile_only_for_this_launch(self):
         c, g = "NB_CLAMP_INDIRECT", "NB_FILTER_GLOSSY"
         with patch.dict(os.environ, {c: "0"}, clear=True):

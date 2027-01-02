@@ -121,6 +121,31 @@ fn invalid_arguments_are_actionable_and_machine_readable() {
         .contains("--pathtrace"));
 }
 #[test]
+fn optix_quality_is_a_still_option_and_rejects_cpu_paths() {
+    let help = run(&["eval", "--help", "--json"], true);
+    assert!(help["help"].as_str().unwrap().contains("--optix-quality"));
+    for flags in [
+        &[][..],
+        &["--pathtrace", "out.png", "--device", "cpu"],
+        &["--pathtrace", "out.png", "--transparent"],
+        &["--pathtrace", "out.png", "--glass-samples", "96"],
+        &["--pathtrace", "out.png", "--lightmix", "mix.exr"],
+        &["--pathtrace", "out.png", "--revert"],
+    ] {
+        let mut args = vec!["eval", "--json", "--optix-quality"];
+        args.extend_from_slice(flags);
+        let v = run(&args, false);
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("--optix-quality"),
+            "{v}"
+        );
+    }
+    if !cfg!(all(feature = "cuda", not(target_os = "macos"))) {
+        let v = run(&["eval", "--json", "--optix-quality", "--pathtrace", "out.png"], false);
+        assert!(v["error"]["message"].as_str().unwrap().contains("CUDA build"), "{v}");
+    }
+}
+#[test]
 fn dsl_errors_are_distinct_from_cli_flags() {
     let p = std::env::temp_dir().join(format!("nb-dsl-error-{}.nb", std::process::id()));
     for script in ["plate = boxx(1,1,1)", "plate = box("] {
@@ -3289,4 +3314,73 @@ cam("hero",pos=(.4,-5,2.7),target=(0,0,.45),lens=42)
     render(&["--revert", "--pt", "plate.png"], true);
     assert_eq!(read("plate.png"), shaded);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn movie_estimate_and_progress_keep_stdout_machine_readable() {
+    let dir = std::env::temp_dir().join(format!("nb-movie-eta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("moving.nb");
+    let out = dir.join("moving.mp4");
+    std::fs::write(
+        &src,
+        "timeline(start=5,end=9,fps=24)\npart=cube(.4)\nanim(part,5..9,to_pos=(.8,0,0))\n",
+    )
+    .unwrap();
+    let cli = || {
+        let mut cmd = Command::new(CLI);
+        cmd.env("NEOBLENDER_DAEMON", "0")
+            .arg("eval")
+            .arg(&src)
+            .arg("--mp4")
+            .arg(&out)
+            .args([
+                "--device",
+                "cpu",
+                "--mp4-pathtrace",
+                "--mp4-range",
+                "6:9",
+                "-W",
+                "64",
+                "-H",
+                "48",
+                "-s",
+                "4",
+                "--no-denoise",
+                "--json",
+            ]);
+        cmd
+    };
+    let estimate = run_cli(&mut cli(), &["--estimate"], true);
+    assert_eq!(estimate["video_estimate"]["frames"], 4);
+    assert!(estimate["video_estimate"]["seconds"].as_f64().unwrap() > 0.);
+    assert!(!out.exists());
+    let result = cli().output().unwrap();
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let details = &report["artifacts"][0]["details"];
+    assert_eq!(details["resumed_frames"], 0);
+    assert_eq!(details["fallback_frames"], serde_json::json!([]));
+    let events: Vec<Value> = String::from_utf8(result.stderr)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["event"], "video_start");
+    for (i, event) in events.iter().enumerate().skip(1) {
+        assert_eq!(event["event"], "video_frame");
+        assert_eq!(event["frame"], 5 + i);
+        assert_eq!(event["done"], i);
+        assert_eq!(event["total"], 4);
+        assert!(event["frame_seconds"].as_f64().unwrap() > 0.);
+        let eta = event["eta_seconds"].as_f64().unwrap();
+        let low = event["eta_min_seconds"].as_f64().unwrap();
+        let high = event["eta_max_seconds"].as_f64().unwrap();
+        assert_eq!(eta > 0., i < 4);
+        assert!(0. <= low && low <= eta && eta <= high);
+        assert_eq!(high > 0., i < 4);
+    }
+    std::fs::remove_file(out).unwrap();
+    std::fs::remove_file(src).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

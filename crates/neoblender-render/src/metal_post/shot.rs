@@ -477,7 +477,7 @@ impl Plan {
             params.options[0] = gpu.bind_shot_geometry(&enc, 1, repairs.layers)? as u32;
             bind(&enc, &params, &[(&depth, 2)]);
             dispatch(&enc, aw, ah, k);
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             replay_ms += finish(&cb)?;
         }
         let colors = if k > 1 && clean {
@@ -488,7 +488,7 @@ impl Plan {
             enc.setComputePipelineState(&pso);
             bind(&enc, &params, &[(&colors, 1), (&depth, 2), (&filtered, 3)]);
             dispatch(&enc, aw, ah, k);
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             replay_ms += finish(&cb)?;
             filtered
         } else {
@@ -503,7 +503,7 @@ impl Plan {
             gpu.bind_shot_geometry(&enc, 1, true)?;
             bind(&enc, &params, &[(&depth, 2), (&plane, 3)]);
             dispatch(&enc, aw, ah, k);
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             replay_ms += finish(&cb)?;
             Some(plane)
         } else {
@@ -581,7 +581,7 @@ impl Plan {
                 params.survey[0] = gpu.bind_shot_materials(&enc) as u32;
                 bind(&enc, &params, &[(&colors, 1), (&depth, 5), (map, 3)]);
                 dispatch(&enc, w.div_ceil(auto::STRIDE), h.div_ceil(auto::STRIDE), 1);
-                cb.commit();
+                crate::metal_work::commit(&cb)?;
                 finish(&cb)?;
                 // SAFETY: one float4 per dispatched lattice site. Reuse only
                 // after the synchronously completed survey, on the same queue.
@@ -673,7 +673,7 @@ impl Plan {
                 }
             }
             dispatch(&enc, w, h, 1);
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             pending[s] = Some(cb);
         }
         let frame_work = frames_start.elapsed().as_secs_f64();

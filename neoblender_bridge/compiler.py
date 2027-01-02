@@ -18,7 +18,9 @@ import json
 import math
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple
+import warnings
+from functools import cache
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 import bpy
@@ -166,6 +168,8 @@ def configure_render_look(scene: bpy.types.Scene, cycles=None, preserve=False) -
                     setattr(cyc, k, v)
                 except Exception:
                     pass
+    if preserve:
+        return
     try:
         scene.display_settings.display_device = "sRGB"
     except Exception:
@@ -348,6 +352,10 @@ def _flat_array(values: Any, dtype: Any, width: int) -> "np.ndarray":
     return np.asarray(values, dtype=dtype).reshape(-1, width)
 
 
+def _smooth_angle(spec: Dict[str, Any]) -> float:
+    return float(spec.get("smooth_angle_deg", 35.0))
+
+
 def _build_mesh(mesh_id: str, spec: Dict[str, Any]) -> bpy.types.Mesh:
     """Triangle mesh from the IR via bulk foreach_set (same result as from_pydata + a bmesh pass,
     without per-vertex / per-edge Python loops, which made large CSG meshes take seconds)."""
@@ -367,7 +375,7 @@ def _build_mesh(mesh_id: str, spec: Dict[str, Any]) -> bpy.types.Mesh:
 
     # Smooth shading + angle-based sharp edges (Blender 4.1+/5.x sharp_edge attribute): manifold edges
     # whose face angle exceeds the threshold are sharp, everything else smooth.
-    smooth_angle = float(spec.get("smooth_angle_deg", 35.0))
+    smooth_angle = _smooth_angle(spec)
     # Authored per-vertex normals (imported glTF / OBJ): smooth, no angle rule; set as custom normals below.
     source_normals = bool(spec.get("source_normals"))
     if n_tris:
@@ -441,14 +449,48 @@ def _verify_boolean_mesh(reference: bpy.types.Mesh, result: bpy.types.Mesh) -> N
                 raise ValueError("evaluated surface differs from native mesh at a face")
 
 
-def _install_boolean_stack(obj: bpy.types.Object, recipe: Dict[str, Any]) -> int:
+def _boolean_smooth_group(smooth_angle: float) -> bpy.types.GeometryNodeTree:
+    """The edge rule from _build_mesh, evaluated on the live Boolean result."""
+    group = bpy.data.node_groups.new("NeoBlender Smooth by Angle", "GeometryNodeTree")
+    group.is_modifier = True
+    group.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    group.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    angle = group.interface.new_socket(name="Angle", in_out="INPUT", socket_type="NodeSocketFloat")
+    angle.subtype = "ANGLE"
+    angle.default_value = math.radians(smooth_angle)
+    angle.min_value, angle.max_value = 0.0, math.pi
+    angle.force_non_field = True
+
+    source = group.nodes.new("NodeGroupInput")
+    edge = group.nodes.new("GeometryNodeInputMeshEdgeAngle")
+    compare = group.nodes.new("FunctionNodeCompare")
+    compare.data_type = "FLOAT"
+    compare.operation = "LESS_EQUAL"
+    shade = group.nodes.new("GeometryNodeSetShadeSmooth")
+    shade.domain = "EDGE"
+    output = group.nodes.new("NodeGroupOutput")
+    source.location, edge.location = (-460, 100), (-460, -100)
+    compare.location, shade.location, output.location = (-240, -100), (0, 100), (220, 100)
+    group.links.new(source.outputs["Geometry"], shade.inputs["Mesh"])
+    group.links.new(edge.outputs["Unsigned Angle"], compare.inputs["A"])
+    group.links.new(source.outputs["Angle"], compare.inputs["B"])
+    group.links.new(compare.outputs["Result"], shade.inputs["Shade Smooth"])
+    group.links.new(shade.outputs["Mesh"], output.inputs["Geometry"])
+    return group
+
+
+def _install_boolean_stack(
+    obj: bpy.types.Object, recipe: Dict[str, Any], smooth_angle: float,
+    smooth_group: Callable[[float], bpy.types.GeometryNodeTree],
+) -> int:
     """Replace one baked mesh only if the complete live stack reproduces it."""
     baked = obj.data
     if obj.hide_viewport or obj.modifiers or baked.users != 1 or len(baked.polygons) > 32768:
         raise ValueError("requires a visible, unshared mesh without other modifiers (up to 32768 faces)")
     if not 0 < sum(len(s["offsets"]) for s in recipe["steps"]) <= 64:
         raise ValueError("expected 1 to 64 operations")
-    base = _build_mesh(baked.name + ".Base", recipe["base"])
+    # Face shading is inherited from both operands, including the walls of a hole.
+    base = _build_mesh(baked.name + ".Base", dict(recipe["base"], smooth_angle_deg=smooth_angle))
     tools = []
     try:
         if obj.active_material:
@@ -460,7 +502,7 @@ def _install_boolean_stack(obj: bpy.types.Object, recipe: Dict[str, Any]) -> int
             center = (points.min(axis=0) + points.max(axis=0)) * 0.5
             # Center each tool at its own pivot so scaling X/Y changes a hole's
             # radius without changing its location. Parenting keeps animation local.
-            local = dict(shape, positions=(points - center).tolist())
+            local = dict(shape, positions=(points - center).tolist(), smooth_angle_deg=smooth_angle)
             for offset in step["offsets"]:
                 name = f"{obj.name}.Tool.{len(tools) + 1:02d}"
                 tool = bpy.data.objects.new(name, _build_mesh(name, local))
@@ -482,6 +524,11 @@ def _install_boolean_stack(obj: bpy.types.Object, recipe: Dict[str, Any]) -> int
         depsgraph = bpy.context.evaluated_depsgraph_get()
         evaluated = obj.evaluated_get(depsgraph)
         _verify_boolean_mesh(baked, evaluated.data)
+        # New intersections have no inherited sharp_edge. Recompute once after
+        # the last cut, including on later cutter edits and animation subframes.
+        if 0.0 < smooth_angle < 179.9:
+            shade = obj.modifiers.new("Smooth by Angle", "NODES")
+            shade.node_group = smooth_group(smooth_angle)
     except Exception:
         obj.modifiers.clear()
         obj.data = baked
@@ -512,6 +559,43 @@ def _set_input_default(node: bpy.types.Node, value: Any, *names: str) -> None:
         if sock is not None:
             sock.default_value = value
             return
+
+
+def _attach_noise_graph(nt, bsdf, graph):
+    """Rebuild the object-space NoiseGraph subset represented by the IR."""
+    def node(kind, x, y=0):
+        n = nt.nodes.new("ShaderNode" + kind)
+        n.location = (x, y)
+        return n
+
+    link = nt.links.new
+    coords = node("TexCoord", -1000)
+    mapping = node("Mapping", -760)
+    link(coords.outputs["Object"], mapping.inputs["Vector"])
+    mapping.inputs["Location"].default_value = graph["mapping_location"]
+    mapping.inputs["Scale"].default_value = graph["mapping_scale"]
+    noise = node("TexNoise", -530)
+    noise.noise_dimensions, noise.noise_type, noise.normalize = "3D", "FBM", True
+    link(mapping.outputs["Vector"], noise.inputs["Vector"])
+    for field in ("Scale", "Detail", "Roughness", "Lacunarity"):
+        noise.inputs[field].default_value = graph["noise_scale" if field == "Scale" else field.lower()]
+    roughness = noise.outputs["Fac"]
+    if graph.get("roughness_map"):
+        spec = graph["roughness_map"]
+        remap = node("MapRange", -240)
+        remap.clamp = spec["clamp"]
+        for field in ("From Min", "From Max", "To Min", "To Max"):
+            remap.inputs[field].default_value = spec[field.lower().replace(" ", "_")]
+        link(roughness, remap.inputs["Value"])
+        roughness = remap.outputs["Result"]
+    if graph.get("roughness_map") or graph.get("roughness_direct"):
+        link(roughness, bsdf.inputs["Roughness"])
+    if graph.get("bump"):
+        bump = node("Bump", -240, -350)
+        for field in ("Strength", "Distance", "Filter Width"):
+            bump.inputs[field].default_value = graph["bump"][field.lower().replace(" ", "_")]
+        link(noise.outputs["Fac"], bump.inputs["Height"])
+        link(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
 
 def _build_material(mat_id: str, spec: Dict[str, Any]) -> bpy.types.Material:
@@ -556,6 +640,8 @@ def _build_material(mat_id: str, spec: Dict[str, Any]) -> bpy.types.Material:
 
     if spec.get("maps"):
         _attach_image_maps(nt, bsdf, out_node, spec)
+    if spec.get("graph"):
+        _attach_noise_graph(nt, bsdf, spec["graph"])
 
     # A positive Three.js thickness is a nominal screen-space slab, not
     # necessarily the modeled solid depth. For pure transmission apply its
@@ -649,10 +735,8 @@ def _attach_image_maps(nt, bsdf, out_node, spec):
             img=bpy.data.images.load(m["path"],check_existing=False); img.name=name
             img.colorspace_settings.name="sRGB" if m["srgb"] else "Non-Color"
             # Pack, like the world map: the .blend stays complete when the (cache / temp) source file is gone.
-            try:
-                if img.packed_file is None: img.pack()
-            except Exception:
-                pass
+            if img.packed_file is None:
+                img.pack()
         n.image=img; n.interpolation="Closest" if m.get("nearest") else "Linear"
         n.extension="EXTEND"
         uv=nodes.new("ShaderNodeUVMap"); uv.uv_map="UVMap1" if m.get("uv_set")==1 else "UVMap"
@@ -1134,7 +1218,7 @@ def _local_volume(scene, env, box):
     tree.links.new(rho, vol.inputs["Density"])
 
 
-def _build_environment(scene: bpy.types.Scene, env: Dict[str, Any]) -> None:
+def _build_environment(scene: bpy.types.Scene, env: Dict[str, Any], notes) -> None:
     world = scene.world
     if world is None:
         world = bpy.data.worlds.new("NeoBlenderWorld")
@@ -1162,11 +1246,26 @@ def _build_environment(scene: bpy.types.Scene, env: Dict[str, Any]) -> None:
         camera_bg.inputs["Strength"].default_value = 1
         camera_bg.inputs["Color"].default_value = _rgba(env.get("camera_background",[0,0,0]))
         spec=env.get("camera_background_map")
-        if spec and os.path.isfile(spec["path"]):
-            tex=nodes.new("ShaderNodeTexImage");tex.image=bpy.data.images.load(spec["path"],check_existing=True)
-            tex.extension="EXTEND"
-            coords=nodes.new("ShaderNodeTexCoord")
-            links.new(coords.outputs["Window"],tex.inputs["Vector"])
+        if spec and not os.path.isfile(spec["path"]):
+            notes.add(f"Missing camera background {spec['path']}. Using the camera background color.")
+        elif spec:
+            tex = nodes.new("ShaderNodeTexImage")
+            tex.image = bpy.data.images.load(spec["path"], check_existing=False)
+            tex.image.colorspace_settings.name = "sRGB" if spec.get("srgb", True) else "Non-Color"
+            tex.interpolation = "Closest" if spec.get("nearest") else "Linear"
+            if not tex.image.packed_file:
+                tex.image.pack()
+            if spec.get("transform") not in (None, [1, 0, 0, 0, 1, 0, 0, 0, 1]):
+                notes.add("Camera background uses window coordinates. Its UV transform is omitted.")
+            tex.extension = "EXTEND"
+            window = nodes.new("ShaderNodeTexCoord").outputs["Window"]
+            if spec.get("flip_y"):
+                flip = nodes.new("ShaderNodeMapping")
+                flip.inputs["Location"].default_value = (0, 1, 0)
+                flip.inputs["Scale"].default_value = (1, -1, 1)
+                links.new(window, flip.inputs["Vector"])
+                window = flip.outputs["Vector"]
+            links.new(window, tex.inputs["Vector"])
             links.new(tex.outputs["Color"],camera_bg.inputs["Color"])
         lightpath = nodes.new("ShaderNodeLightPath")
         mix=nodes.new("ShaderNodeMixShader")
@@ -1198,13 +1297,10 @@ def _build_environment(scene: bpy.types.Scene, env: Dict[str, Any]) -> None:
         img = bpy.data.images.load(hdri_path, check_existing=True)
         try:
             img.colorspace_settings.name = "Linear Rec.709"
-        except Exception:
-            pass
-        try:
-            if img.packed_file is None:
-                img.pack()
-        except Exception:
-            pass
+        except (ValueError, TypeError, RuntimeError):
+            notes.add(f"HDRI uses {img.colorspace_settings.name}. Linear Rec.709 is unavailable.")
+        if img.packed_file is None:
+            img.pack()
         env_tex.image = img
         env_tex.interpolation = "Linear"
         env_tex.projection = "EQUIRECTANGULAR"
@@ -1331,6 +1427,7 @@ def _build_light(scene: bpy.types.Scene, spec: Dict[str, Any]) -> bpy.types.Obje
         lobj.location = (float(pos[0]), float(pos[1]), float(pos[2]))
     elif ltype == "spot":
         ldata = bpy.data.lights.new(name=light_id, type="SPOT")
+        ldata.shadow_soft_size = 0.0  # The IR spot is a point source.
         ldata.spot_size = math.radians(float(kind.get("spot_deg", 45.0)))
         ldata.spot_blend = float(kind.get("blend", 0.15))
         lobj = bpy.data.objects.new(name=light_id, object_data=ldata)
@@ -1450,8 +1547,8 @@ def _build_camera(
     cobj.rotation_euler = _look_at_euler(pos, tgt, up)
 
     dof_fstop = spec.get("dof_fstop")
-    if dof_fstop is not None or animate_dof:
-        cdata.dof.use_dof = True
+    if dof_fstop is not None or animate_dof or spec.get("dof_focus_dist") is not None:
+        cdata.dof.use_dof = dof_fstop is not None or animate_dof
         if dof_fstop is not None:
             _set_aperture(scene, cdata, float(dof_fstop))
         focus_dist = spec.get("dof_focus_dist")
@@ -1657,10 +1754,6 @@ def _apply_easing_to_fcurves(
             elif etype == "ease_out":
                 kp.interpolation = "QUAD"
                 kp.easing = "EASE_OUT"
-            elif etype == "ease_in_out":
-                kp.interpolation = "BEZIER"
-                kp.handle_left_type = "AUTO_CLAMPED"
-                kp.handle_right_type = "AUTO_CLAMPED"
             elif etype == "cubic_in_out":
                 kp.interpolation = "CUBIC"
                 kp.easing = "EASE_IN_OUT"
@@ -1670,29 +1763,108 @@ def _apply_easing_to_fcurves(
             elif etype == "spring":
                 kp.interpolation = "ELASTIC"
                 kp.easing = "EASE_OUT"
-            elif etype == "bezier":
+            elif etype in ("bezier", "ease_in_out", "catmull_rom"):
                 kp.interpolation = "BEZIER"
-                if idx + 1 < n_pts:
-                    nxt = pts[idx + 1]
-                    dt = nxt.co.x - kp.co.x
-                    dy = nxt.co.y - kp.co.y
-                    x1 = float(easing.get("x1", 0.42))
-                    y1 = float(easing.get("y1", 0.0))
-                    x2 = float(easing.get("x2", 0.58))
-                    y2 = float(easing.get("y2", 1.0))
-                    kp.handle_right_type = "FREE"
-                    kp.handle_right = (kp.co.x + dt * x1, kp.co.y + dy * y1)
-                    nxt.handle_left_type = "FREE"
-                    nxt.handle_left = (kp.co.x + dt * x2, kp.co.y + dy * y2)
+                if idx + 1 >= n_pts:
+                    continue
+                nxt = pts[idx + 1]
+                dt, dy = nxt.co - kp.co
+                if etype == "bezier":
+                    x1, y1 = float(easing.get("x1", .42)), float(easing.get("y1", 0))
+                    x2, y2 = float(easing.get("x2", .58)), float(easing.get("y2", 1))
+                    right, left = (dt * x1, dy * y1), (dt * x2, dy * y2)
                 else:
-                    kp.handle_left_type = "AUTO_CLAMPED"
-                    kp.handle_right_type = "AUTO_CLAMPED"
+                    # Hermite slopes in frame units. Smoothstep has zero
+                    # tangents. Catmull-Rom uses the actual adjacent spans.
+                    m0 = m1 = 0.
+                    if etype == "catmull_rom":
+                        prev, after = pts[max(0, idx - 1)], pts[min(n_pts - 1, idx + 2)]
+                        m0 = (nxt.co.y - prev.co.y) * dt / (nxt.co.x - prev.co.x)
+                        m1 = (after.co.y - kp.co.y) * dt / (after.co.x - kp.co.x)
+                    right, left = (dt / 3, m0 / 3), (2 * dt / 3, dy - m1 / 3)
+                # Only change this segment. The incoming handle belongs
+                # to the preceding key, which may use another easing.
+                kp.handle_right_type = "FREE"
+                nxt.handle_left_type = "FREE"
+                kp.handle_right = (kp.co.x + right[0], kp.co.y + right[1])
+                nxt.handle_left = (kp.co.x + left[0], kp.co.y + left[1])
             else:
                 kp.interpolation = "BEZIER"
-                kp.handle_left_type = "AUTO_CLAMPED"
-                kp.handle_right_type = "AUTO_CLAMPED"
 
         fc.update()
+
+
+def _track_camera_up(cam, target, constraint, spec):
+    """Aim local Z along Camera.up_at, including fractional shutter samples."""
+    keys = spec.get("up_keys") or []
+    up = tuple(spec.get("up", (0., 0., 1.)))
+    if not keys and up == (0., 0., 1.):
+        # Keep ordinary world-up location actions untouched if their bounds
+        # exclude the renderer's pole cone (abs(dot) > .999).
+        def bounds(obj):
+            values = [[v] for v in obj.location]
+            for fc in _get_fcurves(obj.animation_data):
+                if fc.data_path == "location":
+                    for pt in fc.keyframe_points:
+                        if pt.interpolation in ("ELASTIC", "BACK"):
+                            return [(-math.inf, math.inf)] * 3
+                        values[fc.array_index].extend((pt.co.y, pt.handle_left.y, pt.handle_right.y))
+            return [(min(v), max(v)) for v in values]
+
+        diff = [(a - d, b - c) for (a, b), (c, d) in zip(bounds(cam), bounds(target))]
+        if max(max(lo, -hi) for lo, hi in diff[:2]) > .045 * max(map(abs, diff[2])):
+            return
+
+    # Only simple drivers: no Python frame handler or auto-run permission.
+    def drive(obj, prop, index, expression, inputs):
+        curve = obj.driver_add(prop, index)
+        # Default identity keys snap inputs near 0 and 1 on macro shots.
+        curve.keyframe_points.clear()
+        for name, source, path in inputs:
+            var = curve.driver.variables.new()
+            var.type = "SINGLE_PROP"
+            var.name = name
+            var.targets[0].id = source
+            var.targets[0].data_path = path
+        curve.driver.expression = expression
+
+    # Reading either final transform would form a dependency cycle. Move
+    # existing location curves (including their handles) to editable inputs.
+    inputs = []
+    for obj, names in ((cam, "xyz"), (target, "abc")):
+        obj["nb_location"] = list(obj.location)
+        for fc in _get_fcurves(obj.animation_data):
+            if fc.data_path == "location":
+                fc.data_path = '["nb_location"]'
+        for i, name in enumerate(names):
+            var = (name, obj, f'["nb_location"][{i}]')
+            inputs.append(var)
+            drive(obj, "location", i, name, [var])
+
+    target["nb_up"] = list(map(float, up))
+    for key in keys:
+        target["nb_up"] = list(map(float, key["value"]))
+        target.keyframe_insert(data_path='["nb_up"]', frame=float(key["frame"]))
+    for fc in _get_fcurves(target.animation_data):
+        if fc.data_path == '["nb_up"]':
+            for pt in fc.keyframe_points:
+                pt.interpolation = "LINEAR"
+
+    # Opposing keys can cancel. Camera.up_at then returns the static up.
+    raw = [(name, target, f'["nb_up"][{i}]') for i, name in enumerate("ijk")]
+    target["nb_reference"] = list(map(float, up))
+    for i, name in enumerate("uvw"):
+        drive(target, '["nb_reference"]', i, f"{'ijk'[i]} if i*i+j*j+k*k>1e-24 else {float(up[i])}", raw)
+        inputs.append((name, target, f'["nb_reference"][{i}]'))
+
+    # Rz * Rx maps Z onto the normalized vector. At a pole project world
+    # Y (X close to Y) instead, matching project_camera in the CPU tracer.
+    distance2 = "(pow(a-x,2)+pow(b-y,2)+pow(c-z,2))"
+    pole = f"pow((a-x)*u+(b-y)*v+(c-z)*w,2)>0.998001*{distance2}*(u*u+v*v+w*w)"
+    drive(target, "rotation_euler", 0, f"-pi/2 if {pole} else -atan2(sqrt(u*u+v*v),w)", inputs)
+    yaw = f"(-pi/2 if pow(b-y,2)>=0.81*{distance2} else 0)"
+    drive(target, "rotation_euler", 2, f"{yaw} if {pole} else atan2(-u,v)", inputs)
+    constraint.use_target_z = True
 
 
 def _ensure_camera_target_empty(
@@ -1709,7 +1881,7 @@ def _ensure_camera_target_empty(
     empty.empty_display_type = "PLAIN_AXES"
     empty.empty_display_size = 0.2
     spec = cam_specs.get(cam_obj.name) or {}
-    tgt = spec.get("target", [0.0, 0.0, 0.0])
+    tgt = spec.get("target", [0.0, 0.0, 0.5])
     empty.location = (float(tgt[0]), float(tgt[1]), float(tgt[2]))
     col = _get_or_create_collection(scene, "Cameras")
     col.objects.link(empty)
@@ -1734,6 +1906,16 @@ def _build_animations(
     ik_poles: Optional[Dict[Tuple[str, str], Tuple[Any, float]]] = None,
 ) -> None:
     cam_targets: Dict[str, bpy.types.Object] = {}
+    keyed_focus = {t["target_id"] for t in animations
+                   if t["channel"]["kind"] == "camera_focus" and t.get("keyframes")}
+
+    def camera_target(cam, camera_id):
+        empty = _ensure_camera_target_empty(scene, cam, camera_specs, cam_targets)
+        # The native tracer recomputes the default distance at every sample.
+        if camera_id not in keyed_focus and camera_specs.get(cam.name, {}).get("dof_focus_dist") is None and cam.data.dof.use_dof:
+            cam.data.dof.focus_object = empty
+        return empty
+
     ik_empties: Dict[Tuple[str, str], bpy.types.Object] = {}
 
     for track in animations:
@@ -1811,7 +1993,7 @@ def _build_animations(
             if cam_obj is None:
                 continue
             # Ensure camera stays aimed at its target as it moves
-            _ensure_camera_target_empty(scene, cam_obj, camera_specs, cam_targets)
+            camera_target(cam_obj, target_id)
             for kf in keyframes:
                 v = kf["value"]
                 cam_obj.location = (float(v[0]), float(v[1]), float(v[2]))
@@ -1822,7 +2004,7 @@ def _build_animations(
             cam_obj = cameras_by_id.get(target_id) or scene.camera
             if cam_obj is None:
                 continue
-            tgt_empty = _ensure_camera_target_empty(scene, cam_obj, camera_specs, cam_targets)
+            tgt_empty = camera_target(cam_obj, target_id)
             for kf in keyframes:
                 v = kf["value"]
                 tgt_empty.location = (float(v[0]), float(v[1]), float(v[2]))
@@ -1891,6 +2073,12 @@ def _build_animations(
                 ik_empty.keyframe_insert(data_path="location", frame=float(kf["frame"]))
             _apply_easing_to_fcurves(ik_empty.animation_data, "location", keyframes)
 
+    # A camera can roll in place without any ordinary animation track.
+    for cam in cameras_by_id.values():
+        spec = camera_specs.get(cam.name, {})
+        if cam.name in cam_targets or spec.get("up_keys"):
+            target = _ensure_camera_target_empty(scene, cam, camera_specs, cam_targets)
+            _track_camera_up(cam, target, cam.constraints[-1], spec)
 
 
 def _bake_native_rig_poses(
@@ -1937,9 +2125,111 @@ def _bake_native_rig_poses(
 # ---------------------------------------------------------------------------
 
 
+def _apply_output(scene, spec, output, notes):
+    """Honor explicit per-output options independently of captured or scene defaults."""
+    opts = dict(spec.get("render_settings") or {})
+    opts.update({k: v for k, v in (output or {}).items() if v is not None})
+    view = scene.view_settings
+    grade = (spec.get("environment") or {}).get("grade") or {}
+    captured = spec.get("capture_display") or {}
+    name = opts.get("view", captured.get("look", grade.get("view")))
+    if name is not None:
+        key = name.lower()
+        transform = {"agx": "AgX", "neutral": "Khronos PBR Neutral", "standard": "Standard",
+                     "srgb": "Standard", "none": "Standard"}.get(key)
+        if transform is None:
+            transform = "ACES 2.0" if key == "aces-three" else "AgX"
+            notes.add(f"View {name} has no exact Blender equivalent. Using {transform}.")
+        try:
+            view.view_transform = transform
+            view.look = "None"
+        except (ValueError, TypeError, RuntimeError):
+            notes.add(f"OCIO cannot apply {transform}. Active view is {view.view_transform}, look {view.look}.")
+    exposure = opts.get("exposure", captured.get("exposure", grade.get("exposure")))
+    if exposure is not None:
+        view.exposure = float(exposure)
+        if not math.isclose(view.exposure, float(exposure), rel_tol=1e-6):
+            notes.add(f"Blender clamped exposure to {view.exposure} stops.")
+
+    render = scene.render
+    if opts.get("width") and opts.get("height"):
+        render.resolution_x, render.resolution_y = int(opts["width"]), int(opts["height"])
+        render.resolution_percentage = 100
+        if (render.resolution_x, render.resolution_y) != (opts["width"], opts["height"]):
+            notes.add(f"Blender clamped output dimensions to {render.resolution_x}x{render.resolution_y}.")
+    if opts.get("shutter") is not None:
+        width = min(1., max(0., float(opts["shutter"])))
+        render.use_motion_blur = width > 1e-4
+        render.motion_blur_position = "START"
+        render.motion_blur_shutter = width
+        if width != float(opts["shutter"]):
+            notes.add(f"Clamped shutter to {width} frames.")
+        if render.use_motion_blur:
+            notes.add("Motion blur uses Blender's shutter sampling. Animated lens and focus may be held during exposure.")
+    if opts.get("motion_steps") is not None:
+        notes.add("Blender controls motion samples independently. Native motion_steps is not applied.")
+
+
+def _conversion_notes(spec):
+    """Report approximations once per kind, including for RPC clients without stderr."""
+    notes = set()
+    env = spec.get("environment") or {}
+    path = env.get("hdri_path")
+    if path and not os.path.isfile(path):
+        notes.add(f"Missing environment map {path}. Using the fallback world.")
+    if (not path or not os.path.isfile(path)) and env.get("preset", "studio_softbox") != "solid":
+        notes.add("Analytic environment uses an approximate gradient. Supply the baked EXR for exact lighting.")
+    for key in ("look", "haze", "raster_lighting"):
+        if env.get(key) is not None:
+            notes.add(f"environment.{key} is not reproduced in Blender.")
+    if env.get("bloom") or env.get("raster_fog"):
+        notes.add("Screen-space fog or bloom uses an approximate Blender compositor graph.")
+    for mid, mat in (spec.get("materials") or {}).items():
+        proc = (mat.get("procedural") or {}).get("type", "none")
+        if proc != "none":
+            notes.add(f"Procedural {proc} uses a Blender shader approximation." if proc in
+                      ("noise", "grain", "checker", "wood_grain", "marble", "brushed_metal")
+                      else f"Unsupported procedural {proc}. Using the base material.")
+        maps = mat.get("maps") or {}
+        for key, image in maps.items():
+            if isinstance(image, dict) and "path" in image and not os.path.isfile(image["path"]):
+                notes.add(f"Material {mid} is missing its {key} map: {image['path']}")
+        if maps.get("ao_indirect_only") and maps.get("ao"):
+            notes.add("Indirect-only occlusion maps are omitted in Cycles.")
+        if mat.get("thickness") is not None and mat.get("transmission", 0) > 0:
+            notes.add("Screen-space transmission thickness and attenuation are approximate in Cycles.")
+        if mat.get("ray_hidden"):
+            notes.add("Per-material ray masks are omitted. Use object ray_visibility.")
+    for light in spec.get("lights") or []:
+        kind = (light.get("kind") or {}).get("type", "area")
+        if kind not in ("point", "area", "sun", "spot"):
+            notes.add(f"Unsupported {kind} light. Using a point light.")
+    camera_ids = {c.get("id", "main") for c in spec.get("cameras") or []}
+    other_ids = set(spec.get("objects") or {}) | set(spec.get("rigs") or {})
+    for track in spec.get("animations") or []:
+        kind = track["channel"]["kind"]
+        target = track.get("target_id")
+        if target and target not in camera_ids and target not in other_ids:
+            notes.add(f"Unresolved animation target {target}. Its {kind} channel may be skipped or retargeted.")
+        if kind not in ("translation", "rotation_deg", "scale", "camera_pos", "camera_target",
+                        "camera_lens", "camera_focus", "camera_fstop", "bone_rot_deg", "ik_target"):
+            notes.add(f"Unsupported animation channel {kind} is omitted.")
+        for k in track.get("keyframes", [])[:-1]:
+            ease = (k.get("easing") or {}).get("type", "cubic_in_out")
+            if ease == "spring":
+                notes.add("Spring uses Blender Elastic easing. Stiffness and damping are not preserved.")
+            elif ease == "slerp":
+                notes.add("Slerp is approximated by component F-curves.")
+            elif ease not in ("linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_in_out",
+                              "bounce", "catmull_rom", "bezier"):
+                notes.add(f"Unsupported easing {ease} uses default Bezier handles.")
+    return notes
+
+
 def compile_scene(
     scene_dict: Dict[str, Any],
     out_blend: Optional[str] = None,
+    output: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compile an neoblender_ir::Scene dict into native Blender 5.3 datablocks."""
     t0 = time.perf_counter()
@@ -2108,7 +2398,8 @@ def compile_scene(
             setattr(vobj, "visible_" + ray, bool(vis.get(ray, True)))
 
     # 8. World Environment
-    _build_environment(scene, scene_dict.get("environment") or {})
+    notes = _conversion_notes(scene_dict)
+    _build_environment(scene, scene_dict.get("environment") or {}, notes)
     _build_capture_compositor(scene, scene_dict.get("environment") or {})
 
     # 9. Cameras
@@ -2137,7 +2428,7 @@ def compile_scene(
     _lap("rigs_lights_world_cameras")
     # 10. Animations (Keyframes + Easing + IK Constraints)
     animations_spec: List[Dict[str, Any]] = scene_dict.get("animations") or []
-    if animations_spec:
+    if animations_spec or any(c.get("up_keys") for c in cameras_spec):
         _build_animations(
             scene=scene,
             animations=animations_spec,
@@ -2173,14 +2464,9 @@ def compile_scene(
             scene.cycles.sample_clamp_indirect = float(pinned["clamp_indirect"])
         if pinned.get("filter_glossy") is not None:
             scene.cycles.blur_glossy = float(pinned["filter_glossy"])
-    captured=scene_dict.get("capture_display")
-    if captured:
-        # Current Blender OCIO includes Khronos PBR Neutral; ACES variants
-        # aren't identical to the small three.js ACES fit.
-        name={"standard":"Standard","neutral":"Khronos PBR Neutral","aces-three":"ACES 2.0","agx-three":"AgX"}.get(captured["look"],"AgX")
-        try: scene.view_settings.view_transform=name
-        except Exception: pass
-        scene.view_settings.exposure=float(captured["exposure"])
+    _apply_output(scene, scene_dict, output, notes)
+    for note in sorted(notes):
+        warnings.warn(note, stacklevel=2)
 
     _lap("render_config")
     # 12. Save .blend if requested
@@ -2189,12 +2475,17 @@ def compile_scene(
     if out_blend:
         # Render-only bridge requests keep the evaluated native meshes. Save
         # editable stacks only after camera framing and depsgraph initialization.
+        # Share groups by angle within this file, never across scene resets.
+        smooth_group = cache(_boolean_smooth_group)
         for obj_id, recipe in scene_dict.get("editable_booleans", {}).items():
             try:
                 mat_id = objs_spec[obj_id].get("material_id", "")
                 if mats_spec.get(mat_id, {}).get("maps"):
                     raise ValueError("image textures require baked UVs")
-                editable_booleans[obj_id] = _install_boolean_stack(bpy_objects[obj_id], recipe)
+                mesh = meshes_spec[objs_spec[obj_id]["mesh_id"]]
+                editable_booleans[obj_id] = _install_boolean_stack(
+                    bpy_objects[obj_id], recipe, _smooth_angle(mesh), smooth_group
+                )
             except (ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
                 boolean_fallbacks[obj_id] = str(exc)
         if editable_booleans or boolean_fallbacks:
@@ -2219,6 +2510,7 @@ def compile_scene(
         "rigs": len(bpy.data.armatures),
         "actions": len(bpy.data.actions),
         "out_blend": saved_blend,
+        "warnings": sorted(notes),
         "editable_booleans": editable_booleans,
         "boolean_fallbacks": boolean_fallbacks,
         "compile_ms": round(compile_ms, 2),

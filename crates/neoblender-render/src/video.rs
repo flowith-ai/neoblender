@@ -1,5 +1,10 @@
 use crate::pathtracer::{AnimRenderStats, AnimSequenceRenderer, PendingAnimFrame, RenderDevice};
+mod checkpoint;
+#[cfg(test)]
+mod delivery_tests;
 mod encoder;
+mod progress;
+pub use progress::{estimate_timeline, Delivery, Estimate};
 mod holds;
 pub(crate) use holds::FilteredHolds;
 mod movie_file;
@@ -205,6 +210,10 @@ pub fn render_video_mp4(
 
 // Each time slice has the same duration. Sample its midpoint, even at
 // one path per pixel, and never request more poses than we can trace.
+fn pose_offset(shutter: f64, i: usize, count: usize) -> f64 {
+    shutter * (i as f64 + 0.5) / count as f64
+}
+
 fn cpu_poses<'a>(
     frame: &'a EvaluatedFrame,
     next: Option<&'a EvaluatedFrame>,
@@ -220,7 +229,7 @@ fn cpu_poses<'a>(
         steps.clamp(1, 64).min(samples.max(1) as usize)
     };
     (0..count).map(move |i| {
-        let t = shutter * (i as f64 + 0.5) / count as f64;
+        let t = pose_offset(shutter, i, count);
         if let Some(evaluate) = eval_at {
             return evaluate(frame.frame + t);
         }
@@ -387,14 +396,28 @@ fn gpu_shutter_poses(
     shutter: f64,
     steps: usize,
     evaluate: &dyn Fn(f64) -> EvaluatedFrame,
+    camera_at: Option<&dyn Fn(f64) -> EvaluatedFrame>,
 ) -> (Vec<EvaluatedFrame>, Vec<EvaluatedFrame>) {
+    let camera = camera_at.unwrap_or(evaluate);
     let at = |i: usize| shutter_boundary(frame, shutter, i, steps);
     let mut starts = Vec::with_capacity(steps);
     let mut ends = Vec::with_capacity(steps);
     for i in 0..steps {
-        starts.push(evaluate(at(i)));
-        let mut end = evaluate(at(i + 1).next_down().max(at(i)));
-        // Only the start supplies geometry. Keep the full end pose for
+        // A refit holds geometry fixed while rays interpolate the camera.
+        // Holding the left pose here puts moving objects half a step behind
+        // the CPU. Keep the left time for camera up keys, and the left lens,
+        // eye and target, but evaluate transforms (including skinning) at
+        // the same midpoint as cpu_poses. Never interpolate across a cut.
+        let left = camera(at(i));
+        starts.push(EvaluatedFrame {
+            frame: left.frame,
+            camera_pos: left.camera_pos,
+            camera_target: left.camera_target,
+            camera_optics: left.camera_optics,
+            ..evaluate(frame + pose_offset(shutter, i, steps))
+        });
+        let mut end = camera(at(i + 1).next_down().max(at(i)));
+        // Only the midpoint supplies geometry. Keep the full end pose for
         // auto-framing if the evaluator didn't resolve a camera direction.
         let mut len2 = 0.;
         for (p, t) in end.camera_pos.iter().zip(end.camera_target) {
@@ -700,6 +723,7 @@ pub fn render_video_mp4_with_sampling(
             count: frames.len(),
             first_index: 0,
             has_next: false,
+            camera_at: None,
             eval_at,
         },
         width,
@@ -711,6 +735,7 @@ pub fn render_video_mp4_with_sampling(
         exposure,
         sampling,
         out_path,
+        None,
     )
 }
 
@@ -823,6 +848,27 @@ pub fn render_timeline_mp4_with_sampling(
     sampling: VideoSampling,
     out_path: &Path,
 ) -> Result<AnimRenderStats, String> {
+    render_timeline_with_delivery(
+        scene, range, width, height, mode, vopts, device, view, exposure, sampling, out_path, None,
+    )
+}
+
+/// Timeline writer with optional frame checkpoints, progress and per-frame failover.
+#[allow(clippy::too_many_arguments)]
+pub fn render_timeline_with_delivery(
+    scene: &Scene,
+    range: impl Into<VideoRange>,
+    width: u32,
+    height: u32,
+    mode: VideoMode,
+    vopts: VideoOptions,
+    device: RenderDevice,
+    view: crate::ViewTransform,
+    exposure: f32,
+    sampling: VideoSampling,
+    out_path: &Path,
+    delivery: Option<Delivery>,
+) -> Result<AnimRenderStats, String> {
     sampling.validate_filter(width, height, mode, vopts, device)?;
     if matches!(mode, VideoMode::PathTrace { .. }) {
         crate::pathtracer::validate_gpu_visibility(scene, device)?;
@@ -849,10 +895,16 @@ pub fn render_timeline_mp4_with_sampling(
     if !cpu {
         let eval = |f| neoblender_kernel::evaluate_frame(scene, f);
         let frames: Vec<_> = range.map(|i| eval(f64::from(i))).collect();
-        return render_video_mp4_with_sampling(
+        return render_clip(
             scene,
-            &frames,
-            Some(&eval),
+            FrameSource {
+                ready: &frames,
+                count,
+                first_index: 0,
+                has_next: false,
+                camera_at: Some(&|t| neoblender_kernel::evaluate_camera_endpoint(scene, t)),
+                eval_at: Some(&eval),
+            },
             width,
             height,
             mode,
@@ -862,6 +914,7 @@ pub fn render_timeline_mp4_with_sampling(
             exposure,
             sampling,
             out_path,
+            delivery,
         );
     }
 
@@ -879,6 +932,7 @@ pub fn render_timeline_mp4_with_sampling(
         first_index,
         has_next,
         count,
+        camera_at: None,
         eval_at: if fixed { None } else { Some(&eval) },
     };
     render_clip(
@@ -893,12 +947,17 @@ pub fn render_timeline_mp4_with_sampling(
         exposure,
         sampling,
         out_path,
+        delivery,
     )
 }
 
 /// A complete custom sequence, or a nonempty contiguous prefix followed
 /// by lazily sampled scene times (a single repeated pose for a fixed scene).
+#[derive(Clone, Copy)]
 struct FrameSource<'a> {
+    // Only the native timeline can evaluate cameras independently. Custom
+    // callbacks may position the camera using arbitrary scene state.
+    camera_at: Option<&'a dyn Fn(f64) -> EvaluatedFrame>,
     first_index: usize,
     has_next: bool,
     ready: &'a [EvaluatedFrame],
@@ -934,6 +993,31 @@ fn render_clip(
     exposure: f32,
     sampling: VideoSampling,
     out_path: &Path,
+    delivery: Option<Delivery>,
+) -> Result<AnimRenderStats, String> {
+    let metal = sampling.device(device).resolve() != RenderDevice::Cpu;
+    crate::recovery::run(metal, "video rendering", delivery.is_some_and(|d| d.json), |attempt| {
+        render_clip_once(
+            scene, input, width, height, mode, vopts, device, view, exposure, sampling, out_path, delivery, attempt,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_clip_once(
+    scene: &Scene,
+    input: FrameSource<'_>,
+    width: u32,
+    height: u32,
+    mode: VideoMode,
+    vopts: VideoOptions,
+    device: RenderDevice,
+    view: crate::ViewTransform,
+    exposure: f32,
+    sampling: VideoSampling,
+    out_path: &Path,
+    delivery: Option<Delivery>,
+    attempt: &mut crate::recovery::Attempt,
 ) -> Result<AnimRenderStats, String> {
     let mut device = sampling.device(device);
     let first_index = input.first_index;
@@ -991,7 +1075,6 @@ fn render_clip(
         && !crate::pathtracer::denoise_disabled_by_env()
         && neoblender_ir::envvar::var("VIDEO_DENOISE").as_deref() == Ok("temporal");
     let rgb = path_traced && (stills || temporal);
-
     #[cfg(target_os = "macos")]
     let shot = match mode {
         VideoMode::PathTrace { denoise: true, .. } if !is_gif && vopts.temporal_stability => {
@@ -1025,6 +1108,81 @@ fn render_clip(
     if (stills || temporal) && (shot.is_some() || transport.is_some()) {
         return Err("select only one of NB_VIDEO_DENOISE, NB_ANIM_SHOT or NB_ANIM_TRANSPORT".into());
     }
+    let first = frames[0].frame as u32;
+    let gpu = device.resolve() != RenderDevice::Cpu && crate::pathtracer::gpu_backend_available();
+    let reuse_samples = sampling.reuse(neoblender_ir::envvar::var("ANIM_TEMPORAL_REUSE").ok().as_deref());
+    let native = !stills
+        && !temporal
+        && ["ANIM_TRANSPORT", "ANIM_SHOT", "ANIM_STABLE_SPP"]
+            .iter()
+            .all(|name| neoblender_ir::envvar::var_os(name).is_none());
+    let mut checkpoint = None;
+    let mut progress = None;
+    let mut resumed = 0;
+    let mut previous_fallbacks = Vec::new();
+    if let Some(policy) = delivery {
+        let mut times = Vec::new();
+        let raw_history = gpu && reuse_samples && vopts.shutter <= 1e-4 && vopts.temporal_stability;
+        if native && (!gpu || cfg!(target_os = "macos")) {
+            let hardware = gpu.then(crate::pathtracer::gpu_device_name);
+            let settings = format!("{first} {first_index} {} {} {width} {height} {mode:?} {vopts:?} {device:?} {hardware:?} {view:?} {exposure:?} {sampling:?} {}",
+                input.count, input.has_next, policy.allow_cpu_fallback);
+            // Older Metal movies ignored authored light paths. Don't
+            // append newly lit frames to a prefix rendered with defaults.
+            #[cfg(target_os = "macos")]
+            let settings = if gpu
+                && (scene.cycles.is_some()
+                    || scene.render_settings.clamp_indirect.is_some()
+                    || scene.render_settings.filter_glossy.is_some())
+            {
+                format!("{settings} metal-scene-transport-v1")
+            } else {
+                settings
+            };
+            let key = checkpoint::fingerprint(scene, &settings)?;
+            let mut log = checkpoint::Checkpoint::open(
+                out_path,
+                key,
+                width as usize * height as usize * 4,
+                input.count,
+                gpu,
+                raw_history,
+            )
+            .map_err(|e| format!("open movie checkpoint: {e}"))?;
+            resumed = log.done;
+            times = std::mem::take(&mut log.times);
+            for &i in &log.fallback {
+                times[i] = 0.; // Do not price future GPU frames at the CPU's speed.
+            }
+            previous_fallbacks = log.fallback.iter().map(|&i| first + i as u32).collect();
+            checkpoint = Some(log);
+        } else {
+            eprintln!("nb: frame checkpoints unavailable for this video backend/history mode");
+        }
+        let observed: Vec<_> = times.iter().copied().filter(|&s| s > 0.).collect();
+        let estimate = if !observed.is_empty() || resumed == input.count {
+            Estimate::flat(input.count, progress::rate(&observed).unwrap_or_default())
+        } else {
+            let range = VideoRange::from(first..=first.saturating_add((input.count - 1) as u32));
+            match estimate_timeline(scene, &range, width, height, mode, vopts, device, sampling) {
+                Ok(estimate) => estimate,
+                Err(error) if device != RenderDevice::Gpu || policy.allow_cpu_fallback => {
+                    attempt.check()?;
+                    eprintln!("nb: movie probe failed ({error}), estimating on CPU");
+                    estimate_timeline(scene, &range, width, height, mode, vopts, RenderDevice::Cpu, sampling)?
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        progress = Some(progress::Progress::new(
+            policy.json,
+            first,
+            input.count,
+            times,
+            estimate,
+        ));
+    }
+    attempt.check()?;
     let (encoder, mut stdin) = encoder::Encoder::start(
         scene.timeline.fps,
         (width, height),
@@ -1069,6 +1227,9 @@ fn render_clip(
                 exposure,
                 ..Default::default()
             };
+            // Independent stills already own a per-image retry. A second retry
+            // here would multiply that budget and re-render unrelated frames.
+            attempt.disable();
             render_stills(scene, input.iter(), &opts, &mut stdin, &mut anim_stats)
         }
         #[cfg(target_os = "macos")]
@@ -1091,7 +1252,10 @@ fn render_clip(
         }
         VideoMode::PathTrace { samples, denoise } => {
             let shutter = vopts.shutter.clamp(0.0, 1.0) as f64;
-            let pipeline = neoblender_ir::envvar::var("ANIM_PIPELINE").map_or(true, |s| s != "0");
+            // A checkpoint observes both the completed pixels and their exact
+            // postprocess state. Never let a later frame rotate that state first.
+            let configured_pipeline = neoblender_ir::envvar::var("ANIM_PIPELINE").map_or(true, |s| s != "0");
+            let pipeline = configured_pipeline && checkpoint.is_none();
             let mode = neoblender_ir::envvar::var("ANIM_GPU_PIPELINE").unwrap_or_else(|_| "auto".into());
             let readback_batch = matches!(mode.as_str(), "1" | "batch" | "overlap");
             #[cfg(target_os = "macos")]
@@ -1102,7 +1266,7 @@ fn render_clip(
             let has_static_run = false;
             let pixels = u64::from(width) * u64::from(height);
             let allow_zero_copy =
-                pipeline && !readback_batch && shutter <= 1e-4 && !has_static_run && pixels <= 1_048_576;
+                configured_pipeline && !readback_batch && shutter <= 1e-4 && !has_static_run && pixels <= 1_048_576;
             let fused_batch = cfg!(target_os = "macos")
                 && allow_zero_copy
                 && (mode == "fused"
@@ -1114,23 +1278,40 @@ fn render_clip(
                         && neoblender_ir::envvar::var("ANIM_GPU_POST").map_or(true, |v| v != "0")
                         && can_probe_geometry(scene, frames)));
             let gpu_pipeline = readback_batch || fused_batch;
-            let mut renderer = AnimSequenceRenderer::new_for_video(
-                scene,
-                &frames[0],
-                width,
-                height,
-                samples.max(1),
-                denoise,
-                vopts.temporal_stability,
-                pipeline && gpu_pipeline && frames.len() >= 2 && shutter <= 1e-4,
-                allow_zero_copy,
-                device,
-            )
-            .with_display(view, exposure)
-            .with_sample_reuse(sampling.reuse(neoblender_ir::envvar::var("ANIM_TEMPORAL_REUSE").ok().as_deref()));
-            renderer.glass_samples = sampling.glass_samples();
-            renderer.locked_seed = sampling.seed();
-            let require_gpu = device == RenderDevice::Gpu;
+            let gpu_steps = vopts.gpu_steps(samples);
+            let make_renderer = || {
+                // Build the acceleration structure at the first pose we
+                // actually trace. Starting at the integer frame adds a full
+                // refit before the first sample. Reopen at the same pose
+                // on restart so the initial build stays deterministic.
+                let initial = eval_at.filter(|_| gpu && shutter > 1e-4).map(|eval| {
+                    let steps = camera_steps.first().copied().unwrap_or(gpu_steps);
+                    eval(frames[0].frame + pose_offset(camera_duration, 0, steps))
+                });
+                let mut renderer = AnimSequenceRenderer::new_for_video(
+                    scene,
+                    initial.as_ref().unwrap_or(&frames[0]),
+                    width,
+                    height,
+                    samples.max(1),
+                    denoise,
+                    vopts.temporal_stability,
+                    pipeline && gpu_pipeline && frames.len() >= 2 && shutter <= 1e-4,
+                    allow_zero_copy,
+                    device,
+                )
+                .with_display(view, exposure)
+                .with_sample_reuse(reuse_samples);
+                renderer.glass_samples = sampling.glass_samples();
+                renderer.locked_seed = sampling.seed();
+                renderer
+            };
+            let mut renderer = make_renderer();
+            let failover = device != RenderDevice::Gpu || delivery.is_some_and(|p| p.allow_cpu_fallback);
+            if let Err(error) = attempt.check() {
+                return encoder.finish(stdin, Err(error), anim_stats);
+            }
+            let require_gpu = device == RenderDevice::Gpu || attempt.retrying;
             if require_gpu && !renderer.stats.used_gpu {
                 let error = renderer.gpu_session_error.unwrap_or_else(|| {
                     if scene.environment.bloom.is_some() {
@@ -1142,15 +1323,33 @@ fn render_clip(
                 return encoder.finish(stdin, Err(error), anim_stats);
             }
             renderer.prepare_cpu_movie(scene, frames);
+            if let Some(log) = &checkpoint {
+                if let Err(e) = renderer.restore_movie_history(
+                    &log.history,
+                    scene,
+                    resumed.checked_sub(1).and_then(|i| frames.get(i)),
+                ) {
+                    return encoder.finish(stdin, Err(e), anim_stats);
+                }
+                renderer.stats.frames_rendered = resumed;
+                renderer.stats.resumed_frames = resumed;
+                renderer.stats.cpu_frames = if renderer.stats.used_gpu {
+                    previous_fallbacks.len()
+                } else {
+                    resumed
+                };
+                renderer.stats.fallback_frames = previous_fallbacks;
+            }
             if paired {
                 renderer.enable_cpu_reprojection();
-                if first_index > 0 {
+                if first_index + resumed > 0 && resumed < input.count {
                     use std::borrow::Cow;
                     let prior = eval_at.map_or_else(
                         || Cow::Borrowed(&frames[0]),
-                        |eval| Cow::Owned(eval(frames[0].frame - 1.)),
+                        |eval| Cow::Owned(eval(frames[0].frame + resumed as f64 - 1.)),
                     );
-                    let warm = renderer.trace_exposure(scene, prior.as_ref(), std::iter::empty(), first_index - 1);
+                    let warm =
+                        renderer.trace_exposure(scene, prior.as_ref(), std::iter::empty(), first_index + resumed - 1);
                     let _ = renderer.resolve_cpu_observation(Some(warm), false);
                     renderer.stats.frames_rendered -= 1;
                     renderer.stats.cpu_frames -= 1;
@@ -1158,10 +1357,9 @@ fn render_clip(
                 }
             }
             // Auto also uses the CPU fallback if no incremental GPU session was created.
-            let mut cpu_shutter = shutter > 1e-4 && !renderer.stats.used_gpu;
+            let cpu_shutter = shutter > 1e-4 && !renderer.stats.used_gpu;
             // Keep the full CPU budget even after a mid-clip Auto fallback.
             let cpu_steps = vopts.pose_budget(true);
-            let gpu_steps = vopts.gpu_steps(samples);
             // Display history stays ordered on one post queue (or the CPU consumer). Two scene
             // slots can have GPU commands outstanding; the event-dependent NN
             // queue reads only an owned accumulation lease. The bounded channel
@@ -1170,6 +1368,16 @@ fn render_clip(
             let mut schedule = tune.then(|| crate::schedule::Scheduler::new(frames.len()));
             let mut post = pipeline.then(|| renderer.take_postprocess());
             let look = scene.environment.look;
+            #[cfg(target_os = "macos")]
+            let epoch = renderer.stats.used_gpu.then(crate::metal_work::Epoch::current);
+            let check_device = || -> Result<(), String> {
+                attempt.check()?;
+                #[cfg(target_os = "macos")]
+                if let Some(epoch) = epoch {
+                    epoch.check()?;
+                }
+                Ok(())
+            };
             let res = std::thread::scope(|scope| {
                 let queue_capacity = if gpu_pipeline {
                     crate::schedule::PIPE_CAPACITY
@@ -1262,7 +1470,22 @@ fn render_clip(
                 } else {
                     None
                 };
-                let mut timeline = input.iter().enumerate().peekable();
+                let mut after_fallback = None;
+                if let Some(log) = &mut checkpoint {
+                    for i in 0..resumed {
+                        let frame = log
+                            .frame(i, width, height)
+                            .map_err(|e| format!("read movie checkpoint: {e}"))?;
+                        if tx.send(frame).is_err() {
+                            drop(tx);
+                            return writer.join().map_err(|_| "video writer thread panicked".to_string())?;
+                        }
+                    }
+                }
+                if let Some(p) = &mut progress {
+                    p.reset_clock();
+                }
+                let mut timeline = input.iter().enumerate().skip(resumed).peekable();
                 while let Some((i, sample)) = timeline.next() {
                     if require_gpu && writer.is_finished() {
                         // A failed asynchronous completion closes the reader.
@@ -1306,7 +1529,8 @@ fn render_clip(
                         if !cpu_shutter && shutter > 1e-4 {
                             if let Some(ev_fn) = eval_at {
                                 let steps = camera_steps.get(i).copied().unwrap_or(gpu_steps);
-                                let (mut ends, subs) = gpu_shutter_poses(fr.frame, camera_duration, steps, ev_fn);
+                                let (mut ends, subs) =
+                                    gpu_shutter_poses(fr.frame, camera_duration, steps, ev_fn, input.camera_at);
                                 let end = ends.pop();
                                 renderer.shutter_camera_ends = ends;
                                 (end, subs)
@@ -1335,57 +1559,87 @@ fn render_clip(
                     }
                     let sample_index = first_index + i;
                     let seed = renderer.frame_seed(sample_index);
-                    let pending = if require_gpu || (shutter > 1e-4 && !cpu_shutter) {
-                        // Fail before either the single-frame renderer or the CPU
-                        // shutter can retry a failed submission. Drain previously
-                        // queued frames before handing the error to Encoder::finish.
-                        match renderer.try_gpu_frame(
-                            scene,
-                            fr,
-                            cam_end_owned.as_ref(),
-                            &subframes,
-                            sample_index,
-                            pipeline,
-                        ) {
-                            Ok(pending) => pending,
-                            Err(error) if !require_gpu => {
-                                // GPU poses start each exposure interval. CPU integration
-                                // needs its midpoint, including on this first failed frame.
-                                eprintln!("nb: GPU shutter failed ({error}), using CPU for remaining exposures");
-                                cpu_shutter = true;
-                                renderer.switch_shutter_to_cpu(i);
-                                let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
-                                renderer.trace_exposure(scene, fr, poses.map(std::borrow::Cow::Owned), sample_index)
+                    #[cfg(all(test, target_os = "macos"))]
+                    delivery_tests::inject_at_frame(i);
+                    let mut fallback = false;
+                    let pending =
+                        if require_gpu || (renderer.stats.used_gpu && (shutter > 1e-4 || checkpoint.is_some())) {
+                            // Fail before either the single-frame renderer or the CPU
+                            // shutter can retry a failed submission. Drain previously
+                            // queued frames before handing the error to Encoder::finish.
+                            match renderer.try_gpu_frame(
+                                scene,
+                                fr,
+                                cam_end_owned.as_ref(),
+                                &subframes,
+                                sample_index,
+                                pipeline,
+                            ) {
+                                Ok(pending) => {
+                                    // A successful native frame supersedes the previous CPU filter.
+                                    if let Some(denoiser) = after_fallback.take() {
+                                        renderer.stats.denoiser = denoiser;
+                                    }
+                                    pending
+                                }
+                                Err(error) if failover && check_device().is_ok() => {
+                                    // Discard the failed session: its AS, sample buffers or
+                                    // display history may have been only partially written.
+                                    let number = fr.frame as u32;
+                                    eprintln!("nb: GPU video frame {number} failed ({error}), CPU for this frame only");
+                                    after_fallback.get_or_insert(renderer.stats.denoiser);
+                                    renderer.switch_shutter_to_cpu(i);
+                                    let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
+                                    let image = renderer.trace_exposure(
+                                        scene,
+                                        fr,
+                                        poses.map(std::borrow::Cow::Owned),
+                                        sample_index,
+                                    );
+                                    renderer.stats.fallback_frames.push(number);
+                                    fallback = true;
+                                    // Free the failed session before allocating another full
+                                    // scene. Carry counters, never its render state.
+                                    #[cfg(target_os = "macos")]
+                                    let previous = renderer.gpu.take().map(|g| g.profile());
+                                    let stats = std::mem::take(&mut renderer.stats);
+                                    renderer = make_renderer();
+                                    #[cfg(target_os = "macos")]
+                                    if let (Some(gpu), Some(profile)) = (&mut renderer.gpu, previous) {
+                                        gpu.inherit_movie_profile(&profile);
+                                    }
+                                    renderer.stats = stats;
+                                    image
+                                }
+                                Err(error) => {
+                                    drop(tx);
+                                    writer
+                                        .join()
+                                        .map_err(|_| "video writer thread panicked".to_string())??;
+                                    return Err(format!("GPU video frame {i} failed: {error}"));
+                                }
                             }
-                            Err(error) => {
-                                drop(tx);
-                                writer
-                                    .join()
-                                    .map_err(|_| "video writer thread panicked".to_string())??;
-                                return Err(format!("GPU video frame {i} failed: {error}"));
-                            }
-                        }
-                    } else if let Some(image) = holds.as_ref().and_then(|cache| cache.get(seed)) {
-                        renderer.stats.frames_rendered += 1;
-                        renderer.stats.cpu_frames += 1;
-                        renderer.stats.static_reuse_frames += 1;
-                        PendingAnimFrame::CpuHold(image)
-                    } else if cpu_shutter {
-                        // Ready frames have no GPU post queue. The CPU finish
-                        // step already applied the single display transform.
-                        let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
-                        renderer.trace_exposure(scene, fr, poses.map(std::borrow::Cow::Owned), sample_index)
-                    } else if pipeline || paired {
-                        renderer.trace_frame(scene, fr, cam_end_owned.as_ref(), &subframes, sample_index)
-                    } else {
-                        PendingAnimFrame::Ready(renderer.render_frame(
-                            scene,
-                            fr,
-                            cam_end_owned.as_ref(),
-                            &subframes,
-                            sample_index,
-                        ))
-                    };
+                        } else if let Some(image) = holds.as_ref().and_then(|cache| cache.get(seed)) {
+                            renderer.stats.frames_rendered += 1;
+                            renderer.stats.cpu_frames += 1;
+                            renderer.stats.static_reuse_frames += 1;
+                            PendingAnimFrame::CpuHold(image)
+                        } else if cpu_shutter {
+                            // Ready frames have no GPU post queue. The CPU finish
+                            // step already applied the single display transform.
+                            let poses = cpu_poses(fr, next_fr, eval_at, shutter, cpu_steps, samples);
+                            renderer.trace_exposure(scene, fr, poses.map(std::borrow::Cow::Owned), sample_index)
+                        } else if pipeline || paired {
+                            renderer.trace_frame(scene, fr, cam_end_owned.as_ref(), &subframes, sample_index)
+                        } else {
+                            PendingAnimFrame::Ready(renderer.render_frame(
+                                scene,
+                                fr,
+                                cam_end_owned.as_ref(),
+                                &subframes,
+                                sample_index,
+                            ))
+                        };
                     if tune && (renderer.stats.cpu_frames > 0 || renderer.stats.single_frame_gpu_frames > 0) {
                         // The incremental Metal session cannot resume. Discard
                         // partial counts so fallback frames never look dual.
@@ -1416,12 +1670,19 @@ fn render_clip(
                         pending
                     };
                     if let Some(frame) = renderer.resolve_cpu_observation(Some(pending), centered) {
+                        if let Some(log) = &mut checkpoint {
+                            renderer.save_movie_history(&mut log.history)?;
+                            check_device()?;
+                            commit_frame(log, &mut progress, &frame, fallback)?;
+                        } else if let Some(p) = &mut progress {
+                            p.record(i + 1, fallback);
+                        }
                         if tx.send(frame).is_err() {
                             break;
                         }
                     }
                 }
-                if centered && !writer.is_finished() {
+                if centered && resumed < input.count && !writer.is_finished() {
                     // An aligned cut gets the same right neighbour as the
                     // full sequence. A self-contained clip ends here.
                     let following = input.has_next.then(|| {
@@ -1442,6 +1703,9 @@ fn render_clip(
                         frame
                     });
                     if let Some(frame) = renderer.resolve_cpu_observation(following, true) {
+                        if let Some(log) = &mut checkpoint {
+                            commit_frame(log, &mut progress, &frame, false)?;
+                        }
                         let _ = tx.send(frame);
                     }
                 }
@@ -1451,6 +1715,23 @@ fn render_clip(
             renderer.sync_gpu_stats();
             renderer.stats.schedule = schedule.map(|s| s.stats);
             anim_stats = renderer.stats;
+            // A reported device loss is not a frame-local interruption.
+            // A successful CPU replacement cannot repair earlier history.
+            #[cfg(target_os = "macos")]
+            if let Err(fault) = check_device() {
+                let mut reason = res.err().unwrap_or(fault);
+                if let Some(log) = checkpoint.take().filter(|log| log.done > resumed) {
+                    match log.discard_last() {
+                        Ok(()) => reason.push_str("; previous frame invalidated, rerun to resume"),
+                        Err(e) => {
+                            // Never reopen a record we failed to invalidate.
+                            attempt.disable();
+                            reason.push_str(&format!("; could not invalidate previous checkpoint: {e}"));
+                        }
+                    }
+                }
+                return encoder.finish(stdin, Err(reason), anim_stats);
+            }
             if let Ok((write_ms, temporal_ms, tone_ms)) = &res {
                 anim_stats.write_ms = *write_ms;
                 if pipeline && !paired {
@@ -1489,7 +1770,32 @@ fn render_clip(
         }
     };
 
-    encoder.finish(stdin, write_res, anim_stats)
+    let stats = encoder.finish(stdin, write_res.and_then(|()| attempt.check()), anim_stats)?;
+    if let Some(log) = checkpoint {
+        log.finish();
+    }
+    Ok(stats)
+}
+
+fn commit_frame(
+    log: &mut checkpoint::Checkpoint,
+    progress: &mut Option<progress::Progress>,
+    frame: &PendingAnimFrame,
+    fallback: bool,
+) -> Result<(), String> {
+    let pixels = match frame {
+        PendingAnimFrame::Ready(img) => &img.rgba,
+        PendingAnimFrame::CpuHold(img) => &img.rgba,
+        #[cfg(any(target_os = "macos", feature = "cuda"))]
+        _ => return Err("cannot checkpoint an unfinished video frame".into()),
+    };
+    let p = progress.as_mut().expect("delivery progress");
+    log.commit(pixels, fallback, p.seconds())
+        .map_err(|e| format!("write movie checkpoint: {e}"))?;
+    p.record(log.done, fallback);
+    #[cfg(test)]
+    delivery_tests::stop_at_commit(log.done)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1651,6 +1957,118 @@ mod tests {
         }
     }
 
+    fn moving_bead() -> Scene {
+        let mut session = neoblender_dsl::SceneSession::new();
+        session
+            .eval_script(
+                r#"timeline(start=0,end=1,fps=24)
+a=sphere(.18)|mat("emissive_cyan",base_color=#ff0000,emission_color=#ff0000,emission_strength=2)
+anim(a,0..1,from_pos=(0,0,-.3),to_pos=(0,0,.3),ease="linear")
+cam("view",pos=(0,-3,0),target=(0,0,0),lens=45)"#,
+                true,
+            )
+            .unwrap();
+        session.scene
+    }
+
+    #[test]
+    fn camera_endpoints_skip_unrelated_geometry_but_preserve_zoom_and_cuts() {
+        let mut scene = moving_bead();
+        let mut zoom = lens_cut_scene(0.5).animations.remove(0);
+        zoom.target_id.clone_from(&scene.cameras[0].id);
+        scene.animations.push(zoom);
+        for time in [0., 0.5_f64.next_down(), 0.5, 0.9] {
+            let full = neoblender_kernel::evaluate_frame(&scene, time);
+            let camera = neoblender_kernel::evaluate_camera_endpoint(&scene, time);
+            assert!(!full.object_world.is_empty());
+            assert!(camera.object_world.is_empty());
+            assert_eq!(camera.frame, full.frame);
+            assert_eq!(camera.camera_pos, full.camera_pos);
+            assert_eq!(camera.camera_target, full.camera_target);
+            assert_eq!(camera.camera_optics, full.camera_optics);
+        }
+    }
+
+    #[test]
+    fn refits_match_cpu_midpoints_while_cameras_span_the_interval() {
+        let scene = moving_bead();
+        let eval = |t| {
+            let mut pose = neoblender_kernel::evaluate_frame(&scene, t);
+            pose.camera_pos[0] = t;
+            pose
+        };
+        let frame = eval(0.);
+        for steps in [1, 4, 16] {
+            let (ends, starts) = gpu_shutter_poses(0., 1., steps, &eval, None);
+            let cpu = cpu_poses(&frame, None, Some(&eval), 1., steps, 76);
+            assert_eq!(cpu.len(), starts.len());
+            for (i, (pose, reference)) in starts.iter().zip(cpu).enumerate() {
+                assert_eq!(pose.object_world, reference.object_world);
+                // The generated sphere's pivot is at its base.
+                let expected = frame.scene_aabb.center().z + 0.6 * (i as f64 + 0.5) / steps as f64;
+                assert!((pose.scene_aabb.center().z - expected).abs() < 1e-6);
+                assert_eq!(pose.camera_pos[0], i as f64 / steps as f64);
+                assert_eq!(ends[i].camera_pos[0], ((i + 1) as f64 / steps as f64).next_down());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_matches_cpu_moving_bead_centroid() {
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        let scene = moving_bead();
+        let eval = |t| neoblender_kernel::evaluate_frame(&scene, t);
+        let frame = eval(0.);
+        // The bead moves 32 pixels during the exposure. A left-edge
+        // refit at 16 steps shifts its centroid down by one full pixel.
+        let renderer = |device| {
+            AnimSequenceRenderer::new_for_video(&scene, &frame, 128, 128, 128, false, false, false, false, device)
+        };
+        let center = |pending| {
+            let PendingAnimFrame::Ready(image) = pending else {
+                panic!("expected a synchronous frame")
+            };
+            let mut total = 0.;
+            let mut moment = 0.;
+            for (i, p) in image.rgba.chunks_exact(4).enumerate() {
+                let red = p[0].saturating_sub(p[1].max(p[2])) as f64;
+                total += red;
+                moment += red * (i / 128) as f64;
+            }
+            assert!(total > 1000.);
+            moment / total
+        };
+        for steps in [16, 1] {
+            let poses = cpu_poses(&frame, None, Some(&eval), 1., steps, 128);
+            let cpu = center(renderer(RenderDevice::Cpu).trace_exposure(
+                &scene,
+                &frame,
+                poses.map(std::borrow::Cow::Owned),
+                0,
+            ));
+            let mut renderer = renderer(RenderDevice::Gpu);
+            let (mut ends, poses) = gpu_shutter_poses(
+                0.,
+                1.,
+                steps,
+                &eval,
+                Some(&|t| neoblender_kernel::evaluate_camera_endpoint(&scene, t)),
+            );
+            let last = ends.pop();
+            renderer.shutter_camera_ends = ends;
+            let gpu = center(
+                renderer
+                    .try_gpu_frame(&scene, &frame, last.as_ref(), &poses, 0, false)
+                    .unwrap(),
+            );
+            assert_eq!(renderer.stats.cpu_frames, 0);
+            assert!((cpu - gpu).abs() < 0.25, "{steps} steps: CPU y={cpu}, GPU y={gpu}");
+        }
+    }
+
     #[test]
     fn gpu_shutter_holds_a_cut_but_keeps_a_continuous_zoom() {
         use neoblender_ir::{AnimChannel, AnimTrack, Easing, Keyframe};
@@ -1680,7 +2098,7 @@ mod tests {
                 pose
             };
             for steps in [1, 4] {
-                let (ends, poses) = gpu_shutter_poses(0., 1., steps, &evaluate);
+                let (ends, poses) = gpu_shutter_poses(0., 1., steps, &evaluate, None);
                 let end = ends.last().unwrap();
                 assert_eq!(poses.len(), steps);
                 for pose in poses.iter().chain(&ends) {
@@ -1709,7 +2127,7 @@ mod tests {
         };
         for i in 0..2 {
             let frame = evaluate(i as f64);
-            let (_, starts) = gpu_shutter_poses(frame.frame, 1., 1, &evaluate);
+            let (_, starts) = gpu_shutter_poses(frame.frame, 1., 1, &evaluate, None);
             let recovered = cpu_poses(&frame, None, Some(&evaluate), 1., 1, 16).next().unwrap();
             assert_eq!(starts[0].camera_optics.lens_mm, Some(24. + i as f64 * 72.));
             assert_eq!(recovered.camera_optics.lens_mm, Some(60. + i as f64 * 72.));
@@ -1756,7 +2174,7 @@ mod tests {
             let plan = GpuShutter::new(&scene, samples, options);
             let steps = plan.steps_at(0.).unwrap();
             assert_eq!(steps, expected);
-            let (ends, starts) = gpu_shutter_poses(0., 1., steps, &evaluate);
+            let (ends, starts) = gpu_shutter_poses(0., 1., steps, &evaluate, None);
             for (i, (start, end)) in starts.iter().zip(&ends).enumerate() {
                 let lens = if i < steps / 2 { 24. } else { 96. };
                 assert_eq!(start.camera_optics.lens_mm, Some(lens));
@@ -1778,7 +2196,13 @@ mod tests {
             let steps = plan.steps_at(0.).unwrap();
             assert_eq!(steps, expected);
             let sample = |t| neoblender_kernel::evaluate_frame(&scene, t);
-            let (ends, starts) = gpu_shutter_poses(0., plan.duration, steps, &sample);
+            let (ends, starts) = gpu_shutter_poses(
+                0.,
+                plan.duration,
+                steps,
+                &sample,
+                Some(&|t| neoblender_kernel::evaluate_camera_endpoint(&scene, t)),
+            );
             for (i, (start, end)) in starts.iter().zip(ends).enumerate() {
                 let lens = Some(if i == 0 { 24. } else { 96. });
                 assert_eq!(start.camera_optics.lens_mm, lens);
@@ -1807,7 +2231,13 @@ mod tests {
                 let plan = GpuShutter::new(&scene, samples, options);
                 let steps = plan.steps_at(0.).unwrap();
                 assert_eq!(steps, 3);
-                let (ends, starts) = gpu_shutter_poses(0., plan.duration, steps, &sample);
+                let (ends, starts) = gpu_shutter_poses(
+                    0.,
+                    plan.duration,
+                    steps,
+                    &sample,
+                    Some(&|t| neoblender_kernel::evaluate_camera_endpoint(&scene, t)),
+                );
                 assert_eq!(starts[index].frame, cut);
                 assert_eq!(ends[index - 1].frame, cut.next_down());
                 for (i, (start, end)) in starts.iter().zip(ends).enumerate() {
@@ -1847,7 +2277,7 @@ mod tests {
                 };
                 let plan = GpuShutter::new(&scene, 16, options);
                 assert_eq!(plan.steps_at(frame), Ok(count));
-                let (ends, starts) = gpu_shutter_poses(frame, plan.duration, count, &sample);
+                let (ends, starts) = gpu_shutter_poses(frame, plan.duration, count, &sample, None);
                 assert_eq!(ends[0].frame, cut.next_down());
                 for (i, (start, end)) in starts.iter().zip(ends).enumerate() {
                     let expected = Some(if i == 0 { 24. } else { 96. });
@@ -1890,7 +2320,13 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
         let steps = plan.steps_at(0.).unwrap();
         assert_eq!(steps, 2);
         let sample = |t| neoblender_kernel::evaluate_frame(scene, t);
-        let (ends, starts) = gpu_shutter_poses(0., plan.duration, steps, &sample);
+        let (ends, starts) = gpu_shutter_poses(
+            0.,
+            plan.duration,
+            steps,
+            &sample,
+            Some(&|t| neoblender_kernel::evaluate_camera_endpoint(scene, t)),
+        );
         for (i, (start, end)) in starts.iter().zip(ends).enumerate() {
             let x = if i == 0 { -3. } else { 3. };
             assert_eq!(start.scene_aabb.center().x, x);
@@ -1950,7 +2386,7 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
             p.camera_pos[0] = if frame < 0.5 { -2. } else { 5. };
             p
         };
-        let (ends, starts) = gpu_shutter_poses(0., 1., 2, &evaluate);
+        let (ends, starts) = gpu_shutter_poses(0., 1., 2, &evaluate, None);
         for (i, lens) in [24., 96.].into_iter().enumerate() {
             assert_eq!(starts[i].camera_optics.lens_mm, Some(lens));
             assert_eq!(ends[i].camera_optics.lens_mm, Some(lens));
@@ -2068,6 +2504,7 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
             eval(f64::from(start + 2)),
         ];
         let source = FrameSource {
+            camera_at: None,
             ready: &first,
             count: 100,
             first_index: 0,
@@ -2085,6 +2522,7 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
         assert_eq!(it.last().unwrap().frame, f64::from(u32::MAX));
 
         let hold = FrameSource {
+            camera_at: None,
             ready: &first[..1],
             count: 100,
             first_index: 0,
@@ -2101,6 +2539,7 @@ cam("hero",frame=a,angle=(0,0),lens=36)"#,
             ..Default::default()
         });
         let source = FrameSource {
+            camera_at: None,
             ready: &poses,
             count: 4,
             first_index: 0,

@@ -69,6 +69,10 @@ impl Adaptive {
     /// `NB_ADAPTIVE=off|0` disables it, `NB_ADAPTIVE=<threshold>` sets the noise threshold (`auto` = Cycles'
     /// automatic one), `NB_ADAPTIVE_MIN=<n>` the minimum sample count.
     pub(crate) fn for_still(spp: u32, denoise: bool) -> Option<Self> {
+        Self::for_still_with_min(spp, denoise, 0)
+    }
+
+    pub(crate) fn for_still_with_min(spp: u32, denoise: bool, automatic_min: u32) -> Option<Self> {
         #[cfg(test)]
         if let Some(t) = TEST_THRESHOLD.with(|c| c.get()) {
             return Self::new(spp, t, 0);
@@ -77,6 +81,7 @@ impl Adaptive {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0);
+        let min = if min == 0 { automatic_min } else { min };
         let threshold = neoblender_ir::envvar::var("ADAPTIVE").ok();
         Self::configured(spp, denoise, min, threshold.as_deref())
     }

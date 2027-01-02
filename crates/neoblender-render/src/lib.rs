@@ -22,6 +22,8 @@ mod cache_dir;
 pub use cache_dir::use_portable_math_cache;
 mod clock;
 mod contact_pair;
+#[cfg(any(feature = "cuda", test))]
+mod cuda_env;
 #[cfg(feature = "cuda")]
 mod cuda_pt;
 pub mod cycles_tex;
@@ -50,7 +52,11 @@ mod metal_post;
 mod metal_pt;
 #[cfg(target_os = "macos")]
 mod metal_still;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod metal_work;
 pub mod microfacet;
+mod recovery;
 pub mod sampler;
 mod schedule;
 pub use schedule::ScheduleStats;
@@ -58,8 +64,11 @@ pub mod tonemap;
 // No dlopen on wasm32: the stub always reports OIDN unavailable, so the A-Trous fallback is used.
 #[cfg(all(feature = "huge-scenes", target_os = "macos"))]
 pub mod huge;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(feature = "cuda", nb_cuda_built)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod material_nodes;
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub use cuda_pt::project as optix_project;
 #[cfg_attr(target_arch = "wasm32", path = "oidn_wasm.rs")]
 pub mod oidn;
 pub mod outline;
@@ -599,6 +608,78 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_fault_rejects_successful_still_movie_and_filter_readbacks() {
+        use crate::metal_work::{FAULT_ON_SUBMIT, RESET_ON_SUBMIT};
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        let scene = build_rich_test_scene();
+        let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+        let opts = PathTraceOptions {
+            width: 96,
+            height: 64,
+            samples: 8,
+            denoise: false,
+            device: RenderDevice::Gpu,
+            ..Default::default()
+        };
+
+        // All of the actual commands succeed. A fault from an overlapping
+        // producer must still prevent that operation from returning pixels.
+        let still = || render_pathtrace_gpu_only(&scene, &frame, &opts);
+        let reference = still().unwrap().0;
+        FAULT_ON_SUBMIT.set(true);
+        let error = still().err().expect("accepted stale still");
+        assert!(error.contains("discarding GPU output"), "{error}");
+        assert!(reference.rgba == still().unwrap().0.rgba);
+
+        // This time report a reset, including one through Auto (the
+        // default CLI, daemon and Studio film policy). Keep the same seed.
+        for (device, denoise) in [(RenderDevice::Gpu, false), (RenderDevice::Auto, true)] {
+            let opts = PathTraceOptions {
+                device,
+                denoise,
+                ..opts.clone()
+            };
+            let render = || FilmBackground::Scene.render(&scene, &frame, &opts).unwrap();
+            let expected = render().0;
+            RESET_ON_SUBMIT.set(true);
+            let (recovered, stats) = render();
+            assert!(!RESET_ON_SUBMIT.get());
+            assert_eq!(stats.device, "metal");
+            assert!(expected.rgba == recovered.rgba, "reset changed still pixels");
+        }
+
+        let plane = vec![[0.5; 3]; 96 * 64];
+        let filter = || denoise_metal_nn(96, 64, &plane, &plane, &plane);
+        FAULT_ON_SUBMIT.set(true);
+        let error = filter().unwrap_err();
+        assert!(error.contains("discarding GPU output"), "{error}");
+        filter().unwrap();
+
+        for deferred in [false, true] {
+            let mut video = AnimSequenceRenderer::new_for_video(
+                &scene,
+                &frame,
+                96,
+                64,
+                8,
+                true,
+                true,
+                false,
+                true,
+                RenderDevice::Gpu,
+            );
+            FAULT_ON_SUBMIT.set(true);
+            let rendered = video.try_gpu_frame(&scene, &frame, None, &[], 0, deferred);
+            let result = rendered.and_then(|pending| video.take_postprocess().finish_for_video(pending, true));
+            let error = result.err().expect("accepted stale movie frame");
+            assert!(error.contains("discarding GPU output"), "{error}");
+        }
+    }
+
     /// The Metal and NVIDIA kernels are ports of the CPU tracer with the same sampler, so they must give the same
     /// image up to float rounding (glass, alpha, emission, procedural bump, DoF all exercised).
     #[cfg(any(target_os = "macos", feature = "cuda"))]
@@ -1121,6 +1202,70 @@ mod tests {
                 // Odd width, sub-8-row commands and a partial last strip.
                 let banded = draw(83 * opts.samples * 3);
                 assert!(full == banded, "strip mismatch, glass={glass}, adaptive={adaptive}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_matches_cpu_interrupted_movie_keeps_verified_samples() {
+        use crate::metal_pt::movie::{CORRUPT, FAULTS, VISITS};
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        for glass in [false, true] {
+            let mut scene = build_rich_test_scene();
+            if !glass {
+                for m in scene.materials.values_mut() {
+                    m.transmission = 0.;
+                    m.alpha = 1.;
+                }
+            }
+            let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+            let mut r = crate::pathtracer::AnimSequenceRenderer::new_for_video(
+                &scene,
+                &frame,
+                83,
+                53,
+                7,
+                false,
+                false,
+                false,
+                false,
+                crate::RenderDevice::Gpu,
+            );
+            let poses = vec![frame.clone(); 7];
+            let mut draw = |faults: &[u32]| {
+                FAULTS.with(|f| *f.borrow_mut() = faults.iter().copied().rev().collect());
+                VISITS.with(|v| v.borrow_mut().clear());
+                let pending = r.try_gpu_frame(&scene, &frame, Some(&frame), &poses, 0, true).unwrap();
+                let crate::pathtracer::PendingAnimFrame::Gpu(gpu, _) = pending else {
+                    panic!("expected GPU")
+                };
+                let film = gpu.finish().unwrap();
+                FAULTS.with(|f| assert!(f.borrow().is_empty()));
+                if let Some(&first) = faults.first() {
+                    VISITS.with(|v| {
+                        let v = v.borrow();
+                        let i = first as usize;
+                        assert_eq!(v[i], (first, 0, 53));
+                        assert_eq!(v[i + 1].0, first);
+                        assert!(v[i + 1].2 < 53);
+                        assert!(v.windows(2).all(|p| p[1].0 >= p[0].0));
+                    });
+                }
+                film.hdr_color
+            };
+            let reference = draw(&[]);
+            for faults in [&[3][..], &[2, 2, 5], &[0, 4], &[6], &[1, 5]] {
+                assert!(draw(faults) == reference, "glass={glass} faults={faults:?}");
+            }
+            if !glass && neoblender_ir::envvar::var("WAVEFRONT").as_deref() != Ok("1") {
+                // A successful command with a corrupt independent ray must
+                // replay only its band, even after a preceding split.
+                CORRUPT.set(Some(5));
+                assert!(draw(&[2]) == reference);
+                assert_eq!(CORRUPT.get(), None);
             }
         }
     }

@@ -862,7 +862,7 @@ pub struct Renderer {
 }
 
 fn complete(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<[f64; 2]> {
-    cb.commit();
+    crate::metal_work::commit(cb)?;
     completed_times(cb)
 }
 
@@ -1113,7 +1113,7 @@ impl Renderer {
             // builds to overlap allocation and encoding for the next group.
             if scheduled >= 192 * 1024 * 1024 && scene.orient_curves {
                 ae.endEncoding();
-                cb.commit();
+                crate::metal_work::commit(&cb)?;
                 submitted.push(cb);
                 cb = queue.commandBuffer().ok_or("continuation buffer")?;
                 ae = cb.accelerationStructureCommandEncoder().ok_or("continuation encoder")?;

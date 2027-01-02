@@ -7,6 +7,40 @@ description: Ultra-fast, token-efficient headless 3D modeling, animation, and PB
 
 Prefer the compact DSL. Trusted `import bpy` scripts: `neoblender bpy script.py --out scene.glb` (`--native-only` / `--blender-only`). The DSL compiles to watertight meshes, FK/IK animation, previews, path-traced renders, `.glb`/`.usda`/`.3mf`/`.stl`/`.obj` and native `.blend`.
 
+## Animation starts with a full preview
+
+Run `neoblender preview shot.nb` after the first motion edit. Native scene JSON
+works too. FFmpeg must be on PATH. Match the delivery aspect, e.g.
+
+```bash
+neoblender preview shot.json --aspect 4:5 --subject ball --allow-contact 'row1.*:row1.*' --json
+neoblender preview shot.json --aspect 4:5 --accurate --subject ball --out light.mp4
+```
+
+Watch the MP4, inspect the timed PNG and read the frame ranges in
+`*.checks.json` before paying for a full render. The default outputs are
+`shot.fast.mp4`, `shot.fast.sheet.png`, `shot.fast.checks.json` (or
+`shot.accurate.*`). With MCP, first build the scene with `nb_eval`.
+Call `nb_render` with `mode: "preview"` for paths, checks and an inline sheet.
+Set `accurate: true`, `subject: "ball"`, `allow_contact: ["row1.*:row1.*"]`
+and `width` / `height` as needed.
+
+- The fast and accurate modes path trace every frame at 8 and 16 samples with
+  denoising, fixed sample positions and no shutter blur. The long edge is 300 or
+  480 px, default aspect 16:9. To override, pass both `-W` and `-H` (even, 8–1024).
+  Use the second pass to judge lighting, glass and focus. CPU fallback can be slow.
+- Inspect ranked `issues` first. Read `pairs` for intervals, peak depth and world-space
+  moves. Opening fits are folded into `assemblies`. Check `subjects` for automatic
+  handoffs as aim or focus changes. Pin a subject and its children with `--subject ID`.
+  Repeat `--allow-contact A:B` for intentional contacts. Restrict wildcards to one
+  row or assembly so collisions with other groups remain visible.
+- These are review hints. Mesh probes can miss thin or between-frame intersections.
+  Visibility uses rays through the subject, and focus estimates blur at visible hits.
+  Smooth cuts, fast highlights and intentional exits may trigger warnings.
+  See [animation checks and reuse](docs/ANIMATION_PREVIEW.md).
+- Keep the same input path during edits. Unchanged evaluated poses reuse complete
+  frames. Changing a global lens can affect every frame. Use `--no-cache` for a fresh run.
+
 ## Finished product picture in three calls: `shot(...)`
 
 For product, packshot, hero and cinematic stills write only the model and one `shot` line; do not
@@ -51,6 +85,13 @@ neoblender eval out/shot.nb --pathtrace out/final.png --quality final -W 1920 -H
    `--mp4-pathtrace`. MCP pathtrace and relight take `samples: 12, glass_samples: 24`. The second
    number is the total for directly visible transmissive surfaces. Keep the base high enough for
    fine texture elsewhere. See the [CPU guide](docs/CPU_RENDERING.md#more-samples-on-visible-glass).
+   Denoised NVIDIA stills use quality sampling by default in CLI, Studio and MCP. Try
+   `neoblender eval out/shot.nb --pathtrace out/final.png -s 64 -W 1920 -H 1080`.
+   Use `--device gpu` with a fixed seed. With auto device an explicit seed selects CPU.
+   Set `NB_OPTIX_QUALITY=0` for the old sampler. The optional `--optix-quality` forces
+   NVIDIA quality for one still, overriding that setting. Match the full frame's sampler
+   on `--region` edits. Raw renders keep the CPU sample pattern by default. Movies keep their own sampling path.
+   See the [OptiX still measurements](docs/optix-stills.md).
    For more stable CPU path-traced movies, try `--seed 42` to repeat the pixel sample pattern
    across frames. Check for stationary noise. Omit it to retain the four-phase sampler.
    For a denoised CPU movie at zero shutter, `--temporal-filter` checks the previous frame
@@ -74,6 +115,7 @@ neoblender eval out/shot.nb --pathtrace out/final.png --quality final -W 1920 -H
 2. Presets: `hero_dark` (black, glossy floor, gradients, edge strips), `closeup` (product-page close-up on
    black: long lens, the body overfills the frame and is cut at the bottom on purpose, as product pages
    do; frame on the body, e.g. a watch case; do not lower its fill to show the whole product),
+   `white_studio` (white sweep, bounce card and black flags for metal and glass),
    `hero_light` (white sweep, soft contact shadow; pale subjects get a light grey sweep), `packshot`
    (catalogue: pure white, one clean directional shadow), `float_light` (floating over its shadow),
    `glass_dark` (glass and liquids: black velvet, edges drawn white, liquid backlit), `lineup`
@@ -140,6 +182,7 @@ cam("hero", frame="all", angle=(38,25), fill=0.8)
 timeline(fps=12, frames=12)
 turntable(part, 0..12, deg=180)
 NB
+neoblender preview out/quick.nb --aspect 4:3
 neoblender eval out/quick.nb --lint --json --out out/model.glb --render out/preview.png --view cam -W 320 -H 240
 neoblender eval out/quick.nb --json --pathtrace out/render.png -W 320 -H 240 -s 4
 neoblender eval out/quick.nb --json --mp4 out/animation.mp4 --mp4-pathtrace -W 320 -H 240 -s 4
@@ -295,6 +338,55 @@ For delivery, pass `--require-expect` to native CLI `eval` or `require_expect: t
 
 ## Compact DSL Cheatsheet
 
+### Rounded products and white studio photography
+
+Each block is a complete scene. Render with `neoblender eval product.nb --pathtrace product.png -W 1920 -H 1080`.
+The existing silver and space grey anodized finishes are isotropic. Use `brushed_aluminum` for a directional grain.
+Use `frosted_glass` for rough transmission and `matte_glass` for an opaque surface.
+
+```nb
+case = housing(.18,.11,.03,.02) | material("anodized_aluminum")
+shot("white_studio")
+```
+
+For a stronger rim, use the existing edges balance. Match `aspect` to the output (here `-W 1200 -H 1500`).
+
+```nb
+case = housing(.18,.11,.03,.02) | material("space_gray_aluminum")
+shot("white_studio",balance="edges",aspect="4:5")
+```
+
+When comparing glass with Cycles, keep the same physical interfaces in both scenes.
+Two faces at exactly the same depth leave the first hit ambiguous. NeoBlender resolves
+opposing glass and metal surfaces as a thin air gap. For a separate cover, model that
+gap explicitly on both sides. Here the cover sits 0.2 mm above the plate in metre units.
+Keep the preset's alpha (0.45) and transmission weight (0.85) as distinct inputs.
+
+```nb
+plate = housing(.086,.066,.002,.013,edge=.0005) | ground() | material("polished_aluminum")
+lens = housing(.09,.07,.022,.015) | ground() | move(0,0,.0022) | material("frosted_glass")
+shot("white_studio",angle=(40,25))
+```
+
+The white set puts three cards in glossy reflections only. The floor receives shadows and stays out
+of reflections. `side="left"` mirrors the lights and cards. Use `cam="mine"` for an existing camera.
+For plain soft light without cards use `shot("hero_light")`, or `env("studio_softbox")` for just a world.
+
+`housing(w,d,h,r)` is centred like a box. The plan radius must be less than half the shorter side.
+Use `edge` for the smaller top and bottom fillets (below both r and h/2), `segs` for samples per
+quarter turn (2–128, default 12). It is solid by default. For an open underside use a wall thicker
+than the edge radius and thinner than both r and h/2. Use ordinary Boolean tools for holes and engraving.
+
+```nb
+_blank = housing(.18,.11,.03,.02,edge=.003,wall=.005)
+_drilled = _blank | cut(cyl(.008,.06),at=[(.034,0,0)])
+case = _drilled | cut(stencil("A1",.013,.002),at=[(-.03,0,.015)]) | material("anodized_aluminum")
+shot("white_studio")
+```
+
+`stencil(text,height,depth)` is a centred segmented cutter for short serials (A–Z, 0–9, space,
+hyphen, 32 characters max). Centre it on the face to recess half its depth. Rotate it for side walls.
+
 ### Primitives
 `box(w, d, h)` · `cube(s)` · `cyl(r, h, segs=32)` · `cone(r1, r2, h, segs=32)` · `prism(sides, r, h)` · `sphere(r, segs=32)` · `torus(major, minor, segs=32, minor_segs=16)` · `capsule(r, h)` · `plane(w, d)` · `extrude(pts=[(x,y),...], h=1)` · `revolve(profile=[(r,z),...], segs=36, closed=false)` · `tube(path=[(x,y,z),...], r=0.1, segs=16)` · `loft(rings=[[...],...])` · `load("asset.glb"|"asset.gltf"|"a.obj"|"a.stl")`
 - Native GLB export and `load()` preserve a DSL `tex=` recipe, bump strength and its local coordinates in `extras.neoblender`. Other viewers get the standard PBR factors. Anisotropy strength also uses `KHR_materials_anisotropy`.
@@ -341,6 +433,123 @@ For delivery, pass `--require-expect` to native CLI `eval` or `require_expect: t
 - One line-up copy differs: `restyle("back__shot1", coat_roughness=0.03, color=#2a2b2e)` (any `material()` keyword; applied after the shot makes its copies `part__shotN`).
 - Lens and film look on path-traced stills and MP4: `look()` (restrained) or `look("cinema", vignette=0.35, chromatic=0.3, halation=0.5, grain=0.3)` (each 0..1; `look("none")` off); applied to the finished picture; not in studio previews, `--cycles` or `.blend`.
 - `cam("hero", frame="all", angle=(38, 25), fill=0.72, lens=50, dof_fstop=2.8)` · exact placement: `cam("hero", pos=(4,-4,2), target=(0,0,0.5), lens=35)` (`target=` also takes an object: its box center); with no `cam(...)` at all the scene is shot as `cam("main", frame="all")`
+
+### Following, banking, focus and dolly zoom
+
+These calls write ordinary animation keys. Put object motion first, then the travel of the
+camera, then optics. Re-run the block after editing an upstream path. Times include both ends.
+Use the path tracer for depth of field. All of these examples stand alone.
+
+Follow an animated object's world bounds centre (or an empty's origin). The offset is in
+world axes and defaults to the initial camera offset. Lag is a smoothing time in frames.
+Use zero for an exact lock. Roll in degrees can be a number or a pair of endpoints.
+
+```nb
+b = sphere(.1)
+anim(b,0..48,move=(2,0,0))
+cam("c",pos=(0,-1,.3),target=b)
+follow_cam("c",0..48,target=b,lag=2,roll=(-3,3))
+```
+
+Ride a smooth rail through the points. Leave out the target to look ahead along the rail.
+Bank scales the lean into turns (default 12 degrees on rails, 0 on follow cameras).
+Use `bank=0` for a level shot. The default rail speed is uniform along the sampled arc.
+
+```nb
+b = cube(.3)
+cam("c",pos=(-2,-1,1),target=b)
+rail_cam("c",0..48,points=[(-2,-1,1),(0,-2,1),(2,-1,.5)],target=b,bank=15)
+```
+
+Transfer the focal plane between moving subjects or points. A camera without an aperture
+gets f/2.8. Use the same subject twice to keep it in focus. Use `anim_cam` for numeric
+distances or to animate the aperture independently.
+
+```nb
+a = sphere(.1) | move(-.15,0,0)
+b = cube(.2) | move(.15,1,0)
+cam("c",pos=(0,-1,0),target=(0,0,0))
+rack_focus("c",0..36,from=a,to=b,fstop=2)
+```
+
+Scale the camera-to-target distance and focal length together, retaining the apparent
+size at the target plane. Apply this after a follow, rail, orbit or dolly move.
+For an independent zoom over a straight move, use `dolly_cam` and `anim_cam`.
+
+```nb
+b = cube(.3)
+cam("c",pos=(0,-3,1),target=b,lens=70)
+dolly_zoom("c",0..48,factor=.5)
+```
+
+### Groups, dominoes and rolling
+
+`grid(columns,rows,spacing=1,center=(0,0,0))` makes up to 16,384 centred positions for
+`inst` in row order. Use a pair for different X and Y spacing. Stagger accepts a list or a
+quoted prefix ending in `*`. The range is the first leg, with `delay` frames per step
+(default 1) or `spread` frames total. Distance uses the rest pivots in world space and
+assigns equal offsets at equal distances. Random order is repeatable for the same seed.
+Use move, rot and scale as in `anim`. Adjacent legs share their boundary.
+
+```nb
+inst(cube(.08),at=grid(40,25,spacing=.1),prefix="cell")
+stagger("cell_*",0..12,order="distance",origin=(0,0,0),spread=40,move=(0,0,.2))
+```
+
+```nb
+a = cube(.2)
+b = cube(.2) | move(1,0,0)
+stagger([a,b],0..12,delay=3,rot=(0,0,90))
+stagger([a,b],24..36,order="random",seed=7,move=(0,0,1))
+```
+
+Each row of 2–512 rigid tiles falls from one contact to the next. The range covers
+one cascade. Size is thickness along the row, width across it, then height. For a
+straight row the origin is the first leading foot and pitch is the step along +X.
+Pitch must exceed thickness and the diagonal of pitch and thickness must be shorter
+than the tile. Yaw rotates the layout about its origin in degrees.
+
+```nb
+dominoes(32,0..90,size=(.018,.05,.1),pitch=.048,mat="white_ceramic")
+```
+
+For a curve, replace pitch with level control points, a circular arc (radius, degrees)
+or a logarithmic spiral (initial radius, final radius, degrees). The first radial
+point is on +X. Negative degrees go clockwise. A full circle reserves space for the
+last landing. Tiles are evenly spaced by arc length. The first touching edge or
+corner triggers the next tile. Its changing angle limits the previous tile's lean.
+
+```nb
+dominoes(13,0..60,points=[(0,0),(.18,.02),(.39,-.02),(.56,0)])
+```
+
+```nb
+dominoes(36,0..120,arc=(.32,360))
+```
+
+```nb
+dominoes(24,0..92,spiral=(1.2,.40,55),rows=12,delay=.25,mat="anodized_aluminum")
+```
+
+`rows` repeats the path around the origin at equal angles, with `delay` frames
+between starts. One call can place up to 4,096 tiles within two million keys.
+For independent paths give each call a distinct `prefix`. At creation, overlapping
+swept bounds across rows raise an error identifying the pair. This conservative
+test includes the landing even when the rows start at different times. Run it
+before applying further transforms. Rows do not trigger each other.
+
+`roll_path` moves the centre of a sphere or the origin of an empty along a rail and
+accumulates rotation by distance / radius. Use the rolling radius in scene units.
+Points and up (default +Z) are in parent coordinates. Avoid tangents parallel to up.
+`rail_points` samples the same curve for a tube, optionally offset sideways and down
+in the moving frame. For translation alone use `follow_path`.
+
+```nb
+p = [(0,0,.1),(1,.25,.1),(2,0,.1)]
+track = tube(rail_points(p,drop=.11),.01)
+ball = sphere(.1)
+roll_path(ball,0..60,points=p,radius=.1)
+```
 
 ### Animation & Articulated Rigs (FK + IK)
 - `timeline(fps=30, frames=90)`

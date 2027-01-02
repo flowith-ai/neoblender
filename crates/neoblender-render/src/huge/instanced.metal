@@ -20,7 +20,7 @@ struct LampData{
 // The same profile applies to a sampled point and to a BSDF light hit.
 inline float lamp_range(constant LampData &l,float distance){
     float4 m=l.range;
-    if(m.y==0.f)return 1.f;
+    if(m.y==0.f||m.y==-4.f)return 1.f;
     if(m.y<0.f){
         float d2=distance*distance;
         float gain=m.y==-1.f?1.f:m.y==-2.f?distance:d2;
@@ -37,6 +37,9 @@ struct Frame{
     // xyz = camera-visible background, w = filtered mist. The otherwise
     // constant emit.w stores the first camera sample's unfiltered depth.
     float4 skyMist;
+#if NB_EXTRA_PLANES
+    float4 passes[NB_EXTRA_PLANES];
+#endif
 #endif
 };
 #ifdef NB_REPLAY
@@ -240,7 +243,15 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
     // the primary sample pins reflections of window-mapped emitters to
     // the foreground pixel. The lens sample still owns the primary UV.
     if((info.flags&1u)==0u && abs(q.view.z)>1.e-7f){
+#if NB_EQUIDISTANT
+        float2 radial=q.view.xy;
+        float theta=atan2(length(radial),q.view.z);
+        q.window=.5f+.5f*theta*radial/(max(length(radial),1.e-8f)*b.cam[4].z);
+#elif NB_ORTHOGRAPHIC
+        q.window=(q.view.xy-b.cam[4].xy)/(b.cam[4].zw-b.cam[4].xy);
+#else
         q.window=(q.view.xy/q.view.z-b.cam[4].xy)/(b.cam[4].zw-b.cam[4].xy);
+#endif
     }
     if(h.type==intersection_type::curve){
         uint strand=h.primitive_id/(mesh.stride-3u);
@@ -264,6 +275,23 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
 #if NB_ROUND
         q.ng=q.wi;
         q.n=q.local_n=safe_normalize(q.n*sqrt(max(0.f,1.f-q.ribbonHeight*q.ribbonHeight))+ribbonAxis*q.ribbonHeight);
+#if NB_CYLINDERS
+        // Use the actual tube intersection, including the change in
+        // radius along the same cubic segment.
+        float4 deriv=va+t*(2.f*m+3.f*t*u);
+        float slope=deriv.w/max(length(basis*deriv.xyz),1.e-8f);
+        float3 radial=q.p-center;
+        radial-=tangent*dot(radial,tangent);
+        if(dot(radial,radial)>1.e-18f){
+            q.n=q.local_n=safe_normalize(normalize(radial)-slope*tangent);
+            if(dot(q.n,q.wi)<0.f)q.n=q.local_n=-q.n;
+        }
+#endif
+#ifdef NB_PROJECT_CAPTURE
+        // An eye-facing hemisphere rejects illumination from behind
+        // the fiber even when it is above the local strand horizon.
+        q.ng=q.n;
+#endif
 #else
         q.p=center;
 #endif
@@ -271,6 +299,14 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
         float4 root=b.roots[2u*(mesh.channel+strand)];
         q.uv=root.xy;
         q.strandColor=mesh.rootOrVolume?float4(root.xy,0,1):b.roots[2u*(mesh.channel+strand)+1u];
+#ifdef NB_PROJECT_CAPTURE
+        // Zero channelStride identifies a strand. Keep that distinction
+        // for Hair Info, BSDF tangents and bump visibility.
+        if(mesh.rootOrVolume>1u){
+            uint layers=mesh.rootOrVolume&15u;
+            q.channels=b.channels+(mesh.rootOrVolume>>4u)+strand*layers;
+        }
+#endif
         // Hair Info Random uses the two-word Jenkins hash of (ordinal, 0).
         // Subtract four from all lanes to reuse the three-word initializer.
         // Old exports use a nonnegative per-system particle index.
@@ -319,10 +355,14 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
     // Reconstruct compact perspective differentials at the projected hit,
     // including the distance travelled through any transparent camera sheets.
     float2 pixel=(b.cam[4].zw-b.cam[4].xy)/b.cam[10].zw;
+#if NB_ORTHOGRAPHIC
+    q.pixel=.5f*(pixel.x+pixel.y);
+#else
     float3 center=q.view/max(1.e-6f,abs(q.view.z));
     float3 axis=safe_normalize(center);
     q.pixel=.5f*length(q.view)*(distance(axis,safe_normalize(center+float3(pixel.x,0,0)))+
                               distance(axis,safe_normalize(center+float3(0,pixel.y,0))));
+#endif
 #endif
 #if NB_GENERATED_SHIFT
     // Differentiate interpolated rest positions in the *deformed* tangent
@@ -381,6 +421,9 @@ __attribute__((always_inline)) inline device const float4 *medium_eval(
 #if NB_SCATTERING
 struct MediumSpan{
     float3 T,weight;
+#ifdef NB_PROJECT_CAPTURE
+    float3 emitted;
+#endif
     float t,g;
 };
 // Integrate heterogeneous extinction on the same intervals used to sample
@@ -389,7 +432,7 @@ struct MediumSpan{
 // Keep the free-flight sample and its weight in the same inline path.
 // With noinline, identical Junk Shop replays diverged inside the fog on M5 Max.
 __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneBuffers &b,uint id,
-       float3 origin,float3 dir,float dist,float target){
+       float3 origin,float3 dir,float dist,float target,uint flags=2u){
     MediumSpan result={};result.T=1;
     ProjectPlacement place=b.places[id];
     ProjectMesh shell=b.mesh[uint(place.mesh)];
@@ -411,15 +454,42 @@ __attribute__((always_inline)) inline MediumSpan medium_span(thread const SceneB
         NodePoint q={};
         q.p=origin+dir*((float(i)+.5f)*step);
         q.localPosition=inv*(q.p-float3(place.offset));
+#ifdef NB_PROJECT_CAPTURE
+        q.ray.flags=flags;
+        q.wi=-dir;
+#endif
         auto leaf=medium_eval(g,q,regs);
         float3 loss=extinction(leaf,regs);
+#ifdef NB_PROJECT_CAPTURE
+        if((shell.flags&8192u) && flags!=2u){
+            // Integrate the source over this interval in optical depth.
+            // In vacuum the integral tends to the physical segment length.
+            float3 tau=loss*step;
+            float3 length=select((1.f-exp(-tau))/max(loss,1.e-20f),step*(1.f-.5f*tau),tau<.001f);
+            float3 source=regs[uint(leaf[6].w)].xyz*regs[uint(leaf[7].x)].x*regs[uint(leaf[1].x)].x;
+            result.emitted+=exp(-depth)*max(source,0.f)*length;
+        }
+#endif
         float sigma=maxc(loss);
+        float eventMass=1.f;
+#ifdef NB_PROJECT_CAPTURE
+        // The beam is integrated separately. For a single homogeneous
+        // interval, always sample inside it and compensate the conditional
+        // exponential proposal. Infinite targets are transmittance queries.
+        if(n==1u && isfinite(target) && sigma>0.f){
+            float tau=sigma*step;
+            eventMass=tau<.001f ? tau*(1.f-.5f*tau) : 1.f-exp(-tau);
+            float cdf=eventMass*(1.f-exp(-target));
+            target=cdf<.001f ? cdf*(1.f+.5f*cdf) : -log(max(1.e-8f,1.f-cdf));
+        }
+#endif
         if(target<proposal+sigma*step && target>=proposal && sigma>0.f){
             float local=(target-proposal)/sigma;
             result.t=float(i)*step+local;
             float3 color=max(0.f,regs[uint(leaf[1].y)].xyz);
             float3 scatter=uint(leaf[0].x)==11u?float3(0):color*max(0.f,regs[uint(leaf[1].w)].x);
             result.weight=scatter*exp(target-depth-loss*local)/sigma;
+            result.weight*=eventMass;
             result.g=clamp(regs[uint(leaf[2].x)].x,-.999f,.999f);
         }
         depth+=loss*step;
@@ -520,7 +590,7 @@ __attribute__((noinline)) float3 transmit_scene(SceneAS as,thread const SceneBuf
 #endif
         if(hit.type==intersection_type::none)return vis;
         auto mesh=shape(b,hit);
-        if(!mesh.flags||(mesh.flags&4u))return 0.f;
+        if(!(mesh.flags&0xffffu)||(mesh.flags&4u))return 0.f;
         if(!(mesh.flags&8u)){
         NodeRay info={};info.flags=2u;info.transparent=j;
 #ifdef NB_REPLAY
@@ -572,6 +642,28 @@ inline uint lamp_kind(constant LampData &l){
     return uint(l.center.w);
 #endif
 }
+// New project captures pack spot cutoff and blend in the unused point
+// axes. Use the identical angular weight on direct draws and lamp hits.
+inline bool point_lamp(uint kind){
+#ifdef NB_SPOT_CONES
+    return kind==1u || kind==5u;
+#else
+    return kind==1u;
+#endif
+}
+#ifdef NB_SPOT_CONES
+inline float cone_weight(constant LampData &l,float3 dir){
+    float delta=dot(-dir,l.z.xyz)-l.x.x;
+    return l.x.y>0.f?smoothstep(0.f,l.x.y,delta):float(delta>0.f);
+}
+#endif
+inline uint excluded_lights(thread const SceneBuffers &b,uint instance){
+#if NB_LIGHT_LINKS
+    return uint(b.places[instance].mask)>>6u;
+#else
+    return 0u;
+#endif
+}
 inline float light_importance(constant LampData &l,float3 p,uint receiver){
 #if NB_SURFACE_PROPOSAL
     // The low 24 bits encode direction. Preserve the lobe restriction in
@@ -594,7 +686,7 @@ inline float light_importance(constant LampData &l,float3 p,uint receiver){
     float3 d=l.center.xyz-p;
     float r2=dot(d,d);
     if((kind==0u||kind==4u)&&dot(d,l.z.xyz)>0.f)return 0.f;
-    float area=kind==1u?l.x.w*l.x.w:l.x.w*l.y.w;
+    float area=point_lamp(kind)?l.x.w*l.x.w:l.x.w*l.y.w;
 #if NB_LAMP_RANGE && defined(NB_CLAMP_LAMPS)
     // For a decreasing range profile, bound the radiance using the
     // closest point on the rectangle (also bounds an inscribed ellipse).
@@ -606,7 +698,7 @@ inline float light_importance(constant LampData &l,float3 p,uint receiver){
         power*=lamp_range(l,length(closest));
     }
 #endif
-    float factor=kind==1u?.25f:max(.03f,dot(-d,l.z.xyz)*rsqrt(max(r2,1.e-12f)));
+    float factor=point_lamp(kind)?.25f:max(.03f,dot(-d,l.z.xyz)*rsqrt(max(r2,1.e-12f)));
     if(receiver){
         float inv=rsqrt(max(1.e-10f,r2));
         float c=dot(receiver_dir(receiver),d)*inv;
@@ -640,12 +732,17 @@ inline bool reference_lamp(bool shadow, bool spatial, uint mask){
 #endif
     return !spatial && restricted_lamp(mask);
 }
-#if NB_WORLD
+#if NB_WORLD || NB_LAMP_MAP
+// An axial orthographic ray can carry two signed zeros. Fast atan2
+// is undefined at that pole, so choose the prime meridian explicitly.
+inline float world_longitude(float3 d){
+    float x=(d.x==0.f && d.y==0.f)?1.f:d.x;
+    return fract(.5f-atan2(d.y,x)/TAU_F);
+}
 // Rows run north to south. Alpha holds the probability of a tent in
 // (longitude, colatitude) space. Interpolating all four channels together
 // gives the marginal density even where up to four tent draws overlap.
-inline float4 world_bilinear(thread const SceneBuffers &b,float2 uv,float sinTheta){
-    float4 meta=b.cam[11];
+inline float4 sample_world_map(thread const SceneBuffers &b,float4 meta,float2 uv,float sinTheta){
     uint w=uint(meta.y),h=uint(meta.z);
     device const float *px=b.tables+uint(meta.x);
     float2 st=uv-.5f;
@@ -664,10 +761,40 @@ inline float4 world_bilinear(thread const SceneBuffers &b,float2 uv,float sinThe
     return sky;
 }
 
+#endif
+#if NB_LAMP_MAP
+inline float3 lamp_color(thread const SceneBuffers &b,constant LampData &l,float3 toLight){
+    if(l.range.y!=-4.f)return float3(1);
+    // Spot cones reuse l.x. Recover local X from the other two axes.
+    float3 x=safe_normalize(cross(l.z.xyz,l.y.xyz));
+    float3 d=float3(-dot(x,toLight),-dot(l.y.xyz,toLight),dot(l.z.xyz,toLight));
+    float2 uv=float2(world_longitude(d)*128.f,atan2(length(d.xy),d.z)*(64.f/PI_F));
+    return sample_world_map(b,float4(4.f*l.range.x,128,64,0),uv,1.f).xyz;
+}
+#endif
+#if NB_WORLD
+inline float4 world_bilinear(thread const SceneBuffers &b,float2 uv,float sinTheta){
+    return sample_world_map(b,b.cam[11],uv,sinTheta);
+}
+
+#if NB_CAMERA_WORLD
+inline float4 camera_background(thread const SceneBuffers &b,float3 d,float2 window){
+    float4 meta=b.cam[14];
+    meta.x*=4.f;
+    float2 uv;
+    if(meta.w>0.f){
+        uv=clamp(float2(window.x,1.f-window.y)*meta.yz,float2(.5f),meta.yz-.5f);
+    }else{
+        uv=float2(world_longitude(d),atan2(length(d.xy),d.z)/PI_F)*meta.yz;
+    }
+    return sample_world_map(b,meta,uv,1.f);
+}
+#endif
+
 inline float4 world_lookup(thread const SceneBuffers &b,float3 d){
     float4 meta=b.cam[11];
     float sine=length(d.xy);
-    float u=fract(.5f-atan2(d.y,d.x)/TAU_F)*meta.y;
+    float u=world_longitude(d)*meta.y;
     float v=atan2(sine,d.z)*(meta.z/PI_F);
     return world_bilinear(b,float2(u,v),sine);
 }
@@ -717,12 +844,15 @@ inline float4 sample_world(thread const SceneBuffers &b,float2 u,thread float3 &
 #endif
 
 struct SampledLamp{float3 dir,le;float dist,misPdf,total,referencePdf;uint mask;bool shadow;
-#ifdef NB_CLAMP_LAMPS
+#if defined(NB_CLAMP_LAMPS) || NB_MESH_LIGHTS
     float clampWeight,mixedPdf;
 #endif
 };
-#ifdef NB_CLAMP_LAMPS
-#define NB_EMISSION_DRAW (NB_WAVE && !NB_SCATTERING && !NB_OPTICAL_TREE)
+#if defined(NB_CLAMP_LAMPS) || NB_MESH_LIGHTS
+#ifndef NB_MESH_LIGHTS
+#define NB_MESH_LIGHTS 0
+#endif
+#define NB_EMISSION_DRAW ((NB_WAVE || NB_MESH_LIGHTS) && !NB_SCATTERING && !NB_OPTICAL_TREE)
 // Triangle selection is by transformed area in the non-tree distribution.
 // Return the reference density in solid angle, even if the actual point
 // proposal on this triangle uses uniform area instead.
@@ -786,7 +916,8 @@ inline bool draw_emitter(thread const SceneBuffers &b,device const float *cdf,fl
     float weight=regs[uint(leaf[1].x)].x*saturate(regs[uint(leaf[2].w)].x);
     if(!(weight>0.f))return false;
     float strength=weight*regs[uint(leaf[7].x)].x;
-    v.le=max(regs[uint(leaf[1].y)].xyz,0.f)*(strength/pdf);
+    uint color=uint(leaf[0].x==0.f ? leaf[6].w : leaf[1].y);
+    v.le=max(regs[color].xyz,0.f)*(strength/pdf);
     v.shadow=true;
     v.mask=14u;
     if(mesh.flags&1u)v.mixedPdf=density*d2*sqrt(d2*n2)/cosine;
@@ -803,7 +934,16 @@ inline float direct_limit(float limit, thread const SampledLamp &lamp){
     return limit;
 #endif
 }
-#ifdef NB_CLAMP_LAMPS
+#ifdef NB_PROJECT_CAPTURE
+inline float area_grid(constant LampData &l,float3 dir){
+    if(l.weights.w>=0.f)return 1.f;
+    float c=saturate(dot(-dir,l.z.xyz));
+    if(c==0.f)return 0.f;
+    float slope=sqrt(max(0.f,1.f-c*c))/c;
+    return max(0.f,(l.weights.y-slope)*l.weights.z);
+}
+#endif
+#if defined(NB_CLAMP_LAMPS) || defined(NB_TREE_RECTANGLES)
 // Integrate z/r^3 over the rectangle. For a fixed x the marginal
 // antiderivative is asin(h*b1)-asin(h*b0), h=x/hypot(x,z).
 // Invert that difference, then the conditional CDF y/sqrt(x^2+y^2+z^2).
@@ -861,7 +1001,7 @@ inline bool lamp_next(float2 mass,float x,float2 upper,float budget){
     float low=fma(-upper.x,budget,edge);
     return high>=fma(upper.y,budget,-fma(mass.y,x,low));
 }
-__attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBuffers &b,uint count,float3 p,float3 u,bool spatialMis=false,uint receiver=0u,bool surface=true,float skyColumn=-1.f,uint bounce=0u,bool temper=false){
+__attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBuffers &b,uint count,float3 p,float3 u,bool spatialMis=false,uint receiver=0u,bool surface=true,float skyColumn=-1.f,uint bounce=0u,bool temper=false,uint excluded=0u){
     SampledLamp v={};
 #ifdef NB_FIXED_LAMP_COUNT
     count=NB_FIXED_LAMP_COUNT;
@@ -901,7 +1041,8 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
     float f=total*u.x;
     upper.x=world;
     if(world>0.f && (last==count || !lamp_next(mass,u.x,upper,budget))){
-        float2 skyUV=float2(count?f/world:u.x,skyColumn>=0.f?skyColumn:u.y);
+        // The world receives only the remaining fraction after mesh draws.
+        float2 skyUV=float2((count||budget<1.f)?f/world:u.x,skyColumn>=0.f?skyColumn:u.y);
         float4 sky=sample_world(b,skyUV,v.dir);
         v.misPdf=sky.w*(world/total);
         v.le=sky.xyz/max(1.e-20f,v.misPdf);
@@ -925,6 +1066,11 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
         uint flags=uint(l.power.w),limit=flags>>7u;
         if(limit!=0u && bounce>=limit)return v;
 #endif
+#if NB_LIGHT_LINKS
+        // Keep the proposal and the competing BSDF density unchanged.
+        // A blocked choice contributes zero without resampling.
+        if((uint(l.weights.x)&excluded)!=0u)return v;
+#endif
         v.mask=uint(l.power.w)&63u;v.shadow=l.z.w>0.f;
         v.le=l.power.xyz*(total/a);
 #ifdef NB_CLAMP_LAMPS
@@ -938,7 +1084,7 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
         }else{
             float3 delta=l.center.xyz-p;
             float3 x=l.x.xyz,y=l.y.xyz;
-            if(kind==1u){
+            if(point_lamp(kind)){
                 make_frame(safe_normalize(delta),x,y);
                 float2 xy=polar(u.yz)*l.x.w;
                 float distance=length(delta);
@@ -950,7 +1096,23 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
                 float2 xy=kind==4u?polar(u.yz)*.5f:u.yz-.5f;
                 float3 offset=x*(xy.x*l.x.w)+y*(xy.y*l.y.w);
                 float area=l.x.w*l.y.w*(kind==4u?.25f*PI_F:1.f);
-#ifdef NB_CLAMP_LAMPS
+#ifdef NB_PROJECT_CAPTURE
+                // At zero spread only the orthogonal projection contributes.
+                // Its discrete direction has no continuous MIS competitor.
+                if(l.weights.w<0.f && l.weights.y==0.f){
+                    float2 uv=float2(dot(delta,x)/l.x.w,dot(delta,y)/l.y.w);
+                    v.dir=-l.z.xyz;
+                    v.dist=dot(delta,v.dir);
+                    bool inside=kind==4u?dot(uv,uv)<=.25f:all(abs(uv)<=.5f);
+                    v.le*=inside && v.dist>0.f ? 1.f/area : 0.f;
+#if NB_LAMP_RANGE
+                    v.le*=lamp_range(l,v.dist);
+#endif
+                    v.misPdf=INFINITY;
+                    return v;
+                }
+#endif
+#if defined(NB_CLAMP_LAMPS) || defined(NB_TREE_RECTANGLES)
                 float omega=kind==0u?rectangle_solid_angle(l,delta,u.yz,offset):0.f;
                 if(omega>0.f){
                     v.le*=INV_PI_F*(omega/area);
@@ -967,8 +1129,17 @@ __attribute__((always_inline)) inline SampledLamp draw_lamp(thread const SceneBu
                 delta+=offset;
             }
             v.dist=length(delta);v.dir=delta/max(1.e-9f,v.dist);
+#ifdef NB_PROJECT_CAPTURE
+            v.le*=area_grid(l,v.dir);
+#endif
+#ifdef NB_SPOT_CONES
+            if(kind==5u)v.le*=cone_weight(l,v.dir);
+#endif
 #if NB_LAMP_RANGE
             v.le*=lamp_range(l,v.dist);
+#if NB_LAMP_MAP
+            v.le*=lamp_color(b,l,v.dir);
+#endif
 #endif
         }
 #ifdef NB_LAMP_POLICY
@@ -1032,7 +1203,7 @@ inline float3 clipped(float3 value,float threshold){
 }
 inline float3 lamp_hits(thread const SceneBuffers &b,uint count,float total,float3 p,float3 dir,
                          float start,float end,uint mask,float pdf,bool spatialMis,uint receiver,uint depth,
-                         float3 throughput=float3(1.f),float limit=0.f){
+                         float3 throughput=float3(1.f),float limit=0.f,uint excluded=0u){
     float3 radiance=0;
 #ifdef NB_FIXED_LAMP_COUNT
     count=NB_FIXED_LAMP_COUNT;
@@ -1045,6 +1216,9 @@ inline float3 lamp_hits(thread const SceneBuffers &b,uint count,float total,floa
     for(uint i=0;i<count;i++){
         constant LampData &l=b.lights[i];
         if((uint(l.power.w)&mask)==0u)continue;
+#if NB_LIGHT_LINKS
+        if((uint(l.weights.x)&excluded)!=0u)continue;
+#endif
 #ifdef NB_LAMP_POLICY
         // The previous vertex drew the same lamp at bounce depth - 1.
         // A first mirror hit (depth 1) is still direct illumination.
@@ -1061,15 +1235,18 @@ inline float3 lamp_hits(thread const SceneBuffers &b,uint count,float total,floa
             jac=c*c*c;
             scale=PI_F*jac;
         }else{
-            float3 normal=kind==1u?-safe_normalize(center):l.z.xyz;
+            float3 normal=point_lamp(kind)?-safe_normalize(center):l.z.xyz;
             float cosine=dot(normal,-dir);
             if(cosine<=0.f)continue;
             float t=dot(-center,normal)/cosine;
             if(t<=start||t>=end)continue;
             float3 pos=t*dir-center;
-            if(kind==1u){
+            if(point_lamp(kind)){
                 if(dot(pos,pos)>l.x.w*l.x.w||l.x.w<=0.f)continue;
                 area=PI_F*l.x.w*l.x.w;scale=.25f;
+#ifdef NB_SPOT_CONES
+                if(kind==5u)scale*=cone_weight(l,dir);
+#endif
             }else{
                 float2 xy=float2(dot(pos,l.x.xyz)/l.x.w,dot(pos,l.y.xyz)/l.y.w);
                 if(kind==4u?dot(xy,xy)>.25f:any(abs(xy)>.5f))continue;
@@ -1085,8 +1262,16 @@ inline float3 lamp_hits(thread const SceneBuffers &b,uint count,float total,floa
         float omega=kind==0u?rectangle_solid_angle(l,center,float2(-1.f),unused):0.f;
         float other=b.cam[13].y/(float(count)*(omega>0.f?omega:area*jac));
 #else
-        float other=reference_lamp(l.z.w>0.f,spatialMis,uint(l.power.w))?restricted_probability(count)/(area*jac):
-                    light_importance(l,p,receiver)/(total*area*jac);
+        float measure=area*jac;
+#ifdef NB_TREE_RECTANGLES
+        if(kind==0u){
+            float3 unused=0;
+            float omega=rectangle_solid_angle(l,center,float2(-1.f),unused);
+            if(omega>0.f)measure=omega;
+        }
+#endif
+        float other=reference_lamp(l.z.w>0.f,spatialMis,uint(l.power.w))?restricted_probability(count)/measure:
+                    light_importance(l,p,receiver)/(total*measure);
 #endif
 #ifdef NB_CLAMP_LAMPS
         // One surface bounce separates this hit from the direct draw.
@@ -1098,6 +1283,12 @@ inline float3 lamp_hits(thread const SceneBuffers &b,uint count,float total,floa
         // Each intersected lamp writes a separate film contribution.
         // A second emitter must not consume the first one's clamp budget.
         float3 le=l.power.xyz*(scale*INV_PI_F*weight/area);
+#ifdef NB_PROJECT_CAPTURE
+        le*=area_grid(l,dir);
+#endif
+#if NB_LAMP_MAP
+        le*=lamp_color(b,l,dir);
+#endif
         radiance+=clipped(throughput*le,limit);
     }
     return radiance;
@@ -1201,7 +1392,7 @@ __attribute__((noinline)) bool scatter_disk(SceneAS as,thread const SceneBuffers
     tp*=weight*sum;
     return true;
 }
-#ifdef NB_CLAMP_LAMPS
+#if defined(NB_CLAMP_LAMPS) || NB_MESH_LIGHTS
 // The hit carries any portion of the light term not sampled directly.
 inline float3 mesh_hit(thread const SceneBuffers &b, ProjectHit h, ProjectMesh mesh,
                        float3 prior, float3 p, float3 value, float pdf, float limit, bool back){
@@ -1392,7 +1583,7 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
 #endif
     // With independent inverse-CDF draws the camera filter is already
     // in the sampling density. All AOVs and guides use the same prefix.
-#if NB_ADAPTIVE
+#if NB_ADAPTIVE || NB_PROJECT_DENOISE
     constexpr int extent=0;
 #elif NB_FILTER_GAUSS
     constexpr int extent=2;
@@ -1415,6 +1606,8 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
                 uint a=(lane*batch.h+sy)*batch.w+sx;
 #if NB_ADAPTIVE
                 if(camera_class_a(prefix + lane)) halfSum += paths[a].rgb.xyz;
+#endif
+#if NB_ADAPTIVE || NB_PROJECT_DENOISE
                 constexpr float weight=1.f;
 #else
                 float4 w=float4(weights[a]);
@@ -1446,6 +1639,9 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
 #endif
 #if NB_CAMERA_PASSES
                 sum.skyMist+=weight*path.skyMist;
+#if NB_EXTRA_PLANES
+                for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=weight*path.passes[k];
+#endif
                 sum.emit.xyz+=weight*path.emit.xyz;
                 if(!batch.sample && !lane && !x && !y)sum.emit.w=path.emit.w;
 #else
@@ -1500,6 +1696,9 @@ kernel void reconstruct_instanced(constant Batch &batch [[buffer(1)]],
         sum.ao.w=float(batch.spp);
 #if NB_CAMERA_PASSES
         sum.skyMist*=factor;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]*=factor;
+#endif
 #else
         sum.emit.w=float(batch.spp);
 #endif
@@ -1573,6 +1772,9 @@ kernel void resolve_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[b
             sum.ao.xyz+=extra.ao.xyz;
 #if NB_CAMERA_PASSES
             sum.skyMist+=extra.skyMist;
+#if NB_EXTRA_PLANES
+            for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=extra.passes[k];
+#endif
 #endif
         }
         for(uint j=0;j<uint(extra.ao.w);j++){
@@ -1600,6 +1802,9 @@ kernel void fold_samples(device Frame *film [[buffer(0)]], constant uint &pixels
         sum.ao+=extra.ao;
 #if NB_CAMERA_PASSES
         sum.skyMist+=extra.skyMist;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]+=extra.passes[k];
+#endif
 #endif
     }
     film[index]=sum;
@@ -1664,7 +1869,7 @@ kernel void order_paths(constant Batch &batch [[buffer(1)]],device const uint *a
     order[slot]=tid;
 }
 #endif
-#if NB_NODE_QUERIES || defined(NB_LEGACY_WALK)
+#if NB_NODE_QUERIES || defined(NB_LEGACY_WALK) || defined(NB_PROJECT_CAPTURE)
 // Partitions from the same evaluated placement have different BLAS ids.
 // Preserve that identity across material boundaries and reject sibling copies.
 inline bool same_placement(thread const SceneBuffers &b,uint id,uint candidate){
@@ -1672,28 +1877,127 @@ inline bool same_placement(thread const SceneBuffers &b,uint id,uint candidate){
     return candidate==id || (key!=0.f && key==b.places[candidate].objectID);
 }
 #endif
+#ifdef NB_PROJECT_CAPTURE
+// An opaque face can be flush against a second object's opposing face.
+// The usual offset for outgoing rays jumps through that opaque blocker.
+// Probe just the omitted segment, allowing for reconstruction roundoff at
+// the receiver. Shared edges and the receiver's own triangles don't count.
+__attribute__((noinline)) bool contact_shadow(SceneAS as,thread const SceneBuffers &b,
+        ProjectHit source, float3 p, float3 ng, bool back){
+    float3 start=surface_offset(p,ng,ng);
+    float error=4.f*FLT_EPSILON*dot(abs(ng),abs(p));
+    ray segment(start,-ng,0.f,dot(start-p,ng)+error);
+    intersection_params flags;
+    flags.force_opacity(forced_opacity::non_opaque);
+    intersection_query<triangle_data,instancing,curve_data> query;
+    query.reset(segment,as,16u,flags);
+    for(uint i=0;query.next();++i){
+        if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);return false;}
+        if(query.get_candidate_intersection_type()!=intersection_type::triangle)continue;
+        uint2 key=source_ids(b,query.get_candidate_instance_id(),query.get_candidate_primitive_id());
+        if(same_placement(b,source.instance_id,key.x))continue;
+        ProjectPlacement object=b.places[key.x];
+        ProjectMesh mesh=b.mesh[uint(object.mesh)];
+        if(!(mesh.flags&4u))continue;
+        uint k=mesh.base+3u*key.y;
+        float3 origin=b.corners[k].p;
+        float3 normal=cross(float3(b.corners[k+1].p)-origin,float3(b.corners[k+2].p)-origin);
+        float3x3 model=float3x3(float3(object.x),float3(object.y),float3(object.z));
+        if(dot(back?ng:-ng,safe_normalize(covectors(model)*normal))<.999999f)continue;
+        // A zero-separation interface has no unambiguous hit order. Keep
+        // a representative partner per source mesh for the CLI diagnostic.
+        uint owner=uint(b.places[source.instance_id].mesh);
+        atomic_fetch_max_explicit(b.fault+NB_CONTACT_BASE+owner,uint(object.mesh)+1u,memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+#endif
 #ifdef NB_LEGACY_WALK
-// Wrenninge et al., legacy zero-anisotropy fit as in base.metal.
+#ifdef NB_PROJECT_CAPTURE
+// Single-scatter albedo fit from Wrenninge, Villemin & Hery,
+// https://graphics.pixar.com/library/PathTracedSubsurface/.
+// Evaluate the two atan lobes together in Horner form. The width
+// polynomials are in log space. This fit is only defined for g in [0,.9].
+inline float3 walk_albedo(float3 tint,float g){
+    float2 scale=float2(7.21067003f,15.8478295f);
+    scale=scale*g+float2(-23.6264803f,-58.5106009f);
+    scale=scale*g+float2(32.0234874f,82.0659822f);
+    scale=scale*g+float2(-22.8215586f,-55.298401f);
+    scale=scale*g+float2(9.19393289f,17.8896899f);
+    scale=scale*g+float2(-1.79904629f,-2.1513931f);
+    scale=scale*g+float2(-1.28451056f,.360146582f);
+    scale=scale*g+float2(1.82605238f,.49631021f);
+    float2 logWidth=float2(559.009054f,1303.53181f);
+    logWidth=logWidth*g+float2(-1935.41424f,-4763.54468f);
+    logWidth=logWidth*g+float2(2731.71560f,7116.60172f);
+    logWidth=logWidth*g+float2(-2018.09289f,-5576.68529f);
+    logWidth=logWidth*g+float2(841.576017f,2448.88342f);
+    logWidth=logWidth*g+float2(-201.847018f,-594.356773f);
+    logWidth=logWidth*g+float2(31.1491581f,76.7316254f);
+    float2 width=float2(4.98511194f,4.231903f)+float2(.127355959f,.00310603949f)*exp(g*logWidth);
+    float2 power=float2(-12.7181043f,-87.4370474f);
+    power=power*g+float2(38.5402838f,302.857124f);
+    power=power*g+float2(-46.8802914f,-403.613805f);
+    power=power*g+float2(28.8643231f,259.082868f);
+    power=power*g+float2(-8.83963713f,-79.2191709f);
+    power=power*g+float2(1.05258116f,9.18494908f);
+    power=power*g+float2(-.394704063f,-2.51814845f);
+    power=power*g+float2(1.09686102f,2.40602999f);
+    float3 a=scale.x*pow(atan(tint*width.x),float3(power.x));
+    float3 b=scale.y*pow(atan(tint*width.y),float3(power.y));
+    return clamp(mix(a,b,sqrt(sqrt(tint))),0.f,.999999f);
+}
+#endif
+// The direct-project path uses the material's walk profile. Older captures
+// only advertise the legacy, zero-anisotropy variant.
 // Sample free flights from all three channels. A hit contributes escape
 // mass, a volume event contributes scattering density instead.
 __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers &b,ProjectHit source,
         thread float3 &p,thread float3 &ng,thread float3 &normal,thread float3 &tp,
-        float3 wi,float rough,float ior,float3 tint,float3 radius,float3 u,thread uint &seed){
-    float3 x,y;make_frame(normal,x,y);
-    float3 eye=to_local(wi,x,y,normal);
-    if(!(eye.z>0.f))return false;
-    float3 h=to_world(sample_vndf(eye,ggx_alpha(rough*rough),u.x,u.y),x,y,normal);
-    float3 dir=refract(-wi,h,1.f/clamp(ior,1.01f,3.8f));
-    if(dot(dir,ng)>=0.f)return false;
+        float3 wi,float rough,float ior,float3 tint,float3 radius,float3 profile,float3 u,thread uint &seed,
+        thread float4 &exitFrame,thread float3 &exitWi){
+    float3 x,y,dir;
+#ifdef NB_PROJECT_CAPTURE
+    // The skin profile mixes cosine and rough refracted entries equally.
+    normal=ensure_valid_specular_reflection(ng,wi,normal);
+    bool bend=profile.x!=3.f;
+    if(profile.x==3.f){
+        bend=u.x>=.5f;
+        u.x=fract(2.f*u.x);
+        ior=profile.z;
+        rough=1.f;
+    }
+    if(!bend){
+        make_frame(-normal,x,y);
+        dir=to_world(sample_cos_hemisphere(u.x,u.y),x,y,-normal);
+        if(dot(dir,ng)>=0.f)return false;
+    }else
+#endif
+    {
+        make_frame(normal,x,y);
+        float3 eye=to_local(wi,x,y,normal);
+        if(!(eye.z>0.f))return false;
+        float3 h=to_world(sample_vndf(eye,ggx_alpha(rough*rough),u.x,u.y),x,y,normal);
+        dir=refract(-wi,h,1.f/clamp(ior,1.01f,3.8f));
+        if(dot(dir,ng)>=0.f)return false;
+    }
     float3 color=saturate(tint);
     float3 alpha=clamp(mix(1.8260524f*pow(atan(5.112468f*color),float3(1.096861f)),
                             .4963102f*pow(atan(4.235009f*color),float3(2.40603f)),
                             sqrt(sqrt(color))),0.f,.999999f);
+    float3 extinction=(4.f*PI_F)/radius;
+#ifdef NB_PROJECT_CAPTURE
+    float g=node_walk_coefficients(profile,color,radius,alpha,extinction);
+    if(g>0.f && profile.x!=2.f)alpha=walk_albedo(color,g);
+    float guideMix=1.f-max(.5f,pow(abs(g),.125f));
+#else
+    constexpr float guideMix=.5f;
+#endif
     // The entry's closure weight includes color already.
     float3 weight=min(1.f,alpha/.2f)/max(color,1.e-10f);
     alpha=max(.2f,alpha);
-    float3 extinction=(4.f*PI_F)/radius;
-    // Half the steps use a Dwivedi direction and conditional distance.
+    // Mix a Dwivedi direction and conditional distance with the phase draw.
     // Evaluate the joint mixture even if we drew the isotropic component.
     float a=maxc(alpha);
     float L=max(1.00001f,rsqrt(1.f-pow(a,2.44294f-.0215813f*a+.578637f/a)));
@@ -1703,14 +2007,29 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
         bool guide=false;
         float stretch=1.f,relative=1.f;
         if(step){
-            guide=random_f(seed)<.5f;
+            guide=random_f(seed)<guideMix;
             float q=random_f(seed),phi=TAU_F*random_f(seed);
             float z=guide?clamp(L-(L+1.f)*exp(-q*logRatio),-1.f,1.f):2.f*q-1.f;
+            float3 axis=ng;
+#ifdef NB_PROJECT_CAPTURE
+            float3 incoming=dir;
+            if(!guide && abs(g)>.0001f){
+                float h=(1.f-g*g)/(1.f+g*z);
+                z=clamp((1.f+g*g-h*h)/(2.f*g),-1.f,1.f);
+                axis=incoming;
+            }
+#endif
             float ring=sqrt(max(0.f,1.f-z*z));
-            make_frame(ng,x,y);
-            dir=to_world(float3(ring*cos(phi),ring*sin(phi),z),x,y,ng);
-            stretch=1.f-z/L;
+            make_frame(axis,x,y);
+            dir=to_world(float3(ring*cos(phi),ring*sin(phi),z),x,y,axis);
+#ifdef NB_PROJECT_CAPTURE
+            if(!guide && abs(g)>.0001f)z=dot(dir,ng);
+            float h=max(1.e-8f,1.f+g*g-2.f*g*dot(incoming,dir));
+            relative=(2.f*h*sqrt(h))/((1.f-g*g)*(L-z)*logRatio);
+#else
             relative=2.f/((L-z)*logRatio);
+#endif
+            stretch=1.f-z/L;
         }
         float3 mixture=abs(tp*weight)*alpha;
         float total=mixture.x+mixture.y+mixture.z;
@@ -1739,7 +2058,11 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
         if(step){
             float3 guided=exp((-t*stretch)*extinction);
             if(!exit)guided*=stretch*extinction;
+#ifdef NB_PROJECT_CAPTURE
+            pdf=mix(pdf,relative*dot(mixture,guided),guideMix);
+#else
             pdf=.5f*(pdf+relative*dot(mixture,guided));
+#endif
         }
         if(!(pdf>0.f))return false;
         weight*=tr/pdf;
@@ -1755,6 +2078,10 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
             ray outgoing(origin+(2.f*t)*dir,-dir,0.f,2.f*t);
             NodePoint point=project_point(b,hit,outgoing,NodeRay{},float2(0));
             p=point.p;ng=point.ng;normal=point.n;
+#ifdef NB_PROJECT_CAPTURE
+            exitWi=dir;
+            exitFrame=float4(point.n,b.programs[shape(b,hit).program+9u].w<0.f?-1.f:1.f);
+#endif
 #if NB_BUMP_FOOTPRINT
             device const float4 *program=b.programs+shape(b,hit).program;
             float4 regs[NB_PROJECT_REGS];
@@ -1763,6 +2090,9 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
                 if(uint(leaf[0].x)!=0u || leaf[7].z==0.f)continue;
                 float3 bump=regs[uint(leaf[1].z)].xyz;
                 if(!is_zero(bump))normal=safe_normalize(bump);
+#ifdef NB_PROJECT_CAPTURE
+                normal=ensure_valid_specular_reflection(ng,dir,normal);
+#endif
             }
 #endif
             tp*=weight;
@@ -1881,6 +2211,51 @@ inline float2 instance_ao(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
     return visible/float(samples);
 }
 
+// A shader raycast asks for the nearest matching surface, independent
+// of the camera path being shaded. Map partitioned triangles back to
+// their original IDs before local filtering and smooth interpolation.
+inline float3 material_raycast(SceneAS as, thread const SceneBuffers &b, ProjectHit h,
+        thread const NodePoint &q,float3 p,float3 direction,float limit,uint mode){
+    float3 d=node_unit(direction);
+    if(is_zero(d)||!(limit>0.f))return 0.f;
+    float3 start=(mode&8u)?p:surface_offset(q.p,q.ng,d);
+    ray segment(start,d,0.f,limit);
+    intersection_params ip;
+    ip.force_opacity(forced_opacity::non_opaque);
+    intersection_query<triangle_data,instancing,curve_data> it;
+    it.reset(segment,as,63u,ip);
+    float nearest=INFINITY;
+    bool self=false;
+    float3 normal=0.f;
+    for(uint i=0;it.next();++i){
+        if(i>=NB_QUERY_LIMIT){reject_walk(b,NB_BAD_QUERY);return 0.f;}
+        if(it.get_candidate_intersection_type()!=intersection_type::triangle)continue;
+        uint2 key=source_ids(b,it.get_candidate_instance_id(),it.get_candidate_primitive_id());
+        if(!(mode&8u)&&key.x==h.instance_id&&key.y==h.primitive_id)continue;
+        if((mode&4u)&&!same_placement(b,h.instance_id,key.x))continue;
+        float t=it.get_candidate_triangle_distance();
+        if(t>=nearest)continue;
+        nearest=t;
+        if(mode&16u)self=same_placement(b,h.instance_id,key.x);
+        if((mode&3u)==2u){
+            ProjectPlacement inst=b.places[key.x];
+            uint k=b.mesh[uint(inst.mesh)].base+3u*key.y;
+            float2 uv=it.get_candidate_triangle_barycentric_coord();
+            float3 n=float3(b.corners[k].n)*(1.f-uv.x-uv.y)+float3(b.corners[k+1].n)*uv.x+float3(b.corners[k+2].n)*uv.y;
+            float3x3 model=float3x3(float3(inst.x),float3(inst.y),float3(inst.z));
+            normal=safe_normalize(covectors(model)*n);
+        }
+    }
+    if(!isfinite(nearest))return 0.f;
+    if(mode&16u)return self?1.f:0.f;
+    switch(mode&3u){
+        case 0u:return 1.f;
+        case 1u:return nearest;
+        case 2u:return normal;
+        default:return start+nearest*d;
+    }
+}
+
 // Resolve each query as its instruction executes. Reading compacted
 // registers at the end of the graph would use overwritten inputs.
 __attribute__((noinline)) device const float4 *eval_queries(SceneAS as,thread const SceneBuffers &b,ProjectHit h,
@@ -1891,7 +2266,10 @@ __attribute__((noinline)) device const float4 *eval_queries(SceneAS as,thread co
     for(uint i=0;i<uint(g[11].x);i++){
         uint code=uint(op->x),mode=uint(op->y),len=uint(op->z),slot=uint(op->w);
         uint4 ids=uint4(op[1]);
-        if(code==37u){
+        if(code==53u){
+            float3 value=material_raycast(as,b,h,q,regs[ids.x].xyz,regs[ids.y].xyz,regs[ids.z].x,mode);
+            regs[slot]=float4(value,1);
+        }else if(code==37u){
             float radius=regs[ids.x].x;
             float3 normal=node_unit(regs[ids.y].xyz);
             if(is_zero(normal))normal=q.n;
@@ -2046,10 +2424,16 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
     uint mask=1u;
     bool previousSpatialMis=false;
     uint receiver=0u;
+    // Reserved continuation bits 7..22 preserve the last real receiver
+    // through null shader crossings and wavefront reordering.
+    uint excluded=0u;
     Ctx ctx;ctx.tab=tables;
     float3 glow=0,previousP=0;
     float previousTotal=0,previousPdf=0;
     uint medium=0xffffffffu,scatters=0u;
+#ifdef NB_CAMERA_MEDIUM
+    medium=NB_CAMERA_MEDIUM;
+#endif
 #if NB_WAVE && !NB_OPTICAL_TREE
     if(stage){
         Continuation task=prev[tid];
@@ -2059,6 +2443,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         glow=task.glow;previousTotal=task.total;emission=task.emission;stream.group=task.group;
         ao=task.ao;window=task.window;mask=task.mask&63u;first=task.step;
         previousSpatialMis=(task.mask&64u)!=0u;
+#if NB_LIGHT_LINKS
+        excluded=(task.mask>>7u)&65535u;
+#endif
         info.flags=task.flags&255u;receiver=(task.flags>>8u)|(task.mask&0xff000000u);info.transparent=task.transparent;medium=task.medium;info.depth=task.depth;
         scatters=task.scatters;
         rouletteScale=task.rouletteScale;
@@ -2070,12 +2457,12 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         seed=hash_u32(pixel^hash_u32(sid+1u));
         float4 cameraSample=next4(stream,net);
         float2 jitter=cameraSample.xy;
-#if NB_ADAPTIVE
+#if NB_ADAPTIVE || NB_PROJECT_DENOISE
         // Cycles integrate_camera_sample centres the first filter draw even
         // without a Z pass. Keep the lens sample and the rest of the stream.
         if(!sid)jitter=float2(.5f);
 #endif
-#if NB_FOOTPRINT && !NB_ADAPTIVE
+#if NB_FOOTPRINT && !NB_ADAPTIVE && !NB_PROJECT_DENOISE
         device const float4 *cdf=reinterpret_cast<device const float4 *>(filter);
         float4 fx=camera_cell(cdf,jitter.x,cell.x,batch.w);
         float4 fy=camera_cell(cdf,jitter.y,cell.y,batch.h);
@@ -2093,8 +2480,28 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         float2 lens=pupil(cameraSample.zw,cam[9])*cam[2].w;
         lens.x*=cam[9].z;
         float3 delta=cam[2].xyz*lens.x+cam[3].xyz*lens.y;
+#if NB_EQUIDISTANT
+        float theta=length(plane);
+        float3 radial=plane.x*cam[2].xyz+plane.y*cam[3].xyz;
+        float3 axis=cos(theta)*cam[1].xyz+sin(theta)*radial/max(theta,1.e-8f);
+        // Focus on a sphere and place the pupil perpendicular to this ray.
+        delta-=axis*dot(axis,delta);
+        float3 d=normalize(axis-delta/max(.0001f,cam[1].w));
+        if(theta>cam[4].z){
+            tp=0.f;
+            alpha=cam[5].w>0.f?0.f:1.f;
+        }
+#elif NB_ORTHOGRAPHIC
+        float3 d=normalize(cam[1].xyz-delta/max(.0001f,cam[1].w));
+        delta+=plane.x*cam[2].xyz+plane.y*cam[3].xyz;
+#else
         float3 d=normalize(cam[1].xyz+plane.x*cam[2].xyz+plane.y*cam[3].xyz-delta/max(.0001f,cam[1].w));
+#endif
+#if NB_EQUIDISTANT
+        float z=1.f;
+#else
         float z=max(1.e-6f,dot(d,cam[1].xyz));
+#endif
         r=ray(cam[0].xyz+delta,d,cam[0].w/z,cam[3].w/z);
     }
 #if NB_CAMERA_PASSES
@@ -2102,6 +2509,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #if NB_WAVE && !NB_OPTICAL_TREE
     if(stage){
         sum.skyMist=film[filmSlot].skyMist;
+#if NB_EXTRA_PLANES
+        for(uint k=0;k<NB_EXTRA_PLANES;k++)sum.passes[k]=film[filmSlot].passes[k];
+#endif
         sum.emit.w=film[filmSlot].emit.w;
     }else
 #endif
@@ -2137,7 +2547,10 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         tp=state.weight;L=state.radiance;emission=state.emission;ao=state.ao;
         glow=state.glow;previousP=state.previous;window=state.window;
         alpha=state.alpha;min_pdf=state.minPdf;rouletteScale=state.scale;
-        previousTotal=state.total;previousPdf=state.pdf;mask=state.mask;
+        previousTotal=state.total;previousPdf=state.pdf;mask=state.mask&63u;
+#if NB_LIGHT_LINKS
+        excluded=state.mask>>6u;
+#endif
         receiver=state.receiver;medium=state.medium;scatters=state.scatters;
         queued=state.queued;seed=state.seed;first=state.step;layered=bool(state.layered);
         previousSpatialMis=bool(state.spatial);stream=state.stream;info=state.info;sum=state.sum;
@@ -2156,6 +2569,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
     uint priorMask=mask,stalled=0;
     uint step=first;
     for(;step<NB_WALK_LIMIT;++step){
+#if NB_EQUIDISTANT
+        if(!any(tp!=0.f))break;
+#endif
         if(!all(isfinite(r.origin)) || !all(isfinite(r.direction)) ||
            !any(r.direction!=0.f) || !(r.min_distance>=0.f && r.max_distance>=r.min_distance)){
             reject_walk(b,NB_BAD_RAY);return;
@@ -2171,7 +2587,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         if(step==first+2u){
             walk[localPath]=WalkState{float4(r.origin,r.min_distance),float4(r.direction,r.max_distance),
                 tp,L,emission,ao,glow,previousP,window,alpha,min_pdf,rouletteScale,previousTotal,previousPdf,
-                mask,receiver,medium,scatters,queued,seed,step,uint(layered),uint(previousSpatialMis),stream,info,sum};
+                mask|(excluded<<6u),receiver,medium,scatters,queued,seed,step,uint(layered),uint(previousSpatialMis),stream,info,sum};
             atomic_store_explicit(more,1u,memory_order_relaxed);
             return;
         }
@@ -2182,7 +2598,21 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         // must never spawn a new scattering event beyond the bounce budget.
         bool terminal=info.depth.x>uint(cam[6].x)||any(info.depth.yzw>uint3(cam[6].yzw))||
                       (info.transparent>0u&&info.transparent>=uint(cam[7].x));
+#ifdef NB_RADIANT_MEDIA
+        // After the last allowed collision a phase draw can still collect
+        // emission along the ray, through null boundaries, and at its end.
+        terminal |= scatters>uint(cam[7].y);
+#endif
         bool camera=mask==1u;
+#if NB_FAST_GI
+        // Transmission and the first glossy bounce do not consume
+        // the diffuse approximation budget. Null boundaries still pass.
+        bool shortRay=info.depth.x>=uint(cam[15].x)+info.depth.w+uint(info.depth.z>0u);
+        if(shortRay){
+            terminal=true;
+            r.max_distance=cam[15].y;
+        }
+#endif
         // A hit after a BSDF draw belongs to the previous lighting event.
         // The first such hit is still direct light. A newly sampled lamp at
         // this vertex instead uses the current bounce, including in queues.
@@ -2250,12 +2680,15 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             packed_float3(tp),min_pdf,packed_float3(L),alpha,packed_float3(previousP),previousPdf,
             packed_float3(glow),previousTotal,packed_float3(emission),stream.group,packed_float3(ao),
             rouletteScale,
-            window,mask|(uint(previousSpatialMis)<<6u)|(receiver&0xff000000u),step,info.flags|(receiver<<8u),ushort(info.transparent),ushort(scatters),medium,h.instance_id,info.depth,h.primitive_id,h.distance,h.type==intersection_type::curve?float2(h.curve_parameter,0):h.triangle_barycentric_coord};
+            window,mask|(uint(previousSpatialMis)<<6u)|(excluded<<7u)|(receiver&0xff000000u),step,info.flags|(receiver<<8u),ushort(info.transparent),ushort(scatters),medium,h.instance_id,info.depth,h.primitive_id,h.distance,h.type==intersection_type::curve?float2(h.curve_parameter,0):h.triangle_barycentric_coord};
         uint rank=atomic_fetch_add_explicit(active+16u+(stage+1u)*64u+bin,1u,memory_order_relaxed);
         rank_and_bin[dest]=(rank<<6u)|bin;
 #if NB_CAMERA_PASSES
         if(!stage){
             film[filmSlot].skyMist=sum.skyMist;
+#if NB_EXTRA_PLANES
+            for(uint k=0;k<NB_EXTRA_PLANES;k++)film[filmSlot].passes[k]=sum.passes[k];
+#endif
             film[filmSlot].emit.w=sum.emit.w;
         }
 #endif
@@ -2265,17 +2698,27 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         if(!camera&&previousTotal>0.f){
             float offset=max(0.f,dot(r.origin-previousP,r.direction));
             float end=h.type==intersection_type::none?INFINITY:offset+h.distance;
+#if NB_FAST_GI
+            if(shortRay)end=min(end,offset+cam[15].y);
+#endif
             L+=lamp_hits(b,batch.lights,previousTotal,previousP,r.direction,offset,end,mask,
-                         previousPdf,previousSpatialMis,receiver,info.depth.x,tp,hitLimit);
+                         previousPdf,previousSpatialMis,receiver,info.depth.x,tp,hitLimit,excluded);
         }
         if(h.type==intersection_type::none){
 #if NB_WORLD
+#if NB_CAMERA_WORLD
+            float4 sky=camera?camera_background(b,r.direction,window):world_lookup(b,r.direction);
+#else
             float4 sky=world_lookup(b,r.direction);
+#endif
             float mis=previousTotal>0.f && previousPdf>0.f?
                 pair_balance(previousPdf,sky.w*cam[11].w/previousTotal):1.f;
             float3 background=tp*sky.xyz*mis;
 #else
             float3 background=tp*cam[5].xyz;
+#endif
+#if NB_FAST_GI
+            if(shortRay)background*=cam[15].z;
 #endif
 #if NB_CAMERA_PASSES
             if(camera)sum.skyMist.xyz+=background;
@@ -2289,7 +2732,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 features[guideIndex]=current;
             }
 #endif
-            if(cam[5].w>0.f&&camera)alpha=1.f-avg3(tp);
+            if(cam[5].w>0.f&&camera)alpha-=avg3(tp);
             else L+=clipped(background,hitLimit);
             break;
         }
@@ -2301,7 +2744,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #endif
         if(any(glow!=0.f))L+=clipped(tp*glow*h.distance,hitLimit);
         // The material can still transmit, bound a volume or emit.
-        if(terminal && !(mesh.flags & (1u|2u|64u)))break;
+        if(terminal && medium==0xffffffffu && !(mesh.flags & (1u|2u|64u)))break;
         auto q=project_point(b,h,r,info,window);
         q.allowCaustics=mask==2u?cam[8].zw:float2(1);
 #if NB_SCATTERING
@@ -2309,11 +2752,23 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             // As for surfaces, the limit counts indirect bounces. The last
             // allowed segment can still receive directly sampled lighting.
             uint volume_limit=uint(cam[7].y);
+#ifdef NB_PROJECT_CAPTURE
+            // A separate dimension keeps the free flight independent of
+            // the lamp draw and of any intervening transparent boundaries.
+            Sampler flight=stream;
+            flight.pixel_seed^=0x46b1ea35u;
+            flight.group=step;
+            float target=!terminal&&scatters<=volume_limit?-log(max(1.e-8f,1.f-next1(flight))):INFINITY;
+#else
             float target=!terminal&&scatters<=volume_limit?-log(max(1.e-8f,1.f-random_f(seed))):INFINITY;
-            auto span=medium_span(b,medium,r.origin,r.direction,h.distance,target);
+#endif
+            auto span=medium_span(b,medium,r.origin,r.direction,h.distance,target,info.flags);
+#ifdef NB_PROJECT_CAPTURE
+            L+=clipped(tp*span.emitted,hitLimit);
+#endif
             if(maxc(span.weight)>0.f){
                 float3 p=r.origin+span.t*r.direction;
-                SampledLamp lamp=draw_lamp(b,batch.lights,p,next4(stream,net).xyz,false,0u,false,-1.f,info.depth.x);
+                SampledLamp lamp=draw_lamp(b,batch.lights,p,next4(stream,net).xyz,false,0u,false,-1.f,info.depth.x,false,excluded_lights(b,medium));
                 if((lamp.mask&32u)&&maxc(lamp.le)>0.f){
                     float g=span.g;
                     float den=max(1.e-7f,1.f+g*g-2.f*g*dot(r.direction,lamp.dir));
@@ -2322,11 +2777,37 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                     float3 vis=lamp.shadow?transmit_scene(as,b,shadow,window,medium,info.transparent):float3(1);
                     L+=clipped(tp*span.weight*lamp.le*vis*phase,direct_limit(limit,lamp));
                 }
+#if defined(NB_PROJECT_CAPTURE) && !defined(NB_RADIANT_MEDIA)
+                // The last volume collision still receives direct sky
+                // light. On earlier bounces the continuation samples it.
+                if(scatters>=volume_limit){
+                    float pdf;
+                    uint phaseSeed=hash_u32(seed^0x381d4acbu^step);
+                    float2 sphere=pair_sample(phaseSeed);
+                    float3 dir=sample_hg(r.direction,span.g,sphere.x,sphere.y,pdf);
+#if NB_WORLD
+                    float3 le=world_lookup(b,dir).xyz;
+#else
+                    float3 le=cam[5].xyz;
+#endif
+                    if(maxc(le)>0.f){
+                        float3 vis=transmit_scene(as,b,ray(p,dir,0.f,INFINITY),window,medium,info.transparent);
+                        L+=clipped(tp*span.weight*le*vis,limit);
+                    }
+                }
+#endif
                 // The sampled collision also receives indirect illumination.
                 // Choose one continuation without dropping the uncollided beam.
                 // The direct estimate above covers analytic lamps entirely.
                 float w=avg3(span.weight);
-                float prob=scatters<volume_limit?clamp(w/(w+avg3(span.T)),.05f,.95f):0.f;
+#ifdef NB_RADIANT_MEDIA
+                // In a luminous medium, even the direct-only draw must
+                // integrate the source between this point and the exit.
+                bool indirect=scatters<=volume_limit;
+#else
+                bool indirect=scatters<volume_limit;
+#endif
+                float prob=indirect?clamp(w/(w+avg3(span.T)),.05f,.95f):0.f;
                 if(prob>0.f && random_f(seed)<prob){
                     // HG is both phase and sampling PDF. Only the branch
                     // probability remains in the continuation throughput.
@@ -2356,7 +2837,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             leaf=node_eval(g,q,regs);
         if(mesh.flags&2u){
             float3 add=regs[uint(leaf[6].w)].xyz*regs[uint(leaf[7].x)].x;
-            glow=max(0.f,glow+(q.back?-add:add));
+            if(!(mesh.flags&8192u))glow=max(0.f,glow+(q.back?-add:add));
             // A varying medium may have zero density exactly at the boundary.
             // Only a proven null domain can be skipped until the next surface.
             if(!(mesh.flags&8u)){
@@ -2376,11 +2857,23 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             float4 interior[NB_PROJECT_REGS];
             device const float4 *inner=medium_eval(programs+mesh.rootOrVolume,q,interior);
             float3 add=interior[uint(inner[6].w)].xyz*interior[uint(inner[7].x)].x;
-            acrossGlow=max(0.f,glow+(q.back?-add:add));
+            if(!(mesh.flags&8192u))acrossGlow=max(0.f,glow+(q.back?-add:add));
         }
 #endif
         float4 tr=0.f;
         if(mesh.flags&1u)tr=transparency(g,leaf,regs);
+#ifdef NB_HOLDOUT
+        // A Holdout closure punches through the film, even in front of
+        // an opaque world. Null transmission still reaches later layers.
+        if(camera){
+            float holdout=0.f;
+            for(uint j=0;j<uint(g[11].y);++j){
+                device const float4 *l=leaf+8*j;
+                if(uint(l[0].x)==10u)holdout+=regs[uint(l[1].x)].x;
+            }
+            alpha-=avg3(tp)*saturate(holdout);
+        }
+#endif
 #ifdef NB_CAMERA_DEPTH
         // As in film_write_data_passes(), a surface writes its depth first.
         // Below the cutoff this write is provisional. Only an actual camera
@@ -2396,7 +2889,18 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             float3 delta=p-cam[0].xyz;
             float mist=saturate((length(delta)-cam[12].x)*cam[12].y);
             mist=cam[12].z==2.f?mist*mist:cam[12].z==.5f?sqrt(mist):mist;
-            sum.skyMist.w-=avg3(tp*saturate(1.f-tr.xyz))*(1.f-mist);
+            float opacity=avg3(tp*saturate(1.f-tr.xyz));
+            sum.skyMist.w-=opacity*(1.f-mist);
+#if NB_MATTES
+            // Resolve the compositor's actual ID selections before filtering.
+            // Coverage follows null transmission through overlapping surfaces.
+            for(uint m=0;m<NB_MATTES;m++){
+                if(mesh.flags&(1u<<(16u+m)))sum.passes[m/4][m%4]+=opacity;
+            }
+#endif
+#if NB_NORMAL_PASS
+            sum.passes[NB_EXTRA_PLANES-1].xyz+=opacity*n;
+#endif
             if(!sid && sum.emit.w==1.e10f)sum.emit.w=dot(delta,cam[1].xyz);
         }
 #endif
@@ -2406,6 +2910,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         Aov guides={};float4 scatter=0;
         float blur=!NB_REF&&cam[7].z>0.f?.5f*sqrt(max(0.f,1.f-min_pdf/cam[7].z)):0.f;
         uint caustics=uint(q.allowCaustics.x>0.f)|(uint(q.allowCaustics.y>0.f)<<1u);
+#ifdef NB_MIXED_PROFILES
+        q.profileDraw=to_unit(hash_u32(seed^0x8ed7d3a1u^step));
+#endif
         Closure cl=node_surface(caustics,ctx,q,g,leaf,regs,wi,blur,wantGuides && (camera || NB_PATH_FEATURES),scatter_lobe,guides,base,rough,ior,n,scatter,profile,info);
 #if NB_PATH_FEATURES
         // Weight the current hit independently of whether we follow another
@@ -2471,11 +2978,15 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             }
 #endif
         }
-#ifdef NB_CLAMP_LAMPS
+#if defined(NB_CLAMP_LAMPS) || NB_MESH_LIGHTS
         if(!camera)L+=mesh_hit(b,h,mesh,previousP,p,tp*cl.emission,previousPdf,hitLimit,q.back);
         else
 #endif
         L+=clipped(tp*cl.emission,hitLimit);
+#ifdef NB_PROJECT_CAPTURE
+        float nullProbability=0.f;
+        bool passThrough=false;
+#endif
         if(mesh.flags&1u){
             // Compete with the BSDFs actually built at this hit. Graph
             // mix factors overcount dark lobes and include discarded ones.
@@ -2483,7 +2994,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             // Advance the regular stream even when replacing the camera
             // draw. Each null layer gets its own progressive dimension.
             float decision=random_f(seed);
-#if NB_ADAPTIVE
+#if NB_ADAPTIVE || defined(NB_PROJECT_CAPTURE)
             // Camera transparency is independent of volume scattering.
             if(camera){
                 Sampler pass=stream;
@@ -2491,6 +3002,15 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 pass.group=info.transparent;
                 decision=next1(pass);
             }
+#endif
+#ifdef NB_PROJECT_CAPTURE
+            // A dim, low-alpha surface is almost never selected. Evaluate
+            // its direct light on every camera sample, before choosing a
+            // continuation. Keep the branch probability in both MIS PDFs.
+            if(camera && !terminal && cl.sw_sum>0.f && scatter.w==0.f && prob>0.f && prob<1.f){
+                nullProbability=prob;
+                passThrough=decision<prob;
+            }else
 #endif
             if(decision<prob){
                 if(++info.transparent>uint(cam[7].x))break;
@@ -2502,10 +3022,18 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 medium=across;glow=acrossGlow;
                 r=ray(surface_offset(p,ng,r.direction),r.direction,0.f,INFINITY);
                 continue;
-            }
-            tp/=max(1.e-8f,1.f-prob);
+            }else tp/=max(1.e-8f,1.f-prob);
         }
         if(terminal||cl.sw_sum<=0.f)break;
+#ifdef NB_PROJECT_CAPTURE
+        // Only a purely reflective receiver has its entire hemisphere
+        // on the side tested by contact_shadow. Keep glass and SSS paths.
+        if(camera && h.type==intersection_type::triangle && (mesh.flags&4u) && scatter.w==0.f){
+            bool reflective=true;
+            for(uint j=0;j<cl.n;j++)reflective&=cl.lobes[j].kind<K_GLASS;
+            if(reflective && contact_shadow(as,b,h,p,ng,q.back))break;
+        }
+#endif
         // A BSDF hit on an emitter precedes termination. For a continuation
         // through another surface, the first roulette check is at bounce two.
         // Compensate the surviving path before next-event estimation, so its
@@ -2543,6 +3071,9 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
         // sample. CDF strata assume a common receiver across the pixel.
         if(NB_SURFACE_PROPOSAL && camera && !mesh.stride && (cl.n>1u || scatter.w>0.f))layered=true;
         float surface_prob=1.f;
+#ifdef NB_PROJECT_CAPTURE
+        surface_prob-=nullProbability;
+#endif
         SampledLamp lamp={};
         bool receiverHit=true;
         bool lit_entry=false;
@@ -2550,8 +3081,19 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #ifdef NB_LEGACY_WALK
         // One Principled surface supplies all walk parameters. An unrelated
         // final closure in a mixed graph must never supply the IOR.
-        bool walk=profile.x==1.f && profile.y==0.f && all(scatter.xyz>=1.e-8f) &&
-                  !mesh.stride && g[11].y==1.f && leaf[0].x==0.f;
+#ifdef NB_PROJECT_CAPTURE
+        bool useWalk=profile.x>=1.f && profile.x<=3.f;
+#else
+        bool useWalk=profile.x==1.f && profile.y==0.f;
+#endif
+        bool walk=useWalk && all(scatter.xyz>=1.e-8f) && !mesh.stride;
+#ifdef NB_MIXED_PROFILES
+        // node_surface selects the profile and retains the matching
+        // surface frame even when another Principled leaf follows it.
+        walk=walk && (g[11].y>1.f || leaf[0].x==0.f);
+#else
+        walk=walk && g[11].y==1.f && leaf[0].x==0.f;
+#endif
 #else
         constexpr bool walk=false;
 #endif
@@ -2574,7 +3116,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 // A sole remaining lobe has one visibility class.
                 entrySpatialMis=info.depth.x==0u && cl.n==2 && amount==1.f;
 #endif
-                SampledLamp light=draw_lamp(b,batch.lights,p,next4(stream,net).xyz,entrySpatialMis,receiver,true,-1.f,info.depth.x);
+                SampledLamp light=draw_lamp(b,batch.lights,p,next4(stream,net).xyz,entrySpatialMis,receiver,true,-1.f,info.depth.x,false,excluded_lights(b,h.instance_id));
                 lamp.total=light.total;
                 if(maxc(light.le)>0.f){
                     float4 eval=visible_bsdf(cl,wi,light.dir,light.mask);
@@ -2585,9 +3127,11 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             float4 sample_disk=next4(stream,net);
             if(sample_disk.w<prob){
 #ifdef NB_LEGACY_WALK
+                float4 exitFrame=0.f;
+                float3 exitWi=0.f;
                 if(walk){
                     tp*=l.weight*(amount/max(1.e-7f,prob));
-                    if(!walk_legacy(as,b,h,p,ng,n,tp,wi,rough,ior,l.tint,scatter.xyz,sample_disk.xyz,seed)){tp=0.f;break;}
+                    if(!walk_legacy(as,b,h,p,ng,n,tp,wi,rough,ior,l.tint,scatter.xyz,profile,sample_disk.xyz,seed,exitFrame,exitWi)){tp=0.f;break;}
                 }else
 #endif
                 {
@@ -2601,7 +3145,12 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 }
                 receiverHit=false;
                 cl.n=1;cl.sw_sum=1.f;cl.ng=ng;wi=ng;
-                cl.smooth_ref=float4(0); // New normal after a subsurface exit.
+                cl.smooth_ref=float4(0);
+#if defined(NB_LEGACY_WALK) && defined(NB_PROJECT_CAPTURE)
+                // Bump visibility is relative to the smooth normal at the
+                // exit. The reversed last segment supplies its incident ray.
+                if(walk){cl.smooth_ref=exitFrame;wi=exitWi;}
+#endif
                 cl.lobes[0]=Lobe{K_DIFFUSE,1.f,0.f,1.f,n,float3(1),float3(1)};
             }else{
                 surface_prob=1.f-prob;lit_entry=true;
@@ -2675,12 +3224,16 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 }
             }
 #endif
-            lamp=draw_lamp(b,batch.lights,p,lu.xyz,previousSpatialMis,receiver,true,skyColumn,info.depth.x,temper);
+            lamp=draw_lamp(b,batch.lights,p,lu.xyz,previousSpatialMis,receiver,true,skyColumn,info.depth.x,temper,excluded_lights(b,h.instance_id));
         }
         if(maxc(lamp.le)>0.f){
             float4 eval=visible_bsdf(cl,wi,lamp.dir,lamp.mask);
             float3 bsdf=eval.xyz;
+#ifdef NB_PROJECT_CAPTURE
+            float w=direct_weight(lamp,eval.w*surface_prob);
+#else
             float w=direct_weight(lamp,eval.w);
+#endif
 #if NB_DEFER
             float2 weights=float2(1.f,0.f);
 #if NB_PAIR_VISIBILITY
@@ -2717,6 +3270,22 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
 #endif
             }
         }
+#ifdef NB_PROJECT_CAPTURE
+        if(nullProbability>0.f){
+            if(passThrough){
+                if(++info.transparent>uint(cam[7].x))break;
+#ifdef NB_CAMERA_DEPTH
+                if(provisionalDepth)sum.emit.w=1.e10f;
+#endif
+                tp*=tr.xyz/nullProbability;
+                medium=across;glow=acrossGlow;
+                r=ray(surface_offset(p,ng,r.direction),r.direction,0.f,INFINITY);
+                continue;
+            }
+            tp/=surface_prob;
+        }
+#endif
+        excluded=excluded_lights(b,h.instance_id);
 #if NB_SURFACE_PROPOSAL
         // On a smooth mirror/refraction mixture, looking up unoccluded
         // radiance in the deterministic mirror direction is cheap. Use
@@ -2727,7 +3296,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                 Lobe mirror=cl.lobes[j];
                 if(mirror.kind!=K_METAL || cl.lobes[1u-j].kind!=K_GLASS)continue;
                 float3 reflected=reflect(-wi,mirror.n);
-                float3 incident=lamp_hits(b,batch.lights,1.f,p,reflected,0.f,INFINITY,4u,0.f,false,0u,info.depth.x+1u);
+                float3 incident=lamp_hits(b,batch.lights,1.f,p,reflected,0.f,INFINITY,4u,0.f,false,0u,info.depth.x+1u,float3(1),0.f,excluded);
                 float extra=mirror.sw*min(16.f,maxc(incident));
                 cl.sw_sum+=extra;
                 cl.lobes[j].sw+=extra;
@@ -2779,7 +3348,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             tp/=chance;
             rouletteScale/=chance;
         }
-#elif NB_WAVE && NB_SCATTERING
+#elif NB_WAVE && NB_SCATTERING && !defined(NB_PROJECT_CAPTURE)
         // A direct-only medium has no indirect scattering continuation
         // to compete with this surface branch. Preserve the project clamps
         // on surviving paths, including after a change of medium.

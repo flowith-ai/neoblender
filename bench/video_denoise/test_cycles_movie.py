@@ -58,6 +58,18 @@ class MovieTimer(unittest.TestCase):
                 with patch('subprocess.check_output', side_effect=[reply]):
                     self.assertFalse(monitor.check('37', log))
 
+    def test_idle_bridge_requires_matching_managed_socket_and_identity(self):
+        from idle_bridge import IdleBridge
+        worker_id = 'abcd1234abcd1234'
+        sock = f'/private/tmp/nbb-501/{worker_id}.sock'
+        command = ('0:00.10 0.0 S /Blender --background --factory-startup --python '
+                   f'/repo/neoblender_bridge/worker.py -- --socket {sock} --worker-id ')
+        files = 'p37\nf4\nn' + sock + '\n'
+        with TemporaryDirectory(dir='.') as tmp:
+            for identity in (worker_id, '0' * 16):
+                with patch('subprocess.check_output', side_effect=[command + identity, files]):
+                    self.assertEqual(IdleBridge().check('37', Path(tmp) / 'seen'), identity == worker_id)
+
     def test_one_shared_queue_entry_per_batch_including_exception(self):
         with TemporaryDirectory(dir='.') as d, patch.object(bounded, 'queue') as shared:
             with self.assertRaisesRegex(RuntimeError, 'stop'):

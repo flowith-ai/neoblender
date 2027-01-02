@@ -7,6 +7,7 @@ import numpy as np
 from height_fields import (
     Product,
     finish,
+    finish_capture,
     image_bytes,
     linked,
     pack,
@@ -322,6 +323,20 @@ class HeightFields(unittest.TestCase):
             # Use the same packed-channel arithmetic as Metal.
             out = (256 * rgba[:, :, ::2] + rgba[:, :, 1::2]) / 257
             np.testing.assert_allclose(out, np.stack([a, b], axis=2), atol=1 / 65535)
+
+    def test_snapshot_atlas_respects_origin_count_and_native_tiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            atlas = Image.new("RGB", (768, 768), (0, 0, 255))
+            atlas.paste((255, 0, 0), (0, 384, 384, 768))
+            atlas.save(folder / "tiles0.tga")
+            (folder / "scene.json").write_text('{"materials":{"m":{"native_tiles":[1]}}}')
+            np.save(folder / "native1.npy", np.array([[[0, 255, 0]]], dtype=np.uint8))
+            finish_capture(folder, 2, 3)
+            for i, pixel in enumerate([(255, 0, 0), (0, 255, 0), (0, 0, 255)]):
+                with Image.open(folder / f"map{i}.png") as im:
+                    self.assertEqual(im.getpixel((0, 0)), pixel)
+            self.assertFalse((folder / "map3.png").exists())
 
     def test_invalid(self):
         a = np.ones((2, 2))

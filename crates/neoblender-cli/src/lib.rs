@@ -14,6 +14,7 @@
 //! - `neoblender daemon <start|stop|status>`: keep a warm render process that `eval` / `render` reuse.
 
 mod agx;
+mod blend_render;
 mod bpy;
 mod check;
 mod compare;
@@ -24,8 +25,11 @@ pub mod fetch;
 mod http;
 mod live;
 mod mcp;
+#[cfg(target_os = "macos")]
+mod metal_exit;
 #[cfg(feature = "portable-math")]
 mod portable_math;
+mod preview;
 mod readback;
 mod relight;
 mod requests;
@@ -146,10 +150,20 @@ fn startup_crash_details(e: &str) -> Option<serde_json::Value> {
     }))
 }
 fn error_info(e: &str) -> (&'static str, &'static str) {
-    if e.starts_with("EXPECT:") || e.starts_with("EXPECT FAIL[") {
+    if e.starts_with(".blend render:") {
+        (
+            "BLEND_RENDER",
+            "Use a new PNG path and an enabled view layer. Check the named object or node in Blender 5.3 and review docs/blend-render.md.",
+        )
+    } else if e.starts_with("EXPECT:") || e.starts_with("EXPECT FAIL[") {
         (
             "EXPECT",
             "Declare expect(...) checks and fix failing measurements before exporting. No outputs were written.",
+        )
+    } else if e.starts_with("macOS reset the GPU during ") {
+        (
+            "GPU_RESET",
+            "An automatic retry already failed. Run the render again with the same inputs to reuse any verified movie frames.",
         )
     } else if e.starts_with("path conflict:") {
         (
@@ -238,11 +252,18 @@ pub fn main() {
     if let Some(code) = daemon::forward(&args) {
         std::process::exit(code);
     }
+    #[cfg(target_os = "macos")]
+    if let Err(e) = metal_exit::install() {
+        eprintln!("nb: cannot install Metal shutdown handler: {e}");
+        std::process::exit(1);
+    }
     let code = if single_output(&args) {
         neoblender_render::bvh::with_single_output(|| run_main(args))
     } else {
         run_main(args)
     };
+    #[cfg(target_os = "macos")]
+    metal_exit::shutdown();
     if code != 0 {
         std::process::exit(code);
     }
@@ -257,6 +278,7 @@ pub(crate) fn run_main(mut args: Vec<String>) -> i32 {
         command.as_str(),
         "eval"
             | "render"
+            | "preview"
             | "relight"
             | "bpy"
             | "three"
@@ -307,6 +329,7 @@ fn run(args: &[String]) -> Result<(), String> {
         args[1].as_str(),
         "eval"
             | "render"
+            | "preview"
             | "relight"
             | "bpy"
             | "three"
@@ -329,10 +352,14 @@ fn run(args: &[String]) -> Result<(), String> {
         "eval" => cmd_eval_scene(&args[2..], None, None),
         "bpy" => bpy::run(&args[2..]),
         "three" => three::run(&args[2..]),
+        "preview" => preview::run(&args[2..]),
         "render" => {
             let path = args
                 .get(2)
-                .ok_or("usage: neoblender render scene.json [eval options]")?;
+                .ok_or("usage: neoblender render scene.json [eval options] or render file.blend --out image.png")?;
+            if blend_render::is_blend(path) {
+                return blend_render::run(Path::new(path), &args[3..]).map_err(|e| format!(".blend render: {e}"));
+            }
             let input = std::fs::read(path).map_err(|e| e.to_string())?;
             three::render(input, path, &args[3..])
         }
@@ -449,6 +476,7 @@ fn eval_argument_error(flag: &str) -> String {
             [
                 "--lint",
                 "--no-denoise",
+                "--optix-quality",
                 "--transparent",
                 "--mp4-pathtrace",
                 "--no-temporal",
@@ -488,7 +516,7 @@ fn export_native<'a>(
 
 fn blend_details(st: &neoblender_bridge::CompileStats) -> serde_json::Value {
     serde_json::json!({"objects":st.objects,"materials":st.materials,"rigs":st.rigs,"actions":st.actions,
-        "ms":st.compile_ms, "editable_booleans":st.editable_booleans,"boolean_fallbacks":st.boolean_fallbacks})
+        "ms":st.compile_ms, "warnings":st.warnings, "editable_booleans":st.editable_booleans,"boolean_fallbacks":st.boolean_fallbacks})
 }
 
 // Resolve offsets before sampling any poses. Keep the scene's timeline
@@ -648,8 +676,64 @@ fn video_details(st: &AnimRenderStats, width: u32, height: u32, mode: VideoMode,
     })
 }
 
+/// A clean geometry readback does not imply a viewer can reproduce the shot.
+fn glb_notes(scene: &neoblender_ir::Scene, output: &neoblender_bridge::BlenderOutput) -> Vec<&'static str> {
+    use neoblender_ir::{AnimChannel, LightKind, ProceduralTex};
+    let mut notes = Vec::new();
+    let env = &scene.environment;
+    if !scene.cameras.is_empty()
+        || *env != neoblender_ir::Environment::default()
+        || output.view.is_some()
+        || output.exposure.is_some()
+    {
+        notes.push(
+            "GLB omits world lighting, camera background, fog and display grading. Configure the viewer separately.",
+        );
+    }
+    if output.shutter.is_some_and(|v| v > 1e-4) || output.motion_steps.is_some() {
+        notes.push("GLB has no native shutter or motion sampling settings.");
+    }
+    if scene
+        .cameras
+        .iter()
+        .any(|c| c.dof_fstop.is_some() || c.dof_focus_dist.is_some())
+        || scene
+            .animations
+            .iter()
+            .any(|t| matches!(t.channel, AnimChannel::CameraFocus | AnimChannel::CameraFstop))
+    {
+        notes.push("Focus distance and aperture are camera extras. Core glTF does not render depth of field.");
+    }
+    if scene
+        .animations
+        .iter()
+        .any(|t| matches!(t.channel, AnimChannel::CameraLens))
+    {
+        notes.push("Animated field of view requires KHR_animation_pointer. Other viewers use a fixed lens.");
+    }
+    if scene.lights.iter().any(|l| match l.kind {
+        LightKind::Area { .. } => true,
+        LightKind::Point { radius, .. } => radius > 0.,
+        LightKind::Sun { angle_deg, .. } => angle_deg > 0.,
+        _ => false,
+    }) {
+        notes.push("KHR_lights_punctual uses points for area lights and omits emitter radius and sun angle.");
+    }
+    if scene
+        .materials
+        .values()
+        .any(|m| m.graph.is_some() || !matches!(m.procedural, ProceduralTex::None))
+    {
+        notes.push("Core glTF cannot replay procedural shaders or node graphs. Bake supported maps for portability.");
+    }
+    notes
+}
+
 fn blend_notes(st: &neoblender_bridge::CompileStats) -> String {
     let mut notes = String::new();
+    for message in &st.warnings {
+        notes.push_str(&format!("WARN[Blender]: {message}\n"));
+    }
     for (name, count) in &st.editable_booleans {
         notes.push_str(&format!("EDITABLE[{name}]: {count} Boolean modifier(s)\n"));
     }
@@ -700,6 +784,8 @@ fn eval_with_sheet(
     let mut svg_out: Option<String> = None;
     let mut mp4_out: Option<String> = None;
     let mut mp4_pathtrace = false;
+    let mut estimate = false;
+    let mut allow_cpu_fallback = false;
     let mut shutter = 0.0f32;
     let mut motion_steps: Option<u32> = None;
     let mut no_temporal = false;
@@ -711,6 +797,7 @@ fn eval_with_sheet(
     let mut samples: Option<u32> = None; // default: PREVIEW_SPP for the path tracer, BLENDER_SPP for Cycles/EEVEE
     let mut frame: Option<f64> = None;
     let mut no_denoise = false;
+    let mut optix_quality = false;
     let mut transparent = false;
     let mut look = ViewTransform::AgX;
     let mut exposure = 0.0f32;
@@ -806,6 +893,14 @@ fn eval_with_sheet(
                 i += 2;
             }
             "--mp4-range" => i += 2, // Checked by movie_plan against the evaluated timeline.
+            "--estimate" => {
+                estimate = true;
+                i += 1;
+            }
+            "--allow-cpu-fallback" => {
+                allow_cpu_fallback = true;
+                i += 1;
+            }
             "--mp4-pathtrace" => {
                 mp4_pathtrace = true;
                 i += 1;
@@ -861,6 +956,10 @@ fn eval_with_sheet(
             }
             "--no-denoise" => {
                 no_denoise = true;
+                i += 1;
+            }
+            "--optix-quality" => {
+                optix_quality = true;
                 i += 1;
             }
             "--agx-lut" | "--contact-shadow" => i += 2, // validated with the output plan below
@@ -1023,13 +1122,31 @@ fn eval_with_sheet(
     if revert && args.iter().any(|arg| arg == "--mp4-range") {
         return Err("--mp4-range cannot be combined with --revert".into());
     }
+    if optix_quality {
+        use neoblender_render::RenderDevice;
+        if pathtrace_out.is_none() || revert || lightmix_out.is_some() || lights_out.is_some() || mp4_pathtrace {
+            return Err("--optix-quality requires a --pathtrace still without --revert, --lightmix, --lights or --mp4-pathtrace".into());
+        }
+        if device == RenderDevice::Cpu || transparent || glass_samples.is_some() {
+            return Err("--optix-quality requires NVIDIA GPU tracing and cannot be combined with --device cpu, --transparent or --glass-samples".into());
+        }
+        if !cfg!(all(feature = "cuda", not(target_os = "macos"))) {
+            return Err("--optix-quality requires a CUDA build and an NVIDIA OptiX device".into());
+        }
+        // Make this a strict GPU request before resolving explicit seeds.
+        device = RenderDevice::Gpu;
+    }
     let background = requests::film_background(
         transparent,
         requests::contact_arg(args)?,
         pathtrace_out.is_some() && lightmix_out.is_none() && !revert,
         &mut device,
     )?;
-    let film_details = |mut details: serde_json::Value| {
+    let film_details = |opts: &PathTraceOptions, passes: u32, mut details: serde_json::Value| {
+        if details["device"] == "optix" {
+            details["optix_quality"] = serde_json::json!(opts.use_optix_quality());
+            details["optix_passes"] = serde_json::json!(passes);
+        }
         if let Some(shadow) = background.contact_shadow() {
             details["contact_shadow"] = serde_json::json!(shadow);
         }
@@ -1136,6 +1253,9 @@ fn eval_with_sheet(
     // Validate exactly the policy passed to the encoder, including GPU seeds and
     // unseeded explicit devices, before prewarming or writing any companion file.
     let traced_movie = mp4_out.is_some() && mp4_pathtrace;
+    if (estimate || allow_cpu_fallback) && !traced_movie {
+        return Err("--estimate and --allow-cpu-fallback require --mp4 and --mp4-pathtrace".into());
+    }
     let traced_still = pathtrace_out.is_some() || lightmix_out.is_some() || lights_out.is_some() || shots_out.is_some();
     // The Metal availability query initializes the entire device and its
     // shader library. For an ordinary file still, prewarm those on the
@@ -1253,6 +1373,31 @@ fn eval_with_sheet(
         }
         neoblender_render::pathtracer::validate_gpu_visibility(&session.scene, device)?;
     }
+    if estimate {
+        let range = movie.as_ref().ok_or("missing movie range")?;
+        let seconds = neoblender_render::video::estimate_timeline(
+            &session.scene,
+            range,
+            width,
+            height,
+            movie_mode,
+            vopts,
+            device,
+            movie_policy,
+        )?
+        .seconds();
+        let frames = u64::from(*range.frames().end() - *range.frames().start()) + 1;
+        if json_out {
+            report_field(
+                "video_estimate",
+                serde_json::json!({"seconds":seconds,"frames":frames,
+                "width":width,"height":height,"requested_spp":pt_samples}),
+            );
+        } else {
+            println!("Estimated {seconds:.1}s for {frames} frames ({width}x{height}, {pt_samples} spp)");
+        }
+        return Ok(session.scene);
+    }
     write_ir(&session.scene)?;
     let eval_frame_num = frame.unwrap_or(session.scene.timeline.start_frame as f64);
     let cached = std::cell::OnceCell::new();
@@ -1357,14 +1502,25 @@ fn eval_with_sheet(
     let _core = neoblender_render::studio_render_scope(&session.scene);
     // The scene's pinned clamp / glossy filter, before any render reads the integrator switches.
     neoblender_render::apply_render_settings(&session.scene);
+    let dimensions = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-W" | "-H" | "--width" | "--height"));
+    let output = neoblender_bridge::BlenderOutput {
+        width: dimensions.then_some(width),
+        height: dimensions.then_some(height),
+        view: look_given.then(|| look.name().to_string()),
+        exposure: exposure_given.then_some(exposure),
+        shutter: args.iter().any(|a| a == "--shutter").then_some(shutter),
+        motion_steps,
+    };
     for out_str in &outs {
         let p = Path::new(out_str);
         // The scene handed to a mesh exporter, read back against the written file below.
         let mut exported: Option<std::borrow::Cow<neoblender_ir::Scene>> = None;
         let mut details = serde_json::json!({});
         if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("blend")) {
-            let b = BlenderBridge::discover(None)?;
-            b.ensure_running()?;
+            // compile_to_blend connects or starts the appropriate worker itself.
+            let b = BlenderBridge::discover(None)?.with_output(output.clone());
             let ev = current();
             let bscene = prepare_scene_for_blender(&session.scene, ev, width as f64 / height.max(1) as f64);
             let st = b.compile_to_blend(&bscene, p)?;
@@ -1402,6 +1558,25 @@ fn eval_with_sheet(
             }
         }
         if readback::Format::of(p) == Some(readback::Format::Glb) {
+            if let Some(scene) = &exported {
+                let mut notes = glb_notes(scene, &output);
+                if mesh_only_glb {
+                    if !include_cameras_glb && !session.scene.cameras.is_empty() {
+                        notes.push("bpy glTF export omits cameras unless export_cameras=True.");
+                    }
+                    if !session.scene.lights.is_empty() {
+                        notes.push("bpy mesh export omits lights.");
+                    }
+                }
+                if !notes.is_empty() {
+                    details["warnings"] = serde_json::json!(notes);
+                    if !json_out {
+                        for note in notes {
+                            eprintln!("WARN[GLB]: {note}");
+                        }
+                    }
+                }
+            }
             if let Some(side) = bake_materials {
                 details["bake_materials"] = serde_json::json!(side);
             }
@@ -1479,6 +1654,7 @@ fn eval_with_sheet(
             height,
             samples: pt_samples,
             glass_samples,
+            optix_quality,
             seed,
             denoise: !no_denoise,
             view: look,
@@ -1500,6 +1676,8 @@ fn eval_with_sheet(
             Path::new(p),
             "pathtrace",
             film_details(
+                &opts,
+                st.optix_passes,
                 serde_json::json!({"width":width,"height":height,"requested_spp":pt_samples,"transparent":transparent,"device":st.device,"trace_ms":st.trace_ms,"denoise_ms":st.denoise_ms,"denoiser":st.denoiser,"ms":t.elapsed().as_secs_f64()*1000.0,
                 "region":[region.x, region.y, region.w, region.h],"traced":[win.x, win.y, win.w, win.h],"margin":r.margin,"changed_pixels":r.changed,"over":r.base,"prev":r.prev,"denoise_scale_reused":r.recorded,"warnings":r.warnings}),
             ),
@@ -1561,6 +1739,7 @@ fn eval_with_sheet(
             height,
             samples,
             glass_samples,
+            optix_quality,
             seed,
             denoise: !no_denoise,
             view: look,
@@ -1577,6 +1756,8 @@ fn eval_with_sheet(
             Path::new(p),
             "pathtrace",
             film_details(
+                &opts,
+                st.optix_passes,
                 serde_json::json!({"width":width,"height":height,"requested_spp":samples,"transparent":transparent,"device":st.device,"trace_ms":st.trace_ms,"denoise_ms":st.denoise_ms,"denoiser":st.denoiser,"ms":t.elapsed().as_secs_f64()*1000.0}),
             ),
             glass_samples,
@@ -1705,7 +1886,7 @@ fn eval_with_sheet(
     if let (Some(p), Some(range)) = (&mp4_out, movie) {
         let t = Instant::now();
         let bounds = [*range.frames().start(), *range.frames().end()];
-        let st = neoblender_render::video::render_timeline_mp4_with_sampling(
+        let st = neoblender_render::video::render_timeline_with_delivery(
             &session.scene,
             range,
             width,
@@ -1717,11 +1898,17 @@ fn eval_with_sheet(
             exposure,
             movie_policy,
             Path::new(p),
+            mp4_pathtrace.then_some(neoblender_render::video::Delivery {
+                json: json_out,
+                allow_cpu_fallback,
+            }),
         )?;
         let wall_ms = t.elapsed().as_secs_f64() * 1000.0;
         if json_out {
             let mut details = video_details(&st, width, height, movie_mode, wall_ms);
             details["frame_range"] = serde_json::json!(bounds);
+            details["resumed_frames"] = serde_json::json!(st.resumed_frames);
+            details["fallback_frames"] = serde_json::json!(st.fallback_frames);
             if let Some(flag) = temporal_filter {
                 let centered = flag == "--temporal-filter=centered";
                 details["temporal_filter"] = serde_json::json!(if centered { "cpu-centered" } else { "cpu-reproject" });
@@ -1754,8 +1941,7 @@ fn eval_with_sheet(
     }
 
     if blend_out.is_some() || cycles_out.is_some() || eevee_out.is_some() {
-        let b = BlenderBridge::discover(None)?;
-        b.ensure_running()?;
+        let b = BlenderBridge::discover(None)?.with_output(output.clone());
         let ev = current();
         let bscene = prepare_scene_for_blender(&session.scene, ev, width as f64 / height.max(1) as f64);
         if let Some(ref p) = blend_out {
@@ -1782,9 +1968,12 @@ fn eval_with_sheet(
             artifact(
                 Path::new(p),
                 "cycles",
-                serde_json::json!({"width":width,"height":height,"requested_spp":blender_samples,"device":st.device,"ms":st.render_ms}),
+                serde_json::json!({"width":width,"height":height,"requested_spp":blender_samples,"device":st.device,"ms":st.render_ms,"warnings":st.warnings}),
             );
             if !json_out {
+                for note in &st.warnings {
+                    eprintln!("WARN[Blender]: {note}");
+                }
                 println!(
                     "CYCLES {}: {}x{} {}spp device={} in {:.1}ms",
                     p, width, height, blender_samples, st.device, st.render_ms
@@ -1804,9 +1993,12 @@ fn eval_with_sheet(
             artifact(
                 Path::new(p),
                 "eevee",
-                serde_json::json!({"width":width,"height":height,"requested_spp":blender_samples,"device":st.device,"ms":st.render_ms}),
+                serde_json::json!({"width":width,"height":height,"requested_spp":blender_samples,"device":st.device,"ms":st.render_ms,"warnings":st.warnings}),
             );
             if !json_out {
+                for note in &st.warnings {
+                    eprintln!("WARN[Blender]: {note}");
+                }
                 println!("EEVEE {}: {}x{} in {:.1}ms", p, width, height, st.render_ms);
             }
         }
@@ -1980,6 +2172,13 @@ fn print_usage() {
         "NeoBlender (hb) {} — Agent-Native Headless 3D Modeling, Animation & PBR Engine
 
 USAGE:
+  neoblender preview <scene.json | script.nb> [--accurate] [--out shot.mp4] [--json]
+                           First animation step. Full clip, timed sheet and ranked checks.
+                           Open *.checks.json for all pairs, peak frames, moves and assemblies.
+    --aspect 4:5           Match delivery framing (default 16:9), or set -W and -H in pixels
+    --subject ID           Pin this object and its children. Auto follows camera aim and focus.
+    --allow-contact A:B    Intentional pair, repeatable, trailing * matches a prefix
+    --no-cache             Skip the local frame cache. Requires FFmpeg for both modes.
   neoblender relight <capture.exr> --out <out.png> [--gains <json>] [--look <view>] [--exposure <stops>]
   neoblender relight <capture.exr> --out <directory> --batch <edits.jsonl>
   neoblender relight <capture.exr> --out <new.exr> --exr-compression zip|none
@@ -2008,8 +2207,12 @@ USAGE:
       --contact-shadow <z,radius,opacity>  Add ambient contact to --transparent on a horizontal plane
       --glass-samples N      CPU total spp on glass, at least --samples (pathtrace, LightMix or traced video)
       --device auto|cpu|gpu  Path-tracer device (default auto: GPU when available; env HB_DEVICE)
+      --optix-quality        Force NVIDIA still quality (CUDA build, default on OptiX). NB_OPTIX_QUALITY=0 restores legacy sampling.
+                             Try -s 64 for noisy edges or reflections. Low-sample glass can be slower.
     --draw <out.svg>       Dimensioned 4-view technical SVG blueprint
     --mp4 <out.mp4>        Render animation video (--mp4-pathtrace for path-traced video)
+      --estimate             Time a short probe only. No movie is written.
+      --allow-cpu-fallback   Permit CPU for a failed GPU frame. Retry GPU on the next frame.
       --mp4-range START:END  Inclusive scene frames for MP4 or GIF. CPU sampling stays aligned.
       --temporal-filter      Denoise CPU video with the previous frame (zero shutter)
       --temporal-filter=centered  Use both adjacent frames (one-frame delay, CPU only)
@@ -2029,6 +2232,12 @@ USAGE:
   neoblender bpy <script.py> [--native-only|--blender-only] [--ir scene.json] [eval options]
   neoblender bpy --batch <new-directory> <script.py>... [--json]   Native GLBs, one per script
   neoblender render <scene.json|capture.json> [eval options]
+  neoblender render <file.blend> --out <new.png> [--height H] [--samples N] [--seed S]
+                    [--frame F] [--layer NAME] [--strict] [--no-denoise] [--no-compositor] [--json]
+    Native Combined with project denoising and compatible multi-layer compositing.
+    Requires Blender 5.3 and Metal ray tracing on macOS or a CUDA build with NVIDIA OptiX.
+    OptiX is a preview. Review material warnings in the log or --json before using the image.
+    Defaults to the saved camera, frame and size, 96 samples, seed 17431. Embedded scripts stay off.
   neoblender three import <url|directory|index.html> --out capture.json [--fps 60 --frames N]
   neoblender three export <scene.json|capture.json|file.blend> --out viewer/
   neoblender inspect <file.blend> [--export-glb proxy.glb]
@@ -2069,6 +2278,24 @@ USAGE:
 #[cfg(test)]
 mod video_tests {
     use super::*;
+
+    #[test]
+    fn glb_reports_losses_even_when_geometry_roundtrips() {
+        let mut scene = neoblender_ir::Scene::default();
+        scene.cameras.clear();
+        assert!(glb_notes(&scene, &Default::default()).is_empty());
+        let mut cam = scene.active_camera();
+        cam.dof_fstop = Some(2.8);
+        scene.cameras.push(cam);
+        let output = neoblender_bridge::BlenderOutput {
+            shutter: Some(0.5),
+            ..Default::default()
+        };
+        let messages = glb_notes(&scene, &output).join(" ");
+        for word in ["shutter", "aperture", "background"] {
+            assert!(messages.contains(word), "{messages}");
+        }
+    }
 
     #[test]
     fn only_one_shot_exports_defer_layout_retention() {
@@ -2186,6 +2413,14 @@ mod video_tests {
         let off = video_details(&AnimRenderStats::default(), 640, 480, mode, 25.);
         assert!(off["schedule"].is_null());
     }
+}
+
+#[test]
+fn gpu_reset_has_a_specific_retry_hint() {
+    let (code, hint) =
+        error_info("macOS reset the GPU during still rendering. The automatic retry failed: unknown device.");
+    assert_eq!(code, "GPU_RESET");
+    assert!(hint.contains("Run the render again"));
 }
 
 #[cfg(test)]

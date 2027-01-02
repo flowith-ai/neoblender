@@ -99,6 +99,30 @@ fn load_post_library(dev: &ProtocolObject<dyn MTLDevice>) -> Result<Retained<Pro
 }
 
 impl MetalPost {
+    // Called by the ordered movie producer only after finish_image or
+    // render has waited for completion, never with a post command in flight.
+    pub(crate) fn save(&self, out: &mut Vec<u8>) {
+        if let Some(cam) = self.prev_cam {
+            self.lens.save(out, cam, true);
+            for buf in &self.previous {
+                // SAFETY: these shared planes cover one complete previous frame.
+                let bytes = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), buf.length()) };
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self, mut data: &[u8]) -> Result<(), String> {
+        let pixels = self.width as usize * self.height as usize;
+        self.prev_cam = Some(self.lens.load(&mut data, pixels, true)?);
+        for buf in &self.previous {
+            let (head, rest) = data.split_at(buf.length());
+            copy(buf, head);
+            data = rest;
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_lens(&mut self, lens: [f32; 2]) {
         if self.lens.changed(lens) {
             self.prev_cam = None;
@@ -200,6 +224,7 @@ impl MetalPost {
     }
 
     fn submit_frame(&mut self, cam: CameraFrame, temporal: bool, vignette: f32) -> Result<ImageBuffer, String> {
+        let epoch = crate::metal_work::Epoch::current();
         let npx = self.width as usize * self.height as usize;
         let prev = self.prev_cam.unwrap_or(cam);
         let mut display = self.display;
@@ -245,11 +270,12 @@ impl MetalPost {
             },
         );
         enc.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb)?;
         cb.waitUntilCompleted();
         if cb.status() != MTLCommandBufferStatus::Completed {
             return Err("Metal animation postprocess failed".into());
         }
+        epoch.check()?;
         let mut image = ImageBuffer::new(self.width, self.height, [0, 0, 0, 255]);
         unsafe {
             std::ptr::copy_nonoverlapping(

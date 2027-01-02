@@ -191,14 +191,14 @@ impl CameraSequence {
         view: ViewTransform,
         exposure: f32,
     ) -> Result<(ImageBuffer, PathTraceStats), String> {
-        if self.opts.device != RenderDevice::Gpu {
+        if self.prepared.is_some() && self.opts.device != RenderDevice::Gpu {
             return Ok(self.render(frame, cameras, view, exposure));
         }
         self.scene.cameras = cameras;
         self.opts.view = view;
         self.opts.exposure = exposure;
         let pose = neoblender_kernel::evaluate_frame(&self.scene, frame);
-        render_pathtrace_gpu_only(&self.scene, &pose, &self.opts)
+        FilmBackground::Scene.render(&self.scene, &pose, &self.opts)
     }
 
     /// Replace the cameras, evaluate this frame and return the same result as
@@ -214,6 +214,9 @@ impl CameraSequence {
         self.opts.view = view;
         self.opts.exposure = exposure;
         let pose = neoblender_kernel::evaluate_frame(&self.scene, frame);
+        if self.prepared.is_none() {
+            return render_pathtrace_with_stats(&self.scene, &pose, &self.opts);
+        }
         let result = try_trace(
             &self.scene,
             &pose,

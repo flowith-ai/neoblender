@@ -10,6 +10,7 @@ import shutil
 import numpy as np
 
 
+
 class Unsupported(ValueError):
     pass
 
@@ -122,7 +123,7 @@ SPECTRUM = np.array(
 
 
 def spectrum(black):
-    from materials import blackbody
+    from material_inputs import blackbody
 
     if black:
         return [[*blackbody(t), 1] for t in np.linspace(800, 12000, 257)]
@@ -155,6 +156,8 @@ class Compiler:
     def __init__(self, out, images):
         self.out, self.images = out, images
         self.ops, self.leaves = [], []
+        # Automatic displacement uses a tenth of a ray differential.
+        self.bump_width = 0.1
         self.emitted = {}
         self.seen, self.const = {}, {}
         self.channels = []
@@ -170,6 +173,7 @@ class Compiler:
 
     # The separate two-level interpreter has its own bounded register file.
     instanced = False
+    project = False  # Opt in to extended opcodes only during project import.
 
     def emit(self, op, args=(), mode=0, rows=()):
         # Fold arithmetic before register allocation and CSE. Keep the same
@@ -180,11 +184,13 @@ class Compiler:
                 v = (a + b, a - b, a * b, a / b if b else 0.0)[mode & 127]
             if np.isfinite(v):
                 return self.literal(float(np.clip(v, 0, 1) if mode & 128 else v))
+        if self.project and not rows and (op == "bump" or (op == "coord" and mode >= 32)):
+            rows = [(self.bump_width, 0., 0., 0.)]
         key = (op, mode, tuple(args), tuple(map(tuple, rows)))
         if key in self.emitted:
             return self.emitted[key]
-        limit = 384 if self.instanced else 64
-        require(len(self.ops) < limit, f"over {limit} registers")
+        limit = 1024 if self.project else 384 if self.instanced else 64
+        require(len(self.ops) < limit, f"over {limit} node instructions")
         self.emitted[key] = len(self.ops)
         self.ops.append([op, mode, list(args), list(rows)])
         return len(self.ops) - 1
@@ -199,7 +205,7 @@ class Compiler:
         if not socket.is_linked:
             return self.literal(socket.default_value)
         out = socket.links[0].from_socket
-        key = (out.as_pointer(), shift, tuple(x.as_pointer() for x in self.groups))
+        key = (out.as_pointer(), shift, self.bump_width if shift else None, tuple(x.as_pointer() for x in self.groups))
         if key not in self.seen:
             self.seen[key] = self.output(out, shift)
         i = self.seen[key]
@@ -210,13 +216,31 @@ class Compiler:
     def coord(self, name, shift=0):
         self.needs.add(name)
         names = "Generated Object UV Position Normal TrueNormal Incoming Backfacing Tangent Reflection Location Color Alpha Index Material Random ObjectNormal"
-        return self.emit("coord", mode=enum(name, names) + 32 * shift)
+        code = enum(name, names)
+        if not isinstance(shift, tuple):
+            return self.emit("coord", mode=code + 32 * shift)
+        # A differential taken within another bump is centred on the
+        # outer sample. In the tangent plane the supported position, UV
+        # and generated coordinates are affine. Form the translated
+        # coordinate *before* evaluating textures and other nonlinear nodes.
+        dx, dy = shift
+        if code > 3 or not (dx or dy):
+            return self.emit("coord", mode=code)
+        if dx:
+            x = self.emit("coord", mode=code + 32, rows=[(dx, 0., 0., 0.)])
+        if dy:
+            y = self.emit("coord", mode=code + 64, rows=[(dy, 0., 0., 0.)])
+        if dx and dy:
+            center = self.emit("coord", mode=code)
+            delta = self.emit("vector", [y, center, self.zero, self.zero], 1)
+            return self.emit("vector", [x, delta, self.zero, self.zero], 0)
+        return x if dx else y
 
     def channel(self, kind, name, mode):
         pair = (kind, name)
         if pair not in self.channels:
+            require(len(self.channels) < 8, "over eight vertex channels")
             self.channels.append(pair)
-        require(len(self.channels) <= 8, "over eight vertex channels")
         return self.emit("channel_data", mode=8 * self.channels.index(pair) + mode)
 
     def image_layout(self, im):
@@ -268,7 +292,11 @@ class Compiler:
             "missing image or animated/UDIM texture",
         )
         space = im.colorspace_settings.name
-        require(space in ("sRGB", "Non-Color", "Linear Rec.709", "Raw"), "image space " + space)
+        if self.project and not space:
+            # Older packed byte images may not have a color space until
+            # Blender reads the first image buffer.
+            _ = im.size[:]
+            space = im.colorspace_settings.name
         w, h, floating = self.image_layout(im)
         if im.source == "FILE" and w == h == 0 and not im.has_data:
             # An unresolved image is a constant in Cycles. Do not discard the
@@ -277,19 +305,31 @@ class Compiler:
             if issue not in self.issues:
                 self.issues.append(issue)
             return self.one if alpha else self.literal((1.0, 0.0, 1.0, 1.0))
-        require(0 < w * h <= 4096**2, "invalid image size")
+        require(space in ("sRGB", "Non-Color", "Linear Rec.709", "Raw"), f"image space {space!r} on {im.name}")
+        # The streaming atlas tracks the total in 16-byte rows. Allow
+        # larger packed byte textures within the same per-image allocation.
+        packed_bytes = self.project and not floating and os.environ.get("NB_PACK_IMAGES") == "1"
+        require(0 < w * h <= (8192 if packed_bytes else 4096)**2 and max(w, h) <= 16384,
+                f"invalid image size {w} x {h} for {im.name}")
         packed = not floating and os.environ.get("NB_PACK_IMAGES", "0") == "1"
         pixels = w * h
         count = (pixels + 3) // 4 if packed else pixels
         padded = ((count + 255) // 256) * 256
         index, _ = self.image_slot(im, space, w, h, packed, count, padded)
         flags = enum(n.extension, "REPEAT EXTEND MIRROR CLIP")
-        flags += (
-            256
-            if self.instanced and n.interpolation == "Cubic"
-            else 4 * enum(n.interpolation, "Linear Closest")
-        )
-        flags += 8 * enum(n.projection, "FLAT BOX")
+        if self.project and n.interpolation == "Smart":
+            self.issues.append("Smart interpolation uses cubic filtering without OSL derivatives")
+            flags += 256
+        else:
+            flags += (
+                256
+                if self.instanced and n.interpolation == "Cubic"
+                else 4 * enum(n.interpolation, "Linear Closest")
+            )
+        if self.project and n.projection == "SPHERE":
+            uv = self.emit("sphere_uv", [uv])
+        else:
+            flags += 8 * enum(n.projection, "FLAT BOX")
         flags += 16 * alpha
         flags += 32 * int(
             n.outputs["Alpha"].is_linked
@@ -322,7 +362,7 @@ class Compiler:
         if t in ("VALUE", "RGB"):
             return self.literal(out.default_value)
         if t == "BLACKBODY" and not n.inputs[0].is_linked:
-            from materials import blackbody
+            from material_inputs import blackbody
 
             return self.literal(blackbody(n.inputs[0].default_value))
         if t in ("WAVELENGTH", "BLACKBODY"):
@@ -361,10 +401,18 @@ class Compiler:
             return self.emit("tangent", mode=1 + enum(n.axis, "X Y Z"))
         if t == "WIREFRAME":
             return self.emit("wire", [get(0)], int(n.use_pixel_size))
+        if self.project and t == "MATERIAL_RAYCAST":
+            output = enum(out.name.replace(" ", ""), "IsHit HitDistance HitNormal HitPosition SelfHit")
+            position = get("Position") if n.inputs["Position"].is_linked else self.coord("Position", shift)
+            direction = get("Direction") if n.inputs["Direction"].is_linked else self.coord("Normal", shift)
+            mode = (16 if output == 4 else output) | (4 if n.only_local else 0) | (8 if n.inputs["Position"].is_linked else 0)
+            return self.emit("raycast", [position, direction, get("Length")], mode)
         if t in ("AMBIENT_OCCLUSION", "BEVEL"):
-            require(not any(op[0] == "occlusion" for op in self.ops), "multiple geometric queries")
+            require(self.project or not any(op[0] == "occlusion" for op in self.ops), "multiple geometric queries")
             bevel = t == "BEVEL"
             mode = 2 if bevel else int(out.name == "AO") + 4 * int(n.inside) + 8 * int(n.only_local)
+            if self.project and not bevel:
+                mode |= (max(1, min(n.samples, 128)) - 1) << 4
             return self.emit(
                 "occlusion",
                 [
@@ -440,6 +488,8 @@ class Compiler:
             return self.coord("ObjectNormal" if out.name == "Normal" else out.name, shift)
         if t == "VERTEX_COLOR":
             name = n.layer_name or "__ACTIVE_COLOR__"
+            if self.project and self.attribute not in (None, name):
+                return self.channel("attr", name, 3 if out.name == "Alpha" else 0)
             require(self.attribute in (None, name), "multiple attributes")
             self.attribute = name
             return self.emit("attribute", mode=3 if out.name == "Alpha" else 0)
@@ -451,14 +501,20 @@ class Compiler:
                 self.uv_names.add(n.uv_map)
             return self.coord("UV", shift)
         if t == "NEW_GEOMETRY":
+            if self.project and out.name == "Random Per Island":
+                self.issues.append("Random Per Island: native island numbering can change random colors")
+                return self.channel("island", "", 0)
             if out.name == "Pointiness":
                 require(self.attribute in (None, "__POINTINESS__"), "multiple attributes")
                 self.attribute = "__POINTINESS__"
                 self.issues.append("pointiness welds exactly coincident vertices")
                 return self.emit("attribute", mode=2)
             return self.coord(out.name.replace(" ", ""), shift)
+        if self.project and t == "PARTICLE_INFO" and out.name == "Random":
+            self.issues.append("Particle Info.Random: using the evaluated instance ID, particle colors can vary")
+            return self.coord("Random", shift)
         if t == "OBJECT_INFO":
-            if out.name == "Random":
+            if out.name == "Random" and not self.project:
                 self.issues.append("random uses depsgraph instance ID")
             return self.coord(
                 {"Object Index": "Index", "Material Index": "Material"}.get(out.name, out.name),
@@ -513,7 +569,7 @@ class Compiler:
         if t == "VECT_MATH":
             mode = enum(
                 n.operation,
-                "ADD SUBTRACT MULTIPLY DIVIDE MULTIPLY_ADD CROSS_PRODUCT PROJECT REFLECT DOT_PRODUCT DISTANCE LENGTH SCALE NORMALIZE ABSOLUTE MINIMUM MAXIMUM FLOOR CEIL FRACTION MODULO SNAP SINE COSINE TANGENT WRAP FACEFORWARD REFRACT",
+                "ADD SUBTRACT MULTIPLY DIVIDE MULTIPLY_ADD CROSS_PRODUCT PROJECT REFLECT DOT_PRODUCT DISTANCE LENGTH SCALE NORMALIZE ABSOLUTE MINIMUM MAXIMUM FLOOR CEIL FRACTION MODULO SNAP SINE COSINE TANGENT WRAP FACEFORWARD REFRACT POWER",
             )
             return self.emit("vector", [get(i) for i in range(4)], mode)
         if t in ("MIX_RGB", "MIX"):
@@ -531,6 +587,15 @@ class Compiler:
             mode += 64 * int(n.use_clamp if t == "MIX_RGB" else n.clamp_result)
             return self.emit("mix", sockets, mode)
         if t in ("SEPXYZ", "SEPARATE_COLOR", "COMBXYZ", "COMBINE_COLOR"):
+            if self.project and getattr(n, "mode", "RGB") in {"HSV", "HSL"}:
+                hsl = int(n.mode == "HSL")
+                if t == "COMBINE_COLOR":
+                    return self.emit("from_hue", [get(i) for i in range(3)], hsl)
+                channel = list(n.outputs).index(out)
+                value = get(0)
+                if channel < 3:
+                    value = self.emit("to_hue", [value], hsl)
+                return self.emit("channel", [value], channel)
             require(getattr(n, "mode", "RGB") == "RGB", "non-RGB separate/combine")
             if t.startswith("COM"):
                 return self.emit("combine", [get(i) for i in range(3)])
@@ -546,12 +611,31 @@ class Compiler:
                 self.needs.add("MikkTSpace")
             return self.emit("normal", [get("Color"), get("Strength")], enum(n.space, "TANGENT WORLD OBJECT"))
         if t == "BUMP":
-            require(not shift, "nested bump")
-            a = [self.input(n.inputs["Height"], axis) for axis in range(3)]
-            return self.emit("bump", [*a, normal(), get("Strength"), get("Distance")], int(n.invert))
+            require(self.project or not shift, "nested bump")
+            width = n.inputs.get("Filter Width") if self.project else None
+            previous = self.bump_width
+            if shift:
+                dx, dy = shift if isinstance(shift, tuple) else ((previous, 0.) if shift == 1 else (0., previous))
+                shift = (dx, dy)
+            try:
+                if width is not None:
+                    require(not width.is_linked, "linked bump filter width")
+                    self.bump_width = float(width.default_value)
+                offsets = [(dx, dy), (dx + self.bump_width, dy), (dx, dy + self.bump_width)] if shift else range(3)
+                a = [self.input(n.inputs["Height"], axis) for axis in offsets]
+                return self.emit("bump", [*a, normal(), get("Strength"), get("Distance")], int(n.invert))
+            finally:
+                self.bump_width = previous
         if self.instanced and t == "TEX_WHITE_NOISE" and n.noise_dimensions == "1D":
             # In 5.3 the 1D node exposes only W, with no Vector socket.
             return self.emit("white", [get("W")], 2 + int(out.name == "Color"))
+        if self.project and t == "TEX_NOISE" and n.noise_dimensions == "1D":
+            require(n.noise_type == "FBM", f"unsupported 1D {n.noise_type} noise")
+            return self.emit(
+                "noise",
+                [get("W"), get("Scale"), get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion")],
+                8 + int(out.name == "Color") + 2 * int(not n.normalize),
+            )
         if t.startswith("TEX_"):
             require(n.inputs.get("Vector") is not None, f"{t} has no Vector input")
             uv = (
@@ -559,6 +643,10 @@ class Compiler:
                 if n.inputs["Vector"].is_linked
                 else self.coord("UV" if t == "TEX_IMAGE" else "Generated", shift)
             )
+            if self.project and t == "TEX_SKY" and getattr(n, "sky_type", None) == "HOSEK_WILKIE":
+                from hosek import sky_rows
+
+                return self.emit("hosek_sky", [uv], rows=sky_rows(n))
             if t == "TEX_IMAGE":
                 return self.image(n, uv, int(out.name == "Alpha"))
             if t == "TEX_GRADIENT":
@@ -571,32 +659,69 @@ class Compiler:
                 )
             color = int(out.name == "Color")
             if t == "TEX_WHITE_NOISE":
+                if self.project and n.noise_dimensions == "4D":
+                    return self.emit("white4", [uv, get("W")], color)
                 require(n.noise_dimensions == "3D", "white noise dimension")
                 return self.emit("white", [uv], color)
+            # A sky texture, for example, needs a directional evaluation.
+            # Keep the node type in the rejection and do not substitute its
+            # default socket color through the compatibility exporter.
+            require(not self.project or n.inputs.get("Scale") is not None, f"{t} requires a dedicated texture evaluator")
             scale = get("Scale")
             if t == "TEX_CHECKER":
                 return self.emit("checker", [uv, scale, get(1), get(2)], color)
             if t == "TEX_NOISE":
-                require(n.noise_dimensions == "3D" and n.noise_type == "FBM", "non-3D fBM")
+                if self.project and n.noise_dimensions == "3D" and n.noise_type == "RIDGED_MULTIFRACTAL":
+                    return self.emit("ridged", [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"),
+                                                get("Distortion"), get("Offset"), get("Gain")], color)
+                if self.project and n.noise_dimensions == "4D" and n.noise_type == "FBM":
+                    return self.emit(
+                        "noise4_factor",
+                        [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion"), get("W")],
+                        int(not n.normalize) + 2 * color,
+                    )
+                two = self.project and n.noise_dimensions == "2D"
+                require((two or n.noise_dimensions == "3D") and n.noise_type == "FBM",
+                        f"unsupported {n.noise_dimensions} {n.noise_type} noise")
                 return self.emit(
                     "noise",
                     [uv, scale, get("Detail"), get("Roughness"), get("Lacunarity"), get("Distortion")],
-                    color + 2 * int(not n.normalize),
+                    color + 2 * int(not n.normalize) + 4 * int(two),
                 )
             if t == "TEX_VORONOI":
+                if (self.project and n.voronoi_dimensions == "4D" and n.feature == "F1"
+                        and n.distance == "EUCLIDEAN" and not n.normalize
+                        and not n.inputs["Detail"].is_linked and not n.inputs["Detail"].default_value):
+                    return self.emit(
+                        "voronoi4", [uv, scale, get("Randomness"), get("W")], enum(out.name, "Distance Color Position W")
+                    )
+                edge = self.project and n.feature == "DISTANCE_TO_EDGE" and out.name == "Distance"
+                smooth = self.project and n.feature == "SMOOTH_F1"
+                if self.project and n.voronoi_dimensions == "3D" and n.feature == "N_SPHERE_RADIUS":
+                    return self.emit("voronoi", [uv, scale, get("Randomness")], 9)
+                planar = self.project and n.voronoi_dimensions == "2D" and n.feature in ("F1", "SMOOTH_F1")
+                l1 = (self.project and n.distance == "MANHATTAN" and n.voronoi_dimensions == "3D"
+                      and n.feature in ("F1", "F2"))
                 require(
-                    n.voronoi_dimensions == "3D"
-                    and n.feature in ("F1", "F2")
-                    and n.distance == "EUCLIDEAN"
+                    (n.voronoi_dimensions == "3D" or planar)
+                    and (n.feature in ("F1", "F2") or smooth or edge)
+                    and (n.distance == "EUCLIDEAN" or l1)
                     and not n.inputs["Detail"].is_linked
                     and not n.inputs["Detail"].default_value
                     and not n.normalize,
                     "unsupported Voronoi feature",
                 )
+                if edge:
+                    return self.emit("voronoi", [uv, scale, get("Randomness")], 8)
+                if smooth or planar:
+                    return self.emit(
+                        "smooth_voronoi", [uv, scale, get("Randomness"), get("Smoothness") if smooth else self.zero],
+                        enum(out.name, "Distance Color Position") + 4 * int(planar),
+                    )
                 return self.emit(
                     "voronoi",
                     [uv, scale, get("Randomness")],
-                    enum(out.name, "Distance Color Position") + 4 * int(n.feature == "F2"),
+                    enum(out.name, "Distance Color Position") + 4 * int(n.feature == "F2") + 16 * int(l1),
                 )
             if t == "TEX_WAVE":
                 direction = (
@@ -746,9 +871,10 @@ class Compiler:
             s = n.inputs.get(k)
             return s and (s.is_linked or s.default_value != 0)
 
+        beckmann = self.project and kind == 2 and n.distribution == "BECKMANN"
         if kind in (0, 2, 3, 4):
             require(
-                n.distribution in ("GGX", "MULTI_GGX") or (kind == 4 and not used("Roughness")),
+                beckmann or n.distribution in ("GGX", "MULTI_GGX") or (kind == 4 and not used("Roughness")),
                 "non-GGX microfacet",
             )
         scatter, settings = self.zero, self.zero
@@ -756,7 +882,7 @@ class Compiler:
             require(not n.inputs["Thin Wall"].is_linked, "linked thin wall toggle")
             thin = bool(fixed("Thin Wall"))
             if used("Subsurface Weight") or thin:
-                require(thin or not depth, "mixed subsurface")
+                require(thin or not depth or self.project, "mixed subsurface")
                 method = n.subsurface_method
                 mode = (
                     4
@@ -783,7 +909,7 @@ class Compiler:
                         ],
                         refract_entry=True,
                     )
-                    if used("Subsurface Anisotropy") and mode != 2:
+                    if used("Subsurface Anisotropy") and mode != 2 and not getattr(self, "project", False):
                         self.issues.append("legacy coefficient fit uses isotropic albedo")
             self.lobes += 2 + sum(
                 bool(used(k)) for k in ("Coat Weight", "Sheen Weight", "Metallic", "Transmission Weight")
@@ -837,7 +963,12 @@ class Compiler:
             args[3:5] = [val("Size"), val("Smooth")]
             multi = int(n.component == "GLOSSY")
         if kind == 8:
-            require(getattr(n, "distribution", "MICROFIBER") == "MICROFIBER", "non-microfiber sheen")
+            distribution = getattr(n, "distribution", "MICROFIBER")
+            require(
+                distribution == "MICROFIBER" or self.project and distribution == "ASHIKHMIN",
+                "unsupported sheen distribution " + distribution,
+            )
+            multi = int(distribution == "ASHIKHMIN")
         if kind >= 11:
             require(
                 not depth and not used("Blackbody Intensity"),
@@ -856,9 +987,12 @@ class Compiler:
                     and not fixed("Color Attribute", ""),
                     "volume grid attribute",
                 )
+            if self.project and kind == 13 and used("Emission Strength"):
+                self.meta["integrate_emission"] = True
             args[3:6] = [val("Density"), val("Anisotropy"), val("Absorption Color")]
             self.meta["node_transparent"] = True
-        self.leaves.append([kind, multi, args])
+        # The distribution tag is local to each leaf. Keep legacy 0/1 graphs intact.
+        self.leaves.append([kind, 2 if beckmann else multi, args])
 
     def lower_fixed(self):
         """Match just the lossless fixed Principled subset, including nested groups."""
@@ -908,13 +1042,13 @@ class Compiler:
                 # The same Emission closure connected to Volume radiates
                 # along the segment, not on the boundary. Keep camera-ray
                 # modulation, e.g. the fog in the official barbershop file.
-                require(
-                    all(
-                        code in ("constant", "math", "scalar") or (code == "path" and mode == 0)
-                        for code, mode, _, _ in self.ops
-                    ),
-                    "nonuniform volume emission",
+                uniform = all(
+                    code in ("constant", "math", "scalar") or (code == "path" and mode == 0)
+                    for code, mode, _, _ in self.ops
                 )
+                require(uniform or self.project, "nonuniform volume emission")
+                if not uniform:
+                    self.meta["integrate_emission"] = True
                 self.leaves[0][0] = 13
                 args[23] = args[1]
                 args[1] = args[3] = args[4] = args[5] = self.zero
@@ -931,32 +1065,59 @@ class Compiler:
             ),
             None,
         )
+        if self.project:
+            seen = set()
+            while disp and disp.type == "REROUTE" and disp.inputs[0].is_linked:
+                require(disp not in seen, f"{disp.name}: cyclic displacement")
+                seen.add(disp)
+                disp = disp.inputs[0].links[0].from_node
         if not disp and not self.instanced:
             fixed = self.lower_fixed()
             if fixed is not None:
                 return fixed
-        if disp and mat.displacement_method != "DISPLACEMENT":
+        bump_reference = None
+        if self.project and disp and disp.type != "DISPLACEMENT" and mat.displacement_method == "BUMP":
+            # Blender converts a scalar or color wired directly to the
+            # displacement socket to a vector before auto-bump. Use its
+            # scalar height and keep any authored shading normal.
+            socket = output.inputs["Displacement"]
+            self.issues.append(f"{disp.name}: implicit displacement vector approximated by a scalar bump")
+            heights = [self.input(socket, shift) for shift in range(3)]
+            for _, _, args in self.leaves:
+                normal = self.coord("Normal") if args[2] == self.zero else args[2]
+                args[2] = self.emit("bump", [*heights, normal, self.one, self.one], 0)
+        elif disp and mat.displacement_method != "DISPLACEMENT":
             require(
                 disp.type == "DISPLACEMENT"
                 and not disp.inputs["Normal"].is_linked
                 and not disp.inputs["Midlevel"].is_linked
-                and not disp.inputs["Scale"].is_linked
+                and (self.project or not disp.inputs["Scale"].is_linked)
                 and mat.displacement_method in ("BUMP", "BOTH")
-                and len(self.leaves) == 1,
-                "unsupported material displacement",
+                and (self.project or len(self.leaves) == 1),
+                f"{disp.name}: unsupported material displacement",
             )
-            args = self.leaves[0][2]
             heights = [self.input(disp.inputs["Height"], shift) for shift in range(3)]
-            normal = args[2] if args[2] != self.zero else self.coord("Normal")
-            args[2] = self.emit(
-                "bump",
-                [*heights, normal, self.one, self.input(disp.inputs["Scale"])],
-                2 if disp.space == "OBJECT" else 0,
-            )
+            # The same displacement precedes all lobes, each of which
+            # retains its own linked normal (integrated compatibility bridge).
+            for _, _, args in self.leaves:
+                # Automatic displacement sets the shading normal before the
+                # surface graph runs. A tangent map builds its own frame from
+                # mesh attributes, while bump shadowing still needs that normal.
+                tangent_map = self.project and self.ops[args[2]][:2] == ["normal", 0]
+                normal = self.coord("Normal") if tangent_map or args[2] == self.zero else args[2]
+                bumped = self.emit(
+                    "bump",
+                    [*heights, normal, self.one, self.input(disp.inputs["Scale"])],
+                    2 if disp.space == "OBJECT" else 0,
+                )
+                if tangent_map:
+                    bump_reference = bumped
+                else:
+                    args[2] = bumped
         # Cycles generates ORCO on the undisplaced surface. Evaluating it
         # from the displaced hit position makes textures slide on animation.
         original_coordinates = bool(disp and mat.displacement_method != "BUMP" and "Generated" in self.needs)
-        if original_coordinates:
+        if original_coordinates and not self.project:
             require(not self.attribute, "generated coordinates and attribute after displacement")
             for op in self.ops:
                 if op[0] == "coord" and op[1] % 32 == 0:
@@ -987,6 +1148,10 @@ class Compiler:
             needs=sorted(self.needs),
             limits=list(self.issues),
         )
+        if bump_reference is not None:
+            self.meta["node_graph"]["bump_reference"] = bump_reference
+        if self.project and not getattr(getattr(mat, "cycles", None), "use_bump_map_correction", True):
+            self.meta["node_graph"]["bump_map_correction"] = False
         return self.meta
 
 
