@@ -9,6 +9,8 @@ from strand_cache import (
     checked_paths,
     checked_roots,
     copy_paths,
+    curve_batches,
+    pack_curves,
     pack_paths,
     quad_roots,
 )
@@ -44,6 +46,28 @@ class Export(unittest.TestCase):
         with self.assertRaises(ValueError):
             quad_roots(uv[:, :3], w)
         self.assertIsNone(checked_roots(None, None, None, 10, 100, 0, [], b"unknown"))
+
+    def test_evaluated_curve_material_batches_preserve_random_ordinals(self):
+        offsets = np.array([0, 3, 5, 6, 10, 13, 16], np.int32)
+        slots = np.array([1, 1, 1, 0, 1, 0], np.int32)
+        groups = [(m, n, ids.tolist()) for m, n, ids in curve_batches(offsets, slots)]
+        self.assertEqual(groups, [(0, 3, [5]), (0, 4, [3]), (1, 2, [1]), (1, 3, [0, 4])])
+        with self.assertRaises(ValueError):
+            list(curve_batches(offsets, slots[:4]))
+
+    def test_evaluated_hair_retains_origin_tip_radii_and_intercept(self):
+        xyz = np.zeros((2, 3, 3), np.float32)
+        xyz[0, :, 0] = [4, 1, 0]
+        roots = np.zeros((2, 8), np.float32)
+        roots[:, 3] = [-5, -7]
+        widths = np.array([[1, 2, 0.25], [1, 2, 3]], np.float32)
+        root, points, arcs, lost = pack_curves(xyz, roots, widths)
+        self.assertEqual(lost, 1)
+        np.testing.assert_equal(root[:, 2:4], [[4, -5], [0, -7]])
+        np.testing.assert_equal(arcs[0], [0, 0, 0.75, 1, 1])
+        np.testing.assert_equal(points[0, :, 0], [4, 4, 1, 0, 0])
+        np.testing.assert_equal(points[0, :, 3], [1, 1, 2, 0.25, 0.25])
+        self.assertFalse(points[1].any())
 
     def test_padding_length_and_zero_width(self):
         xyz = np.zeros((2, 5, 3), "f")

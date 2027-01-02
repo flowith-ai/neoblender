@@ -1661,6 +1661,16 @@ inline Closure node_surface(uint caustics, thread const Ctx &ctx, uint tri, floa
         }
         cl.emission += w * NODE_RGB(23) * NODE_F(24);
         float3 sn = ensure_valid_specular_reflection(q.ng, wi, n);
+#ifdef NB_PROJECT_CAPTURE
+        // A mapped normal can point below the surface yet already reflect
+        // above it. Tilting that normal to face the eye creates a spurious
+        // grazing highlight on an otherwise invisible microfacet lobe.
+        // Only a direct Normal Map supplies this authored orientation.
+        // A normal derived from height retains the geometric correction.
+        if (leaf[0].w > 0.f && !is_zero(NODE_RGB(2)) && dot(n, wi) < 0.f &&
+            dot(q.ng, 2.f * dot(n, wi) * n - wi) >= min(0.9f * dot(q.ng, wi), 0.01f))
+            sn = n;
+#endif
         float mu = saturate(dot(wi, sn)), alpha = rough * rough, ax = max(blur, alpha);
         float glossy_eta = kind == 2u ? -1.f : 1.f;
 #ifdef NB_BECKMANN

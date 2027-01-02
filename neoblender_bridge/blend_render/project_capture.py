@@ -179,6 +179,14 @@ def configure(req):
                 preflight(scene.world)
     default = bpy.data.materials.new("Default surface")
     default.use_nodes = True
+    from surfaces import disconnect_muted
+
+    for group in bpy.data.node_groups:
+        if group.type == "SHADER":
+            disconnect_muted(group)
+    for material in bpy.data.materials:
+        if material.node_tree:
+            disconnect_muted(material.node_tree)
     request_rest_positions(bpy.data.objects)
     from shutter import apply
 

@@ -11,10 +11,33 @@ paths = [bench / "huge", bench / "huge/bridge", bench / "integrated/compat"]
 with patch.object(sys, "path", [*map(str, paths), *sys.path]):
     from atlas_surface import Surface
     from node_graph import Unsupported
-    from surfaces import ProjectSurface
+    from surfaces import ProjectSurface, disconnect_muted
 
 
 class Graph(unittest.TestCase):
+    def test_muted_wires_are_absent_before_building_the_link_index(self):
+        shader = SimpleNamespace(type="BSDF_PRINCIPLED")
+        output = SimpleNamespace(type="OUTPUT_MATERIAL", inputs=[SimpleNamespace(is_linked=True)])
+        live = SimpleNamespace(is_muted=False, to_node=output)
+        tree = SimpleNamespace(links=[
+            SimpleNamespace(is_muted=True, to_node=shader),
+            SimpleNamespace(is_muted=True, to_node=output),
+            live,
+        ])
+        disconnect_muted(tree)
+        self.assertEqual(tree.links, [live])
+
+    def test_transform_vector_ignores_hidden_light_index(self):
+        c = ProjectSurface(bench, {}, None, {}, None)
+        pin = SimpleNamespace(is_linked=False, default_value=(0.0, 1.0, 0.0))
+        light = SimpleNamespace(is_linked=False, default_value=0)
+        n = SimpleNamespace(
+            type="VECT_TRANSFORM", mute=False, convert_from="OBJECT", convert_to="WORLD",
+            vector_type="NORMAL", inputs={0: light, "Vector": pin},
+        )
+        op = c.ops[c.output(SimpleNamespace(node=n), 0)]
+        self.assertEqual(op[:3], ["object_transform", 2, [c.literal(pin.default_value)]])
+
     def test_float_curve_keeps_domain_and_extrapolation(self):
         c = ProjectSurface(bench, {}, None, {}, None)
         points = [SimpleNamespace(location=SimpleNamespace(x=x)) for x in (2, 6)]

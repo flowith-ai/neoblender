@@ -5,6 +5,7 @@ import numpy as np
 from generated_coords import (
     bind_generated,
     from_rest,
+    render_color,
     request_rest_positions,
     texture_bounds,
     volume_coordinates,
@@ -12,6 +13,18 @@ from generated_coords import (
 
 
 class GeneratedCoords(unittest.TestCase):
+    def test_color_selection_for_an_unnamed_socket(self):
+        class Colors(list):
+            active_color = "paint"
+            render_color_index = 1
+
+        layers = Colors(["paint", "albedo"])
+        self.assertEqual(render_color(layers), "albedo")
+        layers.render_color_index = -1
+        self.assertEqual(render_color(layers), "paint")
+        layers.render_color_index = 2
+        self.assertEqual(render_color(layers), "paint")
+
     def test_manual_texture_space_overrides_bounds_on_undeformed_meshes(self):
         mesh = Stub(use_auto_texspace=False, texspace_location=(1, -2, 0), texspace_size=(2, 4, 1))
         bounds = (np.zeros(3), np.ones(3))

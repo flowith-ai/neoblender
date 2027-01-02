@@ -100,6 +100,38 @@ def checked_paths(ps, obj, first, count, step, build):
     return pages
 
 
+def curve_batches(offsets, material):
+    """Group equal strides per slot, retaining source indices for shader randoms."""
+    count = np.diff(offsets)
+    if len(material) != len(count) or np.any(count < 0) or offsets[0] != 0:
+        raise ValueError("invalid curve offsets")
+    order = np.lexsort((count, material))
+    boundaries = np.flatnonzero((np.diff(count[order]) != 0) | (np.diff(material[order]) != 0))
+    for ids in np.split(order, boundaries + 1):
+        if len(ids) and count[ids[0]] >= 2:
+            yield int(material[ids[0]]), int(count[ids[0]]), ids
+
+
+def pack_curves(coords, root, radii):
+    # Modern curves have explicit per-point radii and may pass through the
+    # origin. Never apply legacy zero sentinel or particle taper rules here.
+    n, step, _ = coords.shape
+    distance = np.zeros((n, step), np.float32)
+    distance[:, 1:] = np.linalg.norm(np.diff(coords, axis=1), axis=2).cumsum(axis=1)
+    length = distance[:, -1].copy()
+    root[:, 2] = length
+    distance /= np.maximum(length[:, None], 1.0e-12)
+    points = np.empty((n, step + 2, 4), "<f4")
+    points[:, 1:-1, :3] = coords
+    points[:, 1:-1, 3] = np.maximum(radii, 0)
+    lost = length <= 1e-8
+    points[lost, :, 3] = 0
+    points[:, 0] = points[:, 1]
+    points[:, -1] = points[:, -2]
+    arcs = np.pad(distance, ((0, 0), (1, 1)), mode="edge")
+    return root, points, arcs, int(lost.sum())
+
+
 def pack_paths(coords, root, profile):
     """Never touch RNA in workers. Keep all strands in emitter order."""
     ni, step, _ = coords.shape
@@ -153,10 +185,10 @@ class StrandWriter:
         for array, stream in zip((a, b, c), self.files, strict=True):
             array.tofile(stream)
 
-    def append(self, coords, root, profile):
+    def append(self, coords, root, profile, *, modern=False):
         if len(self.pending) >= 5:
             self.drain()
-        self.pending.append(self.pool.submit(pack_paths, coords, root, profile))
+        self.pending.append(self.pool.submit(pack_curves if modern else pack_paths, coords, root, profile))
 
     def __enter__(self):
         return self

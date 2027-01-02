@@ -8,6 +8,25 @@ from compat_math import pair_coefficients
 from node_graph import Unsupported, enum, require
 
 
+def disconnect_muted(tree):
+    # RNA reports is_linked even for a disabled wire. Normalize the disposable
+    # tree before the compiler builds its link index or a fragment gets baked.
+    muted = [link for link in tree.links if link.is_muted]
+    if not muted:
+        return
+    outputs = [link.to_node for link in muted if link.to_node.type == "OUTPUT_MATERIAL"]
+    for link in muted:
+        tree.links.remove(link)
+    for output in outputs:
+        if any(socket.is_linked for socket in output.inputs[:2]):
+            continue
+        # A disabled last closure still covers the surface. Avoid the
+        # missing-material fallback, which would give it a gray diffuse BSDF.
+        black = tree.nodes.new("ShaderNodeEmission")
+        black.inputs["Strength"].default_value = 0.0
+        tree.links.new(black.outputs[0], output.inputs[0])
+
+
 def output_view(mat, output, part):
     # Both evaluators reference the original node links and values. This
     # read-only view presents one output domain to the single-domain compiler.
@@ -265,7 +284,7 @@ class ProjectSurface(Surface):
         ):
             # Instances and shutter samples can each use a different basis.
             mode = enum(node.vector_type, "POINT VECTOR NORMAL") + 3 * int(node.convert_from == "WORLD")
-            return self.emit("object_transform", [self.input(node.inputs[0], shift)], mode)
+            return self.emit("object_transform", [self.input(node.inputs["Vector"], shift)], mode)
         if not node.mute and node.type == "VECTOR_ROTATE":
             return self._visit(node, self._rotation, node, shift)
         if node.type == "TEX_WHITE_NOISE" and node.noise_dimensions == "2D" and not node.mute:
@@ -356,7 +375,8 @@ class ProjectSurface(Surface):
         normal = node.vector_type == "NORMAL"
         if normal:
             matrix = matrix.to_3x3().inverted_safe().transposed()
-        src = self.input(node.inputs[0], shift)
+        # Blender 5.3 can put a disabled LightIndex before Vector.
+        src = self.input(node.inputs["Vector"], shift)
         result = self.emit(
             "combine",
             [
