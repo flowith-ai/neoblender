@@ -2681,12 +2681,8 @@ fn render_inner<'scope>(
             // bands of a group. Commit the next band before waiting on the
             // previous one, so the GPU never idles while this thread wakes,
             // reads counts and encodes. Sizing lags by one measured band.
-            let pipelined = ((wave && !serial_bands && continuations.is_some())
-                || (!wave && dense_curves && replayable))
-                && !deferred
-                && !split
-                && !profile
-                && !debug_interval;
+            let pipelined =
+                wave && !deferred && !split && !profile && !debug_interval && !serial_bands && continuations.is_some();
             let mut serial_tail = false;
             let mut inflight: Option<QueuedBand> = None;
             let mut sequence = 0usize;
@@ -2738,7 +2734,7 @@ fn render_inner<'scope>(
                             end
                         } else {
                             if dense_curves && !wave && phase == 0 {
-                                scheduler.groom_rows(first_row, end - first_row)
+                                scheduler.groom_rows(first_row, end - first_row, throttle.get().active())
                             } else {
                                 scheduler.next(first_row, end - first_row)
                             }
