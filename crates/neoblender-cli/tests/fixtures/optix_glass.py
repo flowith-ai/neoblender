@@ -35,8 +35,10 @@ tree, output = sheet("Transmission", 0, 0, 8)
 red = tree.nodes.new("ShaderNodeEmission")
 red.inputs["Color"].default_value = (1, 0, 0, 1)
 tree.links.new(red.outputs[0], output)
+panes = []
 for x, ior in ((-1, 1.0), (1, 1.5)):
     tree, output = sheet("Pane", x, 1, 1.9)
+    panes.append((tree, output))
     glass = tree.nodes.new("ShaderNodeBsdfGlass")
     glass.inputs["Color"].default_value = (1, 1, 1, 1)
     glass.inputs["IOR"].default_value = ior
@@ -52,3 +54,22 @@ for x, ior in ((-1, 1.0), (1, 1.5)):
         tree.links.new(mix.outputs[0], output)
 
 bpy.ops.wm.save_as_mainfile(filepath=str(Path(sys.argv[-1]) / "glass.blend"))
+
+# Keep the red card and blue world. Reverse two mirror leaves on the right
+# pane so reservoir order and importance are tested independently.
+for (tree, output), colors in zip(panes, ((0.1, 0.7), (0.7, 0.1))):
+    mirrors = tree.nodes.new("ShaderNodeMixShader")
+    mirrors.inputs[0].default_value = 0.5
+    for socket, value in zip(mirrors.inputs[1:], colors):
+        gloss = tree.nodes.new("ShaderNodeBsdfAnisotropic")
+        gloss.inputs["Color"].default_value = (value, value, value, 1)
+        gloss.inputs["Roughness"].default_value = 0
+        tree.links.new(gloss.outputs[0], socket)
+    clear = tree.nodes.new("ShaderNodeBsdfTransparent")
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    mix.inputs[0].default_value = 0.5
+    tree.links.new(clear.outputs[0], mix.inputs[1])
+    tree.links.new(mirrors.outputs[0], mix.inputs[2])
+    tree.links.new(mix.outputs[0], output)
+
+bpy.ops.wm.save_as_mainfile(filepath=str(Path(sys.argv[-1]) / "mirrors.blend"))

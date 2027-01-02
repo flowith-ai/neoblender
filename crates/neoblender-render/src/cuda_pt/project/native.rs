@@ -454,7 +454,7 @@ fn material(
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;
         let limit = match kind {
             0 => "Principled (no anisotropy, sheen or thin film)",
-            1 => "Diffuse (Lambert)",
+            1 => "Diffuse (Lambert, rough diffuse in shared GGX pairs)",
             2 => "Glossy (isotropic GGX or Beckmann)",
             3 => "Glass (GGX)",
             4 => "Refraction (GGX glass)",

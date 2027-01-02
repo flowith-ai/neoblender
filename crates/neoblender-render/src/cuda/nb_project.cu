@@ -398,6 +398,30 @@ NB_INLINE float4 fiber_eval(const Surface &s, float3 wi, float3 wo, bool sampled
     float pdf = az * s.rough / (2.f * ci * (delta * delta + s.rough * s.rough) * (bounds.y - bounds.x));
     return f4(s.base * pdf, pdf);
 }
+// Energy-preserving Oren-Nayar (EON) for the diffuse half of the fused
+// Diffuse/GGX closure. Work in terms of lost directional energy to avoid
+// subtracting nearly equal floats at small roughness. The rationalized
+// form of (1 - sin^3)/cos is finite at grazing angles.
+NB_INLINE float diffuse_loss(float mu) {
+    float d = sqrtf(fmaxf(0.f, 1.f - mu * mu));
+    return .5f * PI_F - 2.f / 3.f -
+           d * (acosf(mu) - 2.f / 3.f - d * mu + 2.f / 3.f * mu * (d + 1.f / (1.f + d)));
+}
+// The shared closure already includes Lambert. Correct the response for
+// both direct and sampled directions while keeping its cosine proposal.
+NB_COLD float3 rough_diffuse_delta(const Closure &cl, const Surface &s, float3 wi, float3 wo) {
+    float l = sat(dot(cl.n_diff, wo)), v = sat(dot(cl.n_diff, wi));
+    if (l == 0.f || dot(cl.ng, wo) < 0.f) return f3(0.f);
+    float tangent = dot(wi, wo) - l * v;
+    if (tangent > 0.f) tangent /= fmaxf(v, l);
+    constexpr float k = .5f * PI_F - 2.f / 3.f;
+    float b = s.diffuse_sigma / (PI_F + s.diffuse_sigma * k);
+    float avg_loss = b * (k - (TAU_F - 5.6f) / 3.f);
+    float3 rho = clamp3(cl.wt[S_DIFF] / s.diffuse_weight, 0.f, 1.f);
+    float3 recovery = divide3(rho, f3(1.f) - rho * avg_loss);
+    float gain = INV_PI_F * (1.f - avg_loss) / avg_loss * (b * diffuse_loss(l)) * (b * diffuse_loss(v));
+    return (cl.wt[S_DIFF] * l) * (f3(b * (tangent - k * INV_PI_F)) + recovery * gain);
+}
 NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, float3 wo) {
     if (s.hair) return fiber_eval(s, wi, wo, false);
     if (s.velvet) {
@@ -411,7 +435,11 @@ NB_INLINE float4 project_eval(const Closure &cl, const Surface &s, float3 wi, fl
         float G = sat(2.f * fmaxf(nh / vh, 1.e-5f) * fminf(ci, co));
         return f4(s.base * (.25f * D * G / ci), .5f * INV_PI_F);
     }
-    if (!s.beckmann) return eval_closure(cl, wi, s.translucent ? -wo : wo);
+    if (!s.beckmann) {
+        float4 value = eval_closure(cl, wi, s.translucent ? -wo : wo);
+        if (s.diffuse_sigma >= 1.e-5f) value += f4(rough_diffuse_delta(cl, s, wi, wo), 0.f);
+        return value;
+    }
     float3 n = cl.n_spec, h = safe_normalize(wi + wo);
     float ci = dot(n, wi), co = dot(n, wo), ch = dot(n, h), vh = dot(wi, h);
     if (ci <= 0 || co <= 0 || ch <= 0 || vh <= 0 || dot(cl.ng, wo) <= 0) return f4(f3(0.f), 0.f);
@@ -447,7 +475,11 @@ NB_INLINE bool project_sample(const Closure &cl, const Surface &s, float3 wi, fl
         label = L_DIFFUSE;
         return pdf > 0.f && !is_zero(f);
     }
-    if (!s.beckmann) return sample_closure(cl, wi, u, wo, f, pdf, label);
+    if (!s.beckmann) {
+        if (!sample_closure(cl, wi, u, wo, f, pdf, label)) return false;
+        if (s.diffuse_sigma >= 1.e-5f) f += rough_diffuse_delta(cl, s, wi, wo);
+        return true;
+    }
     float3 t, b;
     make_frame(cl.n_spec, t, b);
     float r = fmaxf(.0005f, cl.alpha[S_METAL]) * sqrtf(-logf(1.f - u.y));
@@ -636,6 +668,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     float start = cam[0][3] * camera_scale, end = cam[3][3] * camera_scale;
     float3 tp = f3(1.f), radiance = f3(0.f);
     unsigned depth = 0, mask = 1, ray = 1, transparent = 0, counts[3] = {};
+    float min_pdf = 1.e20f;
     float previous = 0.f, coverage = 1.f;
     bool in_volume = info.camera_glow[3] > 0.f;
     // Keep the residual of one stratified variate along a chain of
@@ -717,7 +750,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         }
         float pass = maxc(s.pass);
         if (pass > 0.f) {
-            float probability = pass / (pass + s.weight);
+            float probability = pass / (pass + s.surface_mass);
             if (branch < 0.f) branch = next1(rng);
             if (probability == 1.f || branch < probability) {
                 branch /= probability;
@@ -736,7 +769,13 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         float3 f, wo;
         float pdf = 1.f;
         unsigned label;
-        bool delta = project_delta(s);
+        // With both types of caustics disabled, regularize indirect glass
+        // using Blender's Filter Glossy setting and the path's minimum PDF.
+        // Leave intentional sharp caustics and index-matched glass alone.
+        float blur = 0.f;
+        if (s.glass && !cam[8][2] && !cam[8][3] && cam[7][2] > 0.f)
+            blur = .5f * sqrtf(fmaxf(0.f, 1.f - min_pdf / cam[7][2]));
+        bool delta = project_delta(s) && (!blur || (s.glass && s.eta == 1.f));
         if (delta) {
             if (branch < 0.f) branch = next1(rng);
             if (depth >= unsigned(cam[6][0]) || !delta_sample(s, q, branch, wo, f, label)) break;
@@ -749,7 +788,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             mat.p2[0] = s.coat_rough;
             Aov aux;
             aov_clear(aux);
-            Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, 0.f, false, aux, s.metal, f3(0.f),
+            Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, blur, false, aux, s.metal, f3(0.f),
                                        false, f3(1.f), s.coat_normal, s.spec_level);
             // Glossy has a constant reflectance. Principled metallic has a
             // view-dependent Fresnel term and a distinct multiscatter gain.
@@ -810,6 +849,8 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                             unsigned bit = trans ? 8u : i == S_DIFF ? 2u : 4u;
                             if ((l.mask & bit) && cl.sw[i] > 0.f) visible += xyz(eval_slot(cl, i, q.wi, l.dir, trans));
                         }
+                        if (s.diffuse_sigma >= 1.e-5f && (l.mask & 2u))
+                            visible += rough_diffuse_delta(cl, s, q.wi, l.dir);
                         f = f4(visible, f.w);
                     }
                 }
@@ -840,6 +881,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             if (next1(rng) >= survive) break;
             tp *= 1.f / survive;
         }
+        if (!delta) min_pdf = fminf(min_pdf, pdf);
         previous = delta ? 0.f : pdf;
         mask = label == L_DIFFUSE ? 2 : label == L_GLOSSY ? 4 : 8;
         ray = mask == 2 ? 36 : mask == 4 ? 40 : 64;

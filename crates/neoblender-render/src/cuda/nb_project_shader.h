@@ -466,7 +466,7 @@ NB_INLINE float4 value_at(const float4 *values, unsigned prim, float3 w) {
 }
 struct Surface {
     float3 base, n, coat_normal, emission, pass, diffuse;
-    float spec_level;
+    float spec_level, surface_mass, diffuse_sigma, diffuse_weight;
     float3 fiber;
     float azimuth, offset;
     bool hair;
@@ -791,6 +791,11 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
     Surface s = {};
     s.n = q.n;
     const float4 *leaves = op;
+    // A diffuse reflection sets both Is Diffuse Ray and Is Reflection Ray.
+    // Suppress disabled caustic lobes before selection, including the fused
+    // evaluation below. A transparent continuation keeps its ray flags.
+    bool reflective = ray != 36u || project.info.camera[8][2] > 0.f;
+    bool refractive = ray != 36u || project.info.camera[8][3] > 0.f;
     float total = 0.f;
     const float *choice = nullptr;
     bool mapped = false;
@@ -835,6 +840,13 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
             w *= alpha;
             s.emission += xyz(SOCKET(23)) * (w * SOCKET(24).x);
         }
+        // Keep the null-vs-surface split independent of lobe importance.
+        // A dark perfect mirror in a mix needs fewer draws. Divide its
+        // response by the same factor after reservoir selection.
+        s.surface_mass += w;
+        if (k == 2 && SOCKET(3).x == 0.f && g[11].y > 1.f) w *= avg3(base);
+        if ((!reflective && k == 2) || (!refractive && k == 4) || (!reflective && !refractive && k == 3))
+            continue;
         if (w <= 0) continue;
         total += w;
         // Reservoir selection with a remapped uniform variate.
@@ -852,7 +864,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
 #undef SOCKET
     }
     s.weight = total;
-    if (choice && g[11].y == 2.f) {
+    if (reflective && choice && g[11].y == 2.f) {
         // A diffuse/GGX pair with a common normal fits the existing closure.
         // Evaluate both lobes on every light draw. Selecting just the glossy
         // leaf occasionally gives rare mirror hits the full surface weight.
@@ -865,6 +877,8 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
             if (wd > 0 && wg > 0 && di[2] == gi[2] && regs[unsigned(gi[3])].x > 0 &&
                 regs[unsigned(di[27])].x == 0 && maxc(xyz(regs[unsigned(di[1])])) > 0) {
                 s.diffuse = max3(f3(0.f), xyz(regs[unsigned(di[1])])) * wd;
+                s.diffuse_sigma = sat(regs[unsigned(di[3])].x);
+                s.diffuse_weight = wd;
                 choice = gi;
                 kind = 2;
                 s.glossy = true;
@@ -876,6 +890,9 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
 #define SOCKET(k) regs[unsigned(choice[k])]
         s.base = max3(f3(0.f), xyz(SOCKET(1)));
         if (!is_zero(s.diffuse)) s.base *= SOCKET(0).x;
+        // Correct throughput, keeping the albedo guide in material space.
+        if (kind == 2 && SOCKET(3).x == 0.f && g[11].y > 1.f && avg3(s.base) > 0.f)
+            s.weight *= 1.f / avg3(s.base);
         s.rough = sat(SOCKET(3).x);
         s.metal = kind == 2 ? 1.f : kind == 0 ? sat(SOCKET(5).x) : 0.f;
         s.eta = kind == 0 || kind == 3 || kind == 4 ? fmaxf(.01f, SOCKET(4).x) : 1.f;
@@ -885,6 +902,10 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         float3 cn = xyz(SOCKET(12));
         s.coat_normal = is_zero(cn) ? q.n : safe_normalize(cn);
         s.spec_level = kind == 0 ? SOCKET(16).x : .5f;
+        if (kind == 0 && !reflective) {
+            s.spec_level = 0.f;
+            s.coat = 0.f;
+        }
         float3 n = xyz(SOCKET(2));
         // A tangent-space normal can point below the smooth horizon at
         // grazing incidence. Replacing it with q.n erases dark texels.
