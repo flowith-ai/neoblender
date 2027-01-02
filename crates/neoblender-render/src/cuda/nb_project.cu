@@ -462,7 +462,7 @@ NB_INLINE bool scatter_surface(ProjectHit hit, const Surface &s, SurfacePoint &q
 NB_INLINE bool project_delta(const Surface &s) {
     return (s.glass && s.eta == 1.f) || ((s.glass || s.glossy) && s.rough == 0.f);
 }
-NB_INLINE bool delta_sample(const Surface &s, const SurfacePoint &q, float draw, float3 &wo, float3 &f,
+NB_INLINE bool delta_sample(const Surface &s, const SurfacePoint &q, float &draw, float3 &wo, float3 &f,
                             unsigned &label) {
     f = s.base;
     if (s.glass && s.eta == 1.f) {
@@ -478,11 +478,13 @@ NB_INLINE bool delta_sample(const Surface &s, const SurfacePoint &q, float draw,
         if (s.refract && fc.y <= 0.f) return false;
         // A Glass BSDF applies the same tint to both Fresnel branches.
         // Sampling proportional to each term cancels it in throughput.
-        if (s.refract || draw >= fc.x) {
+        if (s.refract || (fc.x < 1.f && draw >= fc.x)) {
+            if (!s.refract) draw = (draw - fc.x) / (1.f - fc.x);
             wo = safe_normalize(n * (mu / eta - fc.y) - q.wi / eta);
             label = L_TRANSMIT;
             return dot(q.ng, wo) < 0.f;
         }
+        draw /= fc.x;
     }
     wo = n * (2.f * mu) - q.wi;
     label = L_GLOSSY;
@@ -511,6 +513,11 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     float3 tp = f3(1.f), radiance = f3(0.f);
     unsigned depth = 0, mask = 1, ray = 1, transparent = 0, counts[3] = {};
     float previous = 0.f, coverage = 1.f;
+    // Keep the residual of one stratified variate along a chain of
+    // null and delta interfaces. Independent decisions at every pane
+    // destroy stratification of rare paths (e.g. Fresnel reflection
+    // through a Transparent/Glass mix). Refresh after continuous draws.
+    float branch = -1.f;
     bool extended = info.planes > 3;
     if (extended) film[3].w += 1.f;
     for (unsigned step = 0; step < 512; ++step) {
@@ -572,7 +579,9 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         float pass = maxc(s.pass);
         if (pass > 0.f) {
             float probability = pass / (pass + s.weight);
-            if (next1(rng) < probability) {
+            if (branch < 0.f) branch = next1(rng);
+            if (probability == 1.f || branch < probability) {
+                branch /= probability;
                 if (++transparent > unsigned(cam[7][0])) break;
                 if (provisional) film[1].w = 1.e10f;
                 tp *= s.pass / probability;
@@ -580,6 +589,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                 start = hit.t + fmaxf(hit.t * 1.e-6f, 1.e-6f);
                 continue;
             }
+            branch = (branch - probability) / (1.f - probability);
             tp *= 1.f / (1.f - probability);
         }
         if (s.weight <= 0.f || depth >= unsigned(cam[6][0]) + 1) break;
@@ -589,8 +599,10 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         unsigned label;
         bool delta = project_delta(s);
         if (delta) {
-            if (depth >= unsigned(cam[6][0]) || !delta_sample(s, q, next1(rng), wo, f, label)) break;
+            if (branch < 0.f) branch = next1(rng);
+            if (depth >= unsigned(cam[6][0]) || !delta_sample(s, q, branch, wo, f, label)) break;
         } else {
+            branch = -1.f;
             NbMatG mat = {};
             mat.p1[1] = s.eta;
             mat.p1[2] = s.trans;
