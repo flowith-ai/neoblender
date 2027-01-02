@@ -178,7 +178,8 @@ struct ProjectGpu {
         temp.free();
     }
 
-    void run(const ProjectInfo &info, const ProjectBuffers &src, const size_t *bytes, float *dst, double *seconds, ProjectClock::time_point setup) {
+    void run(const ProjectInfo &info, const ProjectBuffers &src, const size_t *bytes, float *dst, double *seconds,
+             ProjectClock::time_point setup, int (*cancelled)()) {
         ProjectLaunch p = {};
         p.core.tab = g.tab.ptr;
         p.core.sobol = g.sobol.ptr;
@@ -211,6 +212,8 @@ struct ProjectGpu {
         if (!rows) rows = 1;
         for (p.sample = 0; p.sample < info.samples; ++p.sample) {
             for (p.first = 0; p.first < info.height; p.first += rows) {
+                // All preceding launches have completed at this point.
+                if (cancelled && cancelled()) fail("render interrupted");
                 p.rows = std::min(rows, info.height - p.first);
                 upload(params, &p, sizeof p, g.stream);
                 // The global render lock protects the reusable timing events.
@@ -233,16 +236,17 @@ struct ProjectGpu {
 } // namespace
 
 extern "C" int nbc_project(const char *ptx, size_t size, const ProjectInfo *info, const ProjectBuffers *src,
-                           const size_t *bytes, float *film, double *seconds, char *err, int errlen) {
+                           const size_t *bytes, float *film, double *seconds, int (*cancelled)(), char *err, int errlen) {
     auto setup = ProjectClock::now();
     std::lock_guard<std::mutex> lk(g.mu);
     try {
+        if (cancelled && cancelled()) fail("render interrupted");
         make_current();
         ProjectGpu gpu;
         auto start = ProjectClock::now();
         gpu.compile(ptx, size, bytes[3] != 0);
         seconds[0] = project_seconds(start);
-        gpu.run(*info, *src, bytes, film, seconds, setup);
+        gpu.run(*info, *src, bytes, film, seconds, setup, cancelled);
         return 0;
     } catch (const Fail &f) {
         set_err(err, errlen, f.msg);

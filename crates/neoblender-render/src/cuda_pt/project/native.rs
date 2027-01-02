@@ -99,6 +99,7 @@ unsafe extern "C" {
         bytes: *const usize,
         film: *mut f32,
         seconds: *mut f64,
+        cancelled: Option<extern "C" fn() -> i32>,
         error: *mut u8,
         capacity: i32,
     ) -> i32;
@@ -386,7 +387,14 @@ fn mesh(s: &Asset, m: &Material, sizes: [usize; 4]) -> Result<Mesh, String> {
     })
 }
 
-pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value, String> {
+/// Poll a non-blocking cancellation callback between bounded launches.
+pub fn render_interruptible(
+    dir: &Path,
+    samples: u32,
+    seed: u32,
+    strict: bool,
+    cancelled: Option<extern "C" fn() -> i32>,
+) -> Result<Value, String> {
     let start = std::time::Instant::now();
     let file = fs::File::open(dir.join("native.json")).map_err(|e| e.to_string())?;
     let spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
@@ -577,6 +585,7 @@ pub fn render(dir: &Path, samples: u32, seed: u32, strict: bool) -> Result<Value
             bytes.as_ptr(),
             film.as_mut_ptr().cast(),
             seconds.as_mut_ptr(),
+            cancelled,
             error.as_mut_ptr(),
             error.len() as i32,
         )
