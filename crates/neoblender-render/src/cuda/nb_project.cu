@@ -67,7 +67,7 @@ NB_INLINE float3 visibility(float3 o, float3 d, float limit, unsigned depth, flo
         ProjectMesh m = project_mesh(h.inst);
         if (!(m.flags & 1)) return f3(0.f);
         SurfacePoint q = project_point(h, o + d * h.t, -d, m);
-        Surface s = project_surface(h, q, 2u, depth, 0.f, window);
+        Surface s = project_surface(h, q, 2u, depth, 0.f, window, SHADOW);
         throughput *= s.pass;
         if (maxc(throughput) < .0001f) return f3(0.f);
         start = h.t + fmaxf(1.e-6f, h.t * 2.e-6f);
@@ -228,7 +228,7 @@ NB_INLINE ProjectLight draw_emitter(float3 p, unsigned depth, float4 u, float2 w
     SurfacePoint q = project_point(h, target, -sample.dir, m);
     sample.pdf = mesh_pdf(lo, h.t, dot(q.ng, q.wi));
     if (sample.pdf <= 0.f) return sample;
-    Surface s = project_surface(h, q, 36u, depth + 1, u.w, window);
+    Surface s = project_surface(h, q, 36u, depth + 1, u.w, window, EMISSION);
     sample.energy = s.emission / sample.pdf;
     sample.shadow = true;
     sample.mask = unsigned(a[13]);
@@ -565,6 +565,13 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     if (extended) film[3].w += 1.f;
     for (unsigned step = 0; step < 512; ++step) {
         ProjectHit hit = nearest(o, d, start, end, mask);
+        // Coalesce divergent path continuations before invoking the node
+        // interpreter. The hint is advisory. Keep the actual hit and the
+        // original sample stream intact on both SER and older devices.
+        if (depth != 0) {
+            unsigned key = hit.inst == ~0u ? 0u : 1u + (hash_u32(project_mesh(hit.inst).shader) & 127u);
+            optixReorder(key, 8);
+        }
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
                                   tp, cam[8][depth > 1 ? 1 : 0]);
         if (hit.inst == ~0u) {

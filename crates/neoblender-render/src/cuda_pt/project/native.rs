@@ -156,6 +156,47 @@ struct Material {
     power: f32,
 }
 
+// Project-only annotations on the validated program. Shadow rays consume
+// null transmission, sampled mesh lights consume radiance. Mark the reverse
+// dependency closure of those outputs in spare header components. Keep the
+// shared program layout, register numbers and texture payloads intact.
+fn mark_dependencies(rows: &mut [Row]) {
+    const SHADOW: u8 = 1;
+    const LIGHT: u8 = 2;
+    let count = rows[11][0] as usize;
+    let mut uses = [0_u8; 192];
+    let mut headers = [0; 192];
+    // Register zero also fills unused entries in the operand vectors.
+    uses[0] = SHADOW | LIGHT;
+    let mut i = 12;
+    for header in &mut headers[..count] {
+        *header = i;
+        i += 4 + rows[i][2] as usize;
+    }
+    for _ in 0..rows[11][1] as usize {
+        let (shadow, light): (&[usize], &[usize]) = match rows[i][0] as u32 {
+            0 => (&[0, 7], &[0, 7, 23, 24]),
+            6 => (&[0, 1], &[]),
+            7 => (&[], &[0, 1, 24]),
+            11..=13 => (&[0], &[]),
+            _ => (&[], &[]),
+        };
+        for (bit, sockets) in [(SHADOW, shadow), (LIGHT, light)] {
+            for &k in sockets {
+                uses[rows[i + 1 + k / 4][k % 4] as usize] |= bit;
+            }
+        }
+        i += 8;
+    }
+    for (dst, &i) in headers[..count].iter().enumerate().rev() {
+        let mask = uses[dst];
+        rows[i][3] = f32::from((SHADOW | LIGHT) ^ mask);
+        for &arg in rows[i + 1..i + 4].iter().flatten() {
+            uses[arg as usize] |= mask;
+        }
+    }
+}
+
 // Keep diagnostics next to the interpreter's accepted subset. A node outside
 // it cannot silently turn into a zero-valued socket.
 fn material(
@@ -237,7 +278,8 @@ fn material(
         }
         &replacement
     };
-    let program = Program::read_instanced(dir, input, atlas)?;
+    let mut program = Program::read_instanced(dir, input, atlas)?;
+    mark_dependencies(&mut program.rows);
     let mut emissive = false;
     for leaf in graph["leaves"].as_array().ok_or("missing surface closures")? {
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;

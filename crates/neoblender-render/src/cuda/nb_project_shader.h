@@ -475,11 +475,14 @@ struct Surface {
     float4 scatter;
 };
 
+// Bits correspond to mark_dependencies in project/native.rs. Full hits
+// always run the unfiltered program.
+enum ProjectQuery : unsigned { FULL = 0, SHADOW = 1, EMISSION = 2 };
 // The checked graph is topologically sorted. Evaluate once per hit and
 // sample one closure from the weighted sum; transparent shadow queries
 // instead use the sum of null components.
 NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned ray, unsigned depth, float draw,
-                                float2 window) {
+                                float2 window, ProjectQuery query = FULL) {
     ProjectMesh m = project_mesh(hit.inst);
     const float *inst = project.buf.instance[hit.inst].a;
     const float4 *g = reinterpret_cast<const float4 *>(project.buf.nodes) + m.shader;
@@ -489,7 +492,9 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         const float4 *r = op + 4;
         unsigned code = unsigned(op[0].x), mode = unsigned(op[0].y), len = unsigned(op[0].z);
         const float *in = reinterpret_cast<const float *>(op + 1);
+        bool skip = (unsigned(op->w) & query) != 0;
         op = r + len;
+        if (skip) continue;
         if (code == 0) {
             regs[i] = *r;
             continue;
@@ -792,6 +797,22 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         unsigned k = unsigned(op->x);
         const float *in = reinterpret_cast<const float *>(op + 1);
 #define SOCKET(k) regs[unsigned(in[k])]
+        if (query == SHADOW) {
+            if (k == 6)
+                s.pass += max3(f3(0.f), xyz(SOCKET(1))) * fmaxf(0.f, SOCKET(0).x);
+            else if (k == 0)
+                s.pass += f3(fmaxf(0.f, SOCKET(0).x) * (1.f - sat(SOCKET(7).x)));
+            else if (k >= 11 && k <= 13)
+                s.pass += f3(fmaxf(0.f, SOCKET(0).x));
+            continue;
+        }
+        if (query == EMISSION) {
+            if (k == 7)
+                s.emission += max3(f3(0.f), xyz(SOCKET(1))) * (fmaxf(0.f, SOCKET(0).x) * SOCKET(24).x);
+            else if (k == 0)
+                s.emission += xyz(SOCKET(23)) * (fmaxf(0.f, SOCKET(0).x) * sat(SOCKET(7).x) * SOCKET(24).x);
+            continue;
+        }
         float w = fmaxf(0, SOCKET(0).x);
         float3 base = max3(f3(0.f), xyz(SOCKET(1)));
         if (k == 10) {
