@@ -1902,8 +1902,8 @@ inline void add_lobe(thread const Lobe &l, float3 wi, float3 wo, bool trans,
 }
 
 inline float4 eval_closure(thread const Closure &c, float3 wi, float3 wo, uint sampled=0xffffffffu,
-                           thread float *diffuse_share=nullptr, uint hidden=0u) {
-    bool geo_trans = dot(c.ng, wo) < 0.0f;
+                           thread float *diffuse_share=nullptr, uint hidden=0u, bool smooth_front=false) {
+    bool geo_trans = !smooth_front && dot(c.ng, wo) < 0.0f;
 #ifdef NB_STILL_SIMPLE_DIFFUSE
     // Every eligible lobe evaluates to zero across the surface. The sole
     // diffuse case has unit exit attenuation and still uses its actual
@@ -9078,6 +9078,22 @@ inline bool varying_normal(TriG tri){
     float3 d=abs(float3(tri.n1.xyz)-float3(tri.n0.xyz))+abs(float3(tri.n2.xyz)-float3(tri.n0.xyz));
     return maxc(d)>.001f;
 }
+// At grazing incidence a smooth convex patch can see a light behind
+// the triangle plane. Fit a local height from the three tangent planes.
+// Use the mesh normals before bump mapping. Reject flat faces, sharply
+// tilted normals and points above a vertex tangent plane. Edge differences
+// avoid subtracting large translated positions.
+inline float convex_shadow_height(TriG tri, TriV vertices, float3 bary) {
+    float3 a = float3(tri.n0.xyz), b = float3(tri.n1.xyz), c = float3(tri.n2.xyz);
+    float3 ng = tri.gn.xyz;
+    if (all(a == b) && all(a == c)) return 0.f;
+    if (min(dot(a, ng), min(dot(b, ng), dot(c, ng))) < 0.9f) return 0.f;
+    float3 dp = bary.y * vertices.e1.xyz + bary.z * vertices.e2.xyz;
+    float3 h = float3(dot(-dp, a), dot(vertices.e1.xyz - dp, b), dot(vertices.e2.xyz - dp, c));
+    if (any(h < 0.f)) return 0.f;
+    return 0.5f * dot(bary, h);
+}
+
 kernel void wf_shade(constant Params &P [[buffer(0)]],
                      device const TriG *tris [[buffer(1)]],
                      device const TriV *triv [[buffer(2)]],
@@ -9597,20 +9613,42 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                 sample_light(c, p, u_light, ls, proposal_n, s,camera_ray,GuideLobe{wi,rough,m.p1.x}) &&
                 !reflect_all && !(projected_parent && ls.emitter == lamp) && !(mapped && bounce-start<cap && m.p1.z>0.f && isfinite(ls.dist))) {
                 if (ls.pdf > 0.0f && !is_zero(ls.le)) {
-                    float4 fe = eval_closure(cl, wi, ls.dir, 0xffffffffu, nullptr, ls.hidden);
+                    float lift = 0.f;
+                    // Test the unperturbed surface as well: a bump on a flat
+                    // face must never turn a back light into a front light.
+                    if ((P.env_solid >> 7) && !backfacing && !overlay && !has_vol &&
+                        ls.emitter < P.n_lights && m.p2.y == 0.f &&
+                        m.p1.z <= WEIGHT_CUTOFF && m.p1.x <= WEIGHT_CUTOFF && m.p1.w <= WEIGHT_CUTOFF &&
+                        dot(ng, ls.dir) < 0.f && dot(nraw, ls.dir) > 0.f && dot(n, ls.dir) > 0.f) {
+                        lift = convex_shadow_height(tri, c.triv[htri], float3(wgt, wh.yz));
+                    }
+                    float4 fe = eval_closure(cl, wi, ls.dir, 0xffffffffu, nullptr, ls.hidden, lift > 0.f);
                     if (!is_zero(fe.xyz)) {
                         float3 tr_med = has_vol ? fog_tr(c,sigma_t,p,ls.dir,ls.dist) : float3(1.0f);
                         if (maxc(tr_med) > 1e-6f) {
-                            float w = ls.mis && !direct_only ? power_heuristic(ls.pdf, fe.w) : 1.0f;
+                            // sample_closure rejects opaque directions below the
+                            // face. There is no competing BSDF sample in this wedge.
+                            float w = ls.mis && !direct_only && lift == 0.f ? power_heuristic(ls.pdf, fe.w) : 1.0f;
                             float3 contrib = tp * tr_med * fe.xyz * ls.le * (w / ls.pdf);
                             if (maxc(contrib) > 1e-6f) {
                                 float3 so = overlay ? overlay_origin(c.triv[htri], p, ls.dir, ng) :
                                     offset_ray(p, dot(ng, ls.dir) >= 0.0f ? ng : -ng);
+                                if (lift > 0.f) {
+                                    float3 shift = ng * lift;
+                                    so = offset_ray(p + shift, ng);
+                                    // Keep the sampled emitter point fixed. All shadow
+                                    // rays still go through the normal occlusion query.
+                                    if (as_type<uint>(ls.dist) < 0x7f800000u) {
+                                        float3 segment = ls.dir * ls.dist - shift;
+                                        ls.dist = length(segment);
+                                        ls.dir = segment / ls.dist;
+                                    }
+                                }
                                 float tmax = isfinite(ls.dist) ? ls.dist * (1.0f - 1e-4f) : INFINITY;
                                 sh.so_tmax = float4(so, tmax);
                                 sh.d_pid = float4(ls.dir, as_type<float>(pid));
                                 sh.c_bclamp = float4(contrib, as_type<float>((bounce & 0xffu) | (n_transp << 8)));
-                                sh_p = float4(p, as_type<float>(htri));
+                                sh_p = float4(lift > 0.f ? p + ng * lift : p, as_type<float>(htri));
                                 emit_shadow = true;
                             }
                         }

@@ -48,39 +48,16 @@ fn tiled_lighting_leaves_the_existing_movie_and_still_flags_alone() {
     }
 }
 
-#[test]
-fn movie_lighting_tiles_cover_the_entire_sobol_interval() {
-    // Exercise the actual shader, including odd tails. Test the random-number
-    // addresses rather than a denoised image where duplicate draws can hide.
-    let Ok(g) = gpu() else { return };
+#[cfg(test)]
+fn shader_probe(name: &str, kernel: &str, inputs: &[[u32; 4]]) -> Option<Vec<[u32; 2]>> {
+    let g = gpu().ok()?;
     objc2::rc::autoreleasepool(|_| {
         let mut source = generic_still_source(&g.shader_defines);
-        source.push_str(
-            r#"
-kernel void tile_addresses(device const uint4 *input [[buffer(0)]],
-                           device uint2 *output [[buffer(1)]], uint i [[thread_position_in_grid]]) {
-    uint4 row = input[i];
-    uint index = lighting_index(row.xy, row.z, row.w);
-    Sampler s = lighting_sampler(row.xy, 42u, index, row.w);
-    output[i] = uint2(s.pixel_seed, s.sample_index);
-}
-"#,
-        );
+        source.push_str(kernel);
         let library = compile_still_library(&g.dev, &source, g.safe_math).unwrap();
-        let function = library
-            .newFunctionWithName(&NSString::from_str("tile_addresses"))
-            .unwrap();
+        let function = library.newFunctionWithName(&NSString::from_str(name)).unwrap();
         let pso = g.dev.newComputePipelineStateWithFunction_error(&function).unwrap();
-        let counts = [63, 64, 65, 72, 96, 127, 128];
-        let mut inputs = Vec::new();
-        for n in counts {
-            for y in 8..12 {
-                for x in 4..8 {
-                    inputs.extend((0..n).map(|si| [x, y, si, strip_flags(n, true) | still_sampling::ALL | 2]));
-                }
-            }
-        }
-        let src = buf_with(&g.dev, &inputs).unwrap();
+        let src = buf_with(&g.dev, inputs).unwrap();
         let dst = buf_with(&g.dev, &vec![[u32::MAX; 2]; inputs.len()]).unwrap();
         let cb = g.queue.commandBuffer().unwrap();
         let enc = cb.computeCommandEncoder().unwrap();
@@ -98,29 +75,88 @@ kernel void tile_addresses(device const uint4 *input [[buffer(0)]],
         enc.dispatchThreads_threadsPerThreadgroup(line(inputs.len()), line(32));
         enc.endEncoding();
         crate::metal_work::commit(&cb).unwrap();
-        wait_auxiliary(
-            &cb,
-            "movie light tile test",
-            &mut crate::metal_budget::Pressure::default(),
-        )
-        .unwrap();
+        wait_auxiliary(&cb, "movie shader probe", &mut crate::metal_budget::Pressure::default()).unwrap();
         // SAFETY: completed shared output with the same stride and length.
-        let mut rows = unsafe { std::slice::from_raw_parts(dst.contents().as_ptr() as *const [u32; 2], inputs.len()) };
-        let seed = rows[0][0];
-        for n in counts {
-            let (tile, rest) = rows.split_at(16 * n as usize);
-            rows = rest;
-            if n < 64 {
-                assert_ne!(tile[n as usize][0], seed);
-                assert!(tile.iter().enumerate().all(|(i, p)| p[1] == i as u32 % n));
-            } else {
-                assert!(tile.iter().all(|p| p[0] == seed));
-                let mut indices: Vec<_> = tile.iter().map(|p| p[1]).collect();
-                indices.sort_unstable();
-                assert!(indices.into_iter().eq(0..16 * n));
+        Some(unsafe { std::slice::from_raw_parts(dst.contents().as_ptr() as *const [u32; 2], inputs.len()) }.to_vec())
+    })
+}
+
+#[test]
+fn movie_lighting_tiles_cover_the_entire_sobol_interval() {
+    // Check actual shader addresses. Duplicate samples can hide in a denoised image.
+    let kernel = r#"
+kernel void tile_addresses(device const uint4 *input [[buffer(0)]],
+                           device uint2 *output [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    uint4 row = input[i];
+    uint index = lighting_index(row.xy, row.z, row.w);
+    Sampler s = lighting_sampler(row.xy, 42u, index, row.w);
+    output[i] = uint2(s.pixel_seed, s.sample_index);
+}
+"#;
+    let counts = [63, 64, 65, 72, 96, 127, 128];
+    let mut inputs = Vec::new();
+    for n in counts {
+        for y in 8..12 {
+            for x in 4..8 {
+                inputs.extend((0..n).map(|si| [x, y, si, strip_flags(n, true) | still_sampling::ALL | 2]));
             }
         }
-    });
+    }
+
+    let Some(result) = shader_probe("tile_addresses", kernel, &inputs) else {
+        return;
+    };
+    let mut rows = result.as_slice();
+    let seed = rows[0][0];
+    for n in counts {
+        let (tile, rest) = rows.split_at(16 * n as usize);
+        rows = rest;
+        if n < 64 {
+            assert_ne!(tile[n as usize][0], seed);
+            assert!(tile.iter().enumerate().all(|(i, p)| p[1] == i as u32 % n));
+        } else {
+            assert!(tile.iter().all(|p| p[0] == seed));
+            let mut indices: Vec<_> = tile.iter().map(|p| p[1]).collect();
+            indices.sort_unstable();
+            assert!(indices.into_iter().eq(0..16 * n));
+        }
+    }
+}
+
+#[test]
+fn grazing_shadow_uses_a_local_convex_patch_only() {
+    // Same barycentrics on convex, concave, flat and sharply tilted patches.
+    // Translating a tiny face far from the origin must not change its height.
+    let kernel = r#"
+kernel void shadow_patch(device const uint4 *input [[buffer(0)]],
+                         device uint2 *output [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    float slope = as_type<float>(input[i].x);
+    float3 g = float3(0, 0, 1);
+    TriG tri = {};
+    tri.gn.xyz = g;
+    tri.n0 = half4(half3(g), 0.h);
+    tri.n1 = half4(half3(normalize(float3(slope, 0, 1))), 0.h);
+    tri.n2 = half4(half3(normalize(float3(0, slope, 1))), 0.h);
+    TriV face = {};
+    face.e1.x = 0.01f;
+    face.e2.y = 0.01f;
+    float3 bary = float3(0.5f, 0.25f, 0.25f);
+    float local_h = convex_shadow_height(tri, face, bary);
+    face.v0.xyz = float3(1.e6f);
+    output[i] = as_type<uint2>(float2(local_h, convex_shadow_height(tri, face, bary)));
+}
+"#;
+    let inputs = [0.2_f32, -0.2, 0., 1.].map(|s| [s.to_bits(), 0, 0, 0]);
+    let Some(out) = shader_probe("shadow_patch", kernel, &inputs) else {
+        return;
+    };
+    for v in &out {
+        assert_eq!(v[0], v[1]);
+    }
+    let height = f32::from_bits(out[0][0]);
+    let expected = 0.25 * 0.0075 * 0.2 / 1.04_f32.sqrt();
+    assert!((height - expected).abs() < 1.0e-6_f32, "{height}");
+    assert_eq!(out[1..], [[0; 2]; 3]);
 }
 
 pub(super) fn strip_flags(samples: u32, has_transmission: bool) -> u32 {
