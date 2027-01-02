@@ -160,11 +160,11 @@ NB_INLINE float lamp_area(const float4 *l) {
     return l[1].w * l[2].w * (k == 4 ? .25f * PI_F : 1.f);
 }
 
-NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth) {
+NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth, bool uniform) {
     unsigned flags = unsigned(l[4].w), limit = flags >> 7;
     if (limit && depth >= limit) return 0;
     unsigned kind = unsigned(l[0].w);
-    if (depth == 0 && (project.info.flags & 64u)) return 1.f;
+    if (uniform) return 1.f;
     float power = maxc(xyz(l[4]));
     if (kind == 2) return power;
     float3 delta = xyz(l[0]) - p;
@@ -174,14 +174,13 @@ NB_INLINE float lamp_weight(const float4 *l, float3 p, unsigned depth) {
     float scale = point ? .25f : fmaxf(.02f, dot(-safe_normalize(delta), xyz(l[3])));
     return power * scale * INV_PI_F / fmaxf(.000001f, r2 + size * (point ? size : l[2].w));
 }
-NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
+NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u, bool uniform) {
     ProjectLight sample = {};
     const float4 *lights = reinterpret_cast<const float4 *>(project.buf.lights);
-    bool uniform = depth == 0 && (project.info.flags & 64u);
     float total = uniform ? float(project.info.lamps) : 0.f;
     if (!uniform)
         for (unsigned i = 0; i < project.info.lamps; i++)
-            total += lamp_weight(lights + 7 * i, p, depth);
+            total += lamp_weight(lights + 7 * i, p, depth, false);
     if (total <= 0.f) return sample;
     float draw = u.x * total;
     // Direct sampling of a uniform lamp index avoids two linear scans.
@@ -189,7 +188,10 @@ NB_INLINE ProjectLight draw_lamp(float3 p, unsigned depth, float4 u) {
     draw -= float(first);
     for (unsigned i = first; i < project.info.lamps; ++i) {
         const float4 *l = lights + 7 * i;
-        float mass = lamp_weight(l, p, depth);
+        float mass = lamp_weight(l, p, depth, uniform);
+        // The index has already been sampled. If that light has reached
+        // its bounce cap, skipping to the next index would bias its PDF.
+        if (uniform && mass <= 0.f) return sample;
         draw -= mass;
         if (mass <= 0 || draw > 0.f) continue;
         sample.energy = xyz(l[4]) * (total / mass);
@@ -306,7 +308,7 @@ NB_INLINE float light_density(float conditional) {
 // A BSDF can also see the emitting disk or rectangle, including through
 // mirror reflections. Combine both proposals with the same area Jacobian.
 NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool miss, unsigned mask, unsigned depth,
-                               float pdf, float3 throughput, float clamp) {
+                               float pdf, float3 throughput, float clamp, bool uniform) {
     const float4 *lights = reinterpret_cast<const float4 *>(project.buf.lights);
     float3 sum = f3(0.f);
     float total = 0.f;
@@ -348,14 +350,14 @@ NB_INLINE float3 lamp_radiance(float3 p, float3 d, float start, float end, bool 
         }
         if (pdf > 0.f) {
             if (total == 0.f) {
-                if (depth == 1 && (project.info.flags & 64u))
+                if (uniform)
                     total = float(project.info.lamps);
                 else
                     for (unsigned j = 0; j < project.info.lamps; j++)
-                        total += lamp_weight(lights + 7 * j, p, depth - 1);
+                        total += lamp_weight(lights + 7 * j, p, depth - 1, false);
             }
             if (total > 0.f) {
-                float conditional = lamp_weight(l, p, depth - 1) / (total * area * jac);
+                float conditional = lamp_weight(l, p, depth - 1, uniform) / (total * area * jac);
                 gain *= power_mis(pdf, light_density(conditional));
             }
         }
@@ -668,7 +670,11 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
     float start = cam[0][3] * camera_scale, end = cam[3][3] * camera_scale;
     float3 tp = f3(1.f), radiance = f3(0.f);
     unsigned depth = 0, mask = 1, ray = 1, transparent = 0, counts[3] = {};
-    float min_pdf = 1.e20f;
+    constexpr float no_continuous_sample = 1.e20f;
+    float min_pdf = no_continuous_sample;
+    // The BSDF hit must compete with the very distribution used for
+    // the last light draw, including through a chain of null interfaces.
+    bool uniform = false;
     float previous = 0.f, coverage = 1.f;
     bool in_volume = info.camera_glow[3] > 0.f;
     // Keep the residual of one stratified variate along a chain of
@@ -689,7 +695,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         // light families the extra work still pays for early regrouping.
         if (!(info.features & PROJECT_ONE_DRAW) || (depth && hit.inst != ~0u)) optixReorder(key, 8);
         radiance += lamp_radiance(o, d, start, hit.inst == ~0u ? end : hit.t, hit.inst == ~0u, mask, depth, previous,
-                                  tp, cam[8][depth > 1 ? 1 : 0]);
+                                  tp, cam[8][depth > 1 ? 1 : 0], uniform);
         // Integrate only to the first visible surface or the far clip.
         // Transparent surfaces retain the medium and update throughput.
         if (mask == 1 && in_volume) {
@@ -821,6 +827,11 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             if (!(info.features & PROJECT_NO_WALK) && s.scatter.w > 0.f && !scatter_surface(hit, s, q, cl, tp, rng))
                 break;
             bool single = info.features & PROJECT_ONE_DRAW;
+            // A delta interface (e.g. a pane) cannot connect to a light.
+            // For paired proposals, keep the camera distribution and split
+            // the clamp at the first surface that can sample light. Only a
+            // continuous sample has lowered min_pdf from its initial value.
+            uniform = (info.flags & 64u) && (!depth || (!single && min_pdf == no_continuous_sample));
             for (unsigned index = 0; index < (single ? 1u : 2u); ++index) {
                 unsigned light = single ? unsigned(!info.lamps) : index;
                 if (!(light ? info.emitters : info.lamps)) continue;
@@ -830,7 +841,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                     u.x = 2.f * u.x - float(light);
                     ++rng.group; // Keep subsequent BSDF dimensions aligned with two draws.
                 }
-                ProjectLight l = light ? draw_emitter(q.p, depth, u, window) : draw_lamp(q.p, depth, u);
+                ProjectLight l = light ? draw_emitter(q.p, depth, u, window) : draw_lamp(q.p, depth, u, uniform);
                 if (mixed_draw()) {
                     l.energy *= 2.f;
                     l.pdf *= .5f;
@@ -864,9 +875,8 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
                     float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
                     contribution *= visibility(org, l.dir, limit, depth, window);
                 }
-                // Split the clamp only when both proposals are actually drawn.
                 float limit = cam[8][depth ? 1 : 0];
-                if (!single && !depth && info.lamps && info.emitters && (info.flags & 64u)) limit *= .5f;
+                if (!single && uniform) limit *= .5f;
                 radiance += project_clamp(contribution, limit);
             }
             if (depth >= unsigned(cam[6][0])) break;
