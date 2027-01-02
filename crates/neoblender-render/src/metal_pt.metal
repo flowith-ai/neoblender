@@ -134,22 +134,22 @@ constant bool FC_SHADE_RAYS = FC_INLINE_RAYS || FC_RIG_FOG;
 constant bool FC_SHADE_RAYS = FC_RIG_FOG;
 #endif
 #ifdef NB_STILL_EXTRAS
-// Only the ordinary still wavefront sets this bit, from the current
+// Only the ordinary directional wavefront sets this bit, from the current
 // scene's Transport. Unrelated kernels retain the dynamic choice.
 constant bool FC_WF_DIRECTIONAL [[function_constant(19)]];
 constant bool WF_DIRECTIONAL = is_function_constant_defined(FC_WF_DIRECTIONAL) && FC_WF_DIRECTIONAL;
 // Only the eligible still wf_shade pipeline needs the primary-emitter tag.
 constant bool FC_WF_EMITTERS [[function_constant(20)]];
 #endif
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
 // Maximum number of nonempty packed lobes, proven from the material table.
 constant uint FC_WF_LOBE_LIMIT [[function_constant(21)]];
 constant uint WF_LOBE_LIMIT = is_function_constant_defined(FC_WF_LOBE_LIMIT) ? FC_WF_LOBE_LIMIT : 0u;
-// Both host-side lobe bounds exclude graph, fiber, translucent,
-// sheen and cone closures. Preserve the glass branch for transmission.
-// Only opaque materials may reject every back-side direction.
-constant bool WF_PLAIN_MATERIAL = WF_LOBE_LIMIT != 0u;
-constant bool WF_PLAIN_OPAQUE = WF_PLAIN_MATERIAL && !FC_HAS_TRANSMISSION;
+// The host proves ordinary_lobes() for fixed directional slots as
+// well as bounding the packed path. Neither can contain graph-only
+// closures. Keep coats and glass, including back-side transmission.
+constant bool WF_PLAIN_MATERIAL = WF_LOBE_LIMIT != 0u || (WF_DIRECTIONAL && FC_FIXED_LOBES);
+constant bool WF_PLAIN_OPAQUE = WF_LOBE_LIMIT != 0u && !FC_HAS_TRANSMISSION;
 constant bool FC_WF_BUMP_VISIBILITY [[function_constant(22)]];
 constant bool WF_BUMP_VISIBILITY = is_function_constant_defined(FC_WF_BUMP_VISIBILITY) ? FC_WF_BUMP_VISIBILITY : false;
 #endif
@@ -212,6 +212,9 @@ struct AliasEntry { float prob; uint alias; };
 constant uint STILL_ORDERED = 8u;
 constant uint STILL_RECEIVER = 16u;
 constant uint STILL_QUALITY = 32u;
+#ifdef NB_STILL_EXTRAS
+constant uint MOVIE_ROUGH_CONTINUATION = 64u;
+#endif
 struct TriG { float4 gn; half4 n0, n1, n2; uint mat, obj; };
 struct TriV { float4 v0, e1, e2; };
 // base = (rgb, roughness); p1 = (metallic, ior, transmission, coat); p2 = (coat_rough, transparency, bump_strength, bump_distance)
@@ -1335,7 +1338,7 @@ inline Closure build_closure(bool directional, uint caustics, device const MatG 
     float alpha0 = rough * rough;
     float metallic_in = metal, ior_in = surface_ior, trans_in = m.p1.z, coat_in = second ? m.p2.w : m.p1.w;
 
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     if (!WF_PLAIN_MATERIAL && ((m.flags & 256u) || (second && sheen_layer.w > 0.f))) {
 #else
     if ((m.flags & 256u) || (second && sheen_layer.w > 0.f)) {
@@ -1383,7 +1386,7 @@ inline Closure build_closure(bool directional, uint caustics, device const MatG 
     float coat_entry = w.x;
     if (!SIMPLE_SURFACES && !is_zero(emission)) c.emission = emission * w;
 
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     if (!WF_PLAIN_MATERIAL && (m.flags & 512u)) {
 #else
     if (m.flags & 512u) {
@@ -1398,7 +1401,7 @@ inline Closure build_closure(bool directional, uint caustics, device const MatG 
     float mu = max(dot(wi, sn), 0.0f);
     float3 cb = clamp(base, 0.0f, 1.0f);
 
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     if (!WF_PLAIN_MATERIAL && (m.flags & 4096u)) {
 #else
     if (m.flags & 4096u) {
@@ -1420,7 +1423,7 @@ inline Closure build_closure(bool directional, uint caustics, device const MatG 
         float s = pow(1.0f - mu, 5.0f);
         float3 alb = mix(cb, float3(1.0f), s);
         Lobe l; l.kind = K_METAL; l.n = sn; l.alpha = max(alpha0, blur); l.eta = 1.0f; l.tint = cb;
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
         if (!WF_PLAIN_MATERIAL && (m.flags & 32u)) {
 #else
         if (m.flags & 32u) {
@@ -1608,7 +1611,7 @@ inline float bump_visibility(float3 reference,float3 normal,float3 wo) {
 inline float4 eval_lobe(thread const Lobe &l, float3 wi, float3 wo, bool geo_trans, bool directional = false) {
     if (l.kind != K_DIFFUSE && l.kind <= K_GLASS && l.alpha == 0.f) return float4(0);
     float3 n = l.n;
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     if (!WF_PLAIN_MATERIAL) {
 #endif
     if (l.kind == K_FIBER) return fiber_eval(l,wi,wo);
@@ -1643,7 +1646,7 @@ inline float4 eval_lobe(thread const Lobe &l, float3 wi, float3 wo, bool geo_tra
         float pdf=avg*INV_PI_F;
         return float4(l.weight*pdf,pdf);
     }
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     }
 #endif
     if (l.kind == K_DIFFUSE) {
@@ -2138,20 +2141,20 @@ inline bool sample_closure(thread const Ctx &ctx, thread const Closure &c, float
         label = L_GLOSSY;
     } else
 #endif
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     if (!WF_PLAIN_MATERIAL && l.kind == K_FIBER) {
 #else
     if (l.kind == K_FIBER) {
 #endif
         wo=fiber_sample(l,wi,u,label);
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     } else if (!WF_PLAIN_MATERIAL && l.kind == K_TRANSLUCENT) {
 #else
     } else if (l.kind == K_TRANSLUCENT) {
 #endif
         wo = -to_world(sample_cos_hemisphere(u.y,u.z),t,b,l.n);
         label = L_TRANSMIT;
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     } else if (!WF_PLAIN_MATERIAL && l.kind == K_SHEEN) {
 #else
     } else if (l.kind == K_SHEEN) {
@@ -2161,7 +2164,7 @@ inline bool sample_closure(thread const Ctx &ctx, thread const Closure &c, float
         float3 v = sample_cos_hemisphere(u.y,u.z);
         wo = safe_normalize(t*(v.x-l.eta*v.z) + b*v.y + l.n*(l.alpha*v.z));
         label = L_DIFFUSE;
-#ifdef NB_PACKED_LOBES
+#ifdef NB_STILL_EXTRAS
     } else if(!WF_PLAIN_MATERIAL && l.kind==K_CONE){
 #else
     } else if(l.kind==K_CONE){
@@ -9627,6 +9630,22 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
             }
             tp *= f * (1.0f / pdf);
             if (maxc(tp) <= 0.0f || !isfinite(tp.x)) break;
+#ifdef NB_STILL_EXTRAS
+            // Direct lighting is already in the shadow queue. Spend fewer
+            // secondary rays on broad opaque dielectrics. Do not thin paths
+            // through glass, metal, coats, sharp reflections or open guides.
+            if (WF_DIRECTIONAL && (P.env_solid & MOVIE_ROUGH_CONTINUATION) && camera_ray &&
+                !FC_HAS_VOLUME && !FC_HAS_TRANSPARENT && !aov_open && rough >= 0.5f &&
+                m.p1.x <= WEIGHT_CUTOFF && m.p1.z <= WEIGHT_CUTOFF && m.p1.w <= WEIGHT_CUTOFF &&
+                (label == L_DIFFUSE || label == L_GLOSSY)) {
+                // A separate scramble keeps the surviving bounce dimensions
+                // unchanged. survive_surface divides throughput by probability.
+                Sampler lottery = s;
+                lottery.pixel_seed ^= 0x632be59bu;
+                float prob = clamp(sqrt(maxc(fabs(tp))), 0.25f, 1.f);
+                if (!survive_surface(tp, lottery, prob)) break;
+            }
+#endif
             bounce += 1u;
             if (bounce > P.max_bounce) terminate_next = true;
             if (label == L_DIFFUSE) { n_diff += 1u; if (n_diff > P.transport.diffuse) terminate_next = true; }

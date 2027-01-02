@@ -19,7 +19,26 @@ impl ShutterGrid {
     }
 }
 
-const PATHS: usize = 1 << 20;
+pub(super) const PATHS: usize = 1 << 20;
+
+// Separate from still_sampling::ALL: only dense, fixed-rate movie strips.
+// Keep at least sixteen expected continuations at the 1/4 probability floor.
+const ROUGH_CONTINUATION: u32 = 1 << 6;
+
+pub(super) fn continuation_flag(samples: u32) -> u32 {
+    if samples >= 64 {
+        ROUGH_CONTINUATION
+    } else {
+        0
+    }
+}
+
+#[test]
+fn movie_continuation_never_selects_a_sky_or_still_sampler() {
+    assert_eq!(continuation_flag(63), 0);
+    assert_ne!(continuation_flag(64), 0);
+    assert_eq!(continuation_flag(96) & (still_sampling::ALL | 7), 0);
+}
 
 // A full-resolution film previously occupied one wavefront plane per
 // sample. Process several planes of a shorter strip in the same space.
@@ -33,11 +52,11 @@ pub(super) fn strip_batch(width: usize, height: usize, samples: u32) -> u32 {
 }
 
 #[test]
-fn grouped_movie_strips_fit_the_original_queue_and_cover_short_tails() {
+fn grouped_movie_strips_fit_the_scratch_queue_and_cover_short_tails() {
     assert_eq!(strip_batch(1280, 720, 64), 1);
     assert_eq!(strip_batch(PATHS / 64 + 1, 96, 64), 1);
     for (width, height) in [(1920, 1080), (3840, 2160), (1971, 1081), (16384, 64)] {
-        for samples in [1, 3, 8, 16, 31, 65, 71] {
+        for samples in [1, 3, 8, 16, 31, 65, 71, 72, 96] {
             let step = strip_batch(width, height, samples);
             assert_eq!(step, samples.min(if width <= 8192 { 16 } else { 8 }));
             let mut film = Film::default();

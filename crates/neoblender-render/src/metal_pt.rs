@@ -11497,6 +11497,32 @@ impl GpuAnimSession {
             )?;
             let full_batch = animation_batch_limit(paced, false, anim_wf_batch(npx, prefix, 0, 0.));
             let need_paths = (lanes * batch as usize).max(if prefix > 0 { npx * full_batch as usize } else { 0 });
+            // The recoverable fixed-rate movie pass owns an unshared film
+            // and visits every pixel once per sample. No temporal history,
+            // shutter packets, adaptive sampling or sparse repair here.
+            let strip_batch = if recover
+                && self.quality_flags != 0
+                && separate_filter
+                && !paced
+                && !has_volume
+                && cam1.is_none()
+                && sample_start == 0
+                && sample_count == total_spp
+                && batch == 1
+            {
+                movie::strip_batch(w as usize, h as usize, pass1_spp)
+            } else {
+                batch
+            };
+            // A grouped strip resolves into the full-size film before the next
+            // strip starts. Only path scratch is local to a strip. Sparse and
+            // temporal passes still need the original plane-sized allocation.
+            let need_paths = if strip_batch > batch {
+                params.env_solid |= movie::continuation_flag(pass1_spp);
+                need_paths.min(movie::PATHS)
+            } else {
+                need_paths
+            };
             let mut wf_guard = g.wf_pool.lock().map_err(|_| "wf pool lock")?;
             let need_alloc = wf_guard.as_ref().map_or(true, |p| p.cap_paths < need_paths);
             if need_alloc {
@@ -11531,23 +11557,6 @@ impl GpuAnimSession {
             // Never allocate extra space or expose stale lanes from a different image.
             let available = need_paths.max(wf.cap_paths.min(npx));
             let compact_limit = if paced { batch } else { u32::MAX };
-            // The recoverable fixed-rate movie pass owns an unshared film
-            // and visits every pixel once per sample. No temporal history,
-            // shutter packets, adaptive sampling or sparse repair here.
-            let strip_batch = if recover
-                && self.quality_flags != 0
-                && separate_filter
-                && !paced
-                && !has_volume
-                && cam1.is_none()
-                && sample_start == 0
-                && sample_count == total_spp
-                && batch == 1
-            {
-                movie::strip_batch(w as usize, h as usize, pass1_spp)
-            } else {
-                batch
-            };
             let mut batches =
                 temporal::batches(plan, npx, pass1_spp, strip_batch, full_batch, available, compact_limit).peekable();
             while let Some(step) = batches.peek() {
