@@ -14,6 +14,7 @@ from generated_coords import (
     request_rest_positions,
     volume_coordinates,
 )
+from instance_fields import InstanceFields
 from light_links import Receivers
 from light_range import area_spread, emission_profile, lamp_flags, light_strength
 from node_graph import require
@@ -278,7 +279,8 @@ def random_id(instance):
 
 
 def check_view(dg):
-    global current_object, receivers, render_camera
+    global current_object, receivers, render_camera, instance_fields
+    instance_fields = InstanceFields()
     receivers = Receivers(dg.objects, notes)
     render_camera = camera = dg.scene_eval.camera
     current_object = camera.name_full

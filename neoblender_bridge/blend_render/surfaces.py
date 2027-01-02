@@ -95,6 +95,14 @@ class ProjectSurface(Surface):
             self.omit_bump = True
             self.issues.append(f"{error}: skipping bump derivatives to preserve surface color")
             result = self._material(mat)
+        if hasattr(self, "instance_sources"):
+            used = []
+            for i, op in enumerate(result["node_graph"]["ops"]):
+                if op[0] == "instance_value":
+                    name, node = self.instance_sources[op[1] // 8]
+                    op[1] %= 8
+                    used.append((i, name, node))
+            result["instance_fields"] = used
         result["input_nodes"] = self.sources
         output = mat.node_tree.get_output_node("CYCLES")
         surface = output.inputs[0]
@@ -263,6 +271,15 @@ class ProjectSurface(Surface):
         if not node.mute and node.type == "UVMAP" and node.uv_map and shift:
             require(not node.from_instancer, "instancer UV")
             return self._shifted_uv(node.uv_map, shift)
+        if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "INSTANCER":
+            require(bool(node.attribute_name), "empty instancer attribute")
+            if not hasattr(self, "instance_sources"):
+                self.instance_sources = []
+            pair = (node.attribute_name, node.name)
+            if pair not in self.instance_sources:
+                self.instance_sources.append(pair)
+            mode = enum(out.name, "Color Vector Fac Alpha Factor")
+            return self.emit("instance_value", mode=8 * self.instance_sources.index(pair) + mode)
         if not node.mute and node.type == "ATTRIBUTE" and node.attribute_type == "OBJECT":
             return self.channel(
                 "object",

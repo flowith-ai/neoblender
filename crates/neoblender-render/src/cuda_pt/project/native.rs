@@ -386,7 +386,7 @@ fn material(
                 approximations.insert("subsurface (isotropic legacy Random Walk only, other profiles use diffuse)");
             }
             "constant" | "scalar" | "weight" | "combine" | "channel" | "attribute" | "fresnel" | "channel_data"
-            | "gamma" | "brightness" | "ramp" | "window" => (),
+            | "gamma" | "brightness" | "ramp" | "window" | "instance_value" => (),
             "image" | "image8" => (),
             "noise" if mode & 12 != 0 => {
                 approximations.insert("1D or 2D noise (sampled as a 3D field)");

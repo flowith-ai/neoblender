@@ -631,6 +631,9 @@ struct NodePoint {
 #endif
     device const float4 *channels;
     uint channelStride;
+#ifdef NB_PROJECT_CAPTURE
+    float owner;
+#endif
 #if NB_GENERATED_SHIFT
     float4 restStep;
 #endif
@@ -1207,6 +1210,18 @@ __attribute__((always_inline)) inline void node_op(device const float4 *g,thread
             break;
         }
 #ifdef NB_PROJECT_CAPTURE
+#if NB_HAS_OP(55)
+        case 55: {
+            // Sorted by source placement, shared by all copies of this mesh.
+            uint lo=0,hi=len;
+            while(lo<hi){
+                uint mid=(lo+hi)/2;
+                if(rows[mid].x<q.owner)lo=mid+1;else hi=mid;
+            }
+            val=lo<len&&rows[lo].x==q.owner?rows[lo].yzw:float3(0);
+            break;
+        }
+#endif
 #ifdef NB_OBJECT_TRANSFORM
         case 54:
             // Points translate, vectors do not, normals use the inverse

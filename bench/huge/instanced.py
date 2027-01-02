@@ -920,7 +920,7 @@ def modern_curves(o):
 
 
 @timed
-def place(ids, matrix, o, rnd):
+def place(ids, matrix, o, rnd, instance=None):
     if not ids:
         return
     # Own the matrix before the depsgraph iterator advances. Pack a whole
@@ -931,6 +931,10 @@ def place(ids, matrix, o, rnd):
         mask |= project.receivers.mask(o) << 6
     placement = stats["placements"] + len(records) + 1 if project else 0
     for i in ids:
+        if project and instance is not None:
+            material = materials[assets[i]["mat"]]
+            if material.get("instance_fields"):
+                project.instance_fields.bind(instance, placement, material, project.notes, project.strict)
         if project and i in project.domains:
             project.place_domain(i, stats["placements"] + len(records), o, matrix)
         records.append((cols, (i, mask, rnd, placement)))
@@ -1191,7 +1195,7 @@ class Export(bpy.types.RenderEngine):
                                 seen[key] = mesh_object(o, mesh) if mesh else []
                             finally:
                                 o.to_mesh_clear()
-                        place(seen[key], matrix, o, project.random_id(i))
+                        place(seen[key], matrix, o, project.random_id(i), i)
                     elif o.type == "MESH":
                         stats["mesh_records"] = stats.get("mesh_records", 0) + 1
                         key = (o.original.as_pointer(), o.data.as_pointer())
@@ -1202,12 +1206,13 @@ class Export(bpy.types.RenderEngine):
                             matrix,
                             o,
                             project.random_id(i) if project else (i.random_id & 0xFFFFFFFF) / 4294967296.0,
+                            i,
                         )
                     elif project and o.type == "CURVES":
                         key = (o.original.as_pointer(), o.data.as_pointer())
                         if key not in seen:
                             seen[key] = modern_curves(o)
-                        place(seen[key], matrix, o, project.random_id(i))
+                        place(seen[key], matrix, o, project.random_id(i), i)
                     elif o.type in ("VOLUME", "POINTCLOUD", "CURVES", "META"):
                         message = f"{o.name_full}: unsupported {o.type} geometry"
                         if not project or project.strict:

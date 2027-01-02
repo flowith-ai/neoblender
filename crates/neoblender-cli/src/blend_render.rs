@@ -149,6 +149,7 @@ mod project {
         "neoblender_bridge/blend_render/pencil.py",
         "neoblender_bridge/blend_render/fallback_camera.py",
         "neoblender_bridge/blend_render/generated_coords.py",
+        "neoblender_bridge/blend_render/instance_fields.py",
         "neoblender_bridge/blend_render/light_range.py",
         "neoblender_bridge/blend_render/lamp_texture.py",
         "neoblender_bridge/blend_render/world.py",

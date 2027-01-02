@@ -600,6 +600,16 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
                              : fresnel_dielectric(mu, q.back ? 1.f / eta : eta).x);
             break;
         }
+        case 55: {
+            unsigned lo = 0, hi = len;
+            while (lo < hi) {
+                unsigned mid = (lo + hi) / 2;
+                if (r[mid].x < inst[15]) lo = mid + 1;
+                else hi = mid;
+            }
+            v = lo < len && r[lo].x == inst[15] ? f3(r[lo].y, r[lo].z, r[lo].w) : f3(0.f);
+            break;
+        }
         case 12:
         case 42: {
             float4 x = q.color;

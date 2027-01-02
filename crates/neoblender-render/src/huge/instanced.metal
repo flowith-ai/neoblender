@@ -232,6 +232,9 @@ __attribute__((always_inline)) inline NodePoint project_point(thread const Scene
     ProjectPlacement inst=b.places[h.instance_id];
     ProjectMesh mesh=b.mesh[uint(inst.mesh)];
     q.random=inst.random;
+#ifdef NB_PROJECT_CAPTURE
+    q.owner=inst.objectID;
+#endif
     q.p=r.origin+h.distance*r.direction;
     q.wi=-r.direction;
     q.emitter=inst.offset;
