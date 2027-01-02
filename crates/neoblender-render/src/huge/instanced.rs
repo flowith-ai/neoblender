@@ -1535,7 +1535,19 @@ fn render_inner<'scope>(
         if let Some(bounds) = walk_bounds::build(&spec.assets, data, vertices) {
             // The high bit of the table address signals five extra floats
             // per placement. The program table itself is bounded below 2^31.
-            let slabs = walk_bounds::with_slabs(&spec.assets, data, vertices, &bounds);
+            // Profiling owns the two high instance bits. Otherwise the
+            // one-placement-per-owner slab proof also permits coarse
+            // filtering in hardware before the exact ownership check.
+            let slabs = if profile {
+                None
+            } else {
+                walk_bounds::with_slabs(&spec.assets, data, vertices, &bounds)
+            };
+            if slabs.is_some() {
+                for (index, inst) in descriptors.iter_mut().enumerate() {
+                    inst.mask = walk_bounds::visibility(inst.mask, index);
+                }
+            }
             walk_bounds = f32::from_bits(shading.len() as u32 | (u32::from(slabs.is_some()) << 31));
             shading.extend(slabs.unwrap_or(bounds));
         }

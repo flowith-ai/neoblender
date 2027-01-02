@@ -1,3 +1,13 @@
+/// Preserve all six regular ray bits and never resurrect hidden geometry.
+/// The two spare bits partition distinct owners, with collisions allowed.
+pub(super) fn visibility(mask: u32, index: usize) -> u32 {
+    if mask == 0 {
+        0
+    } else {
+        mask | (64 << (index & 1))
+    }
+}
+
 /// Conservative world bounds, including every material slot of the
 /// originating object. Never use texture-space bounds for geometry.
 pub(super) fn build(assets: &[super::Shape], places: &[u8], corners: &[u8]) -> Option<Vec<f32>> {
@@ -143,6 +153,18 @@ mod tests {
 
     fn bytes<const N: usize>(rows: &[[f32; N]]) -> Vec<u8> {
         rows.iter().flatten().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn placement_filter_preserves_existing_visibility() {
+        for mask in 0..64 {
+            for id in 0..8 {
+                let encoded = super::visibility(mask, id);
+                assert_eq!(encoded & 63, mask);
+                assert_eq!(encoded & (64 << (id & 1)) != 0, mask != 0);
+                assert_eq!(encoded & (64 << ((id + 1) & 1)), 0);
+            }
+        }
     }
 
     #[test]

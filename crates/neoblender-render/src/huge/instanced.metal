@@ -2213,7 +2213,14 @@ __attribute__((noinline)) bool walk_legacy(SceneAS as,thread const SceneBuffers 
             intersection_params params;
             params.force_opacity(forced_opacity::non_opaque);
             intersection_query<triangle_data,instancing,curve_data> query;
-            query.reset(segment,as,63u,params);
+            // Only slab entries have exactly one placement per owner.
+            // Retain the exact test below for all collisions in a bucket.
+#ifdef NB_PROJECT_CAPTURE
+            uint visibility=(bounds>>31u)?(64u<<(source.instance_id&1u)):63u;
+#else
+            constexpr uint visibility=63u;
+#endif
+            query.reset(segment,as,visibility,params);
             while(query.next()){
                 if(query.get_candidate_intersection_type()!=intersection_type::triangle)continue;
                 uint2 key=source_ids(b,query.get_candidate_instance_id(),query.get_candidate_primitive_id());
