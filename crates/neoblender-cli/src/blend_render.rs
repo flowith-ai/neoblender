@@ -106,6 +106,7 @@ mod metal {
 
     const MODULES: &[(&str, &str)] = &bridge![
         "bench/huge/instanced.py",
+        "neoblender_bridge/blend_render/recapture.py",
         "bench/huge/atlas_surface.py",
         "bench/huge/export_cache.py",
         "bench/huge/strand_cache.py",
@@ -210,7 +211,6 @@ mod metal {
         // both logs to a private file: a full stdout pipe must never block
         // the ready signal. Scratch owns the child on every error path.
         fn read_project(&mut self, job: &Value) -> Result<(), String> {
-            use std::process::Stdio;
             if job["shutter_index"].as_u64().is_some_and(|i| i != 0)
                 || job["layer"].is_string()
                 || job["blend"]
@@ -222,16 +222,43 @@ mod metal {
             }
             let mut args = job.clone();
             args["retain_writer"] = json!(true);
+            self.start_reader("instanced.py", &args)?;
+            self.await_reader(&self.0.join("writer-ready"))
+        }
+
+        fn start_reader(&mut self, script: &str, args: &Value) -> Result<(), String> {
+            use std::process::Stdio;
             let log = fs::File::create(self.0.join("reader.log")).map_err(|e| e.to_string())?;
             let child = self
-                .command("instanced.py", &args)
+                .command(script, args)
                 .stdin(Stdio::piped())
                 .stdout(log.try_clone().map_err(|e| e.to_string())?)
                 .stderr(log)
                 .spawn()
                 .map_err(|e| format!("could not start Blender: {e}. Set NEOBLENDER_BLENDER to Blender 5.3"))?;
             self.1 = Some(child);
-            let ready = self.0.join("writer-ready");
+            Ok(())
+        }
+
+        // A reader that cannot produce a fixed-topology delta still has
+        // to reload the file. Keep its interpreter for the remaining
+        // samples. Scratch owns it until EOF, including on render errors.
+        fn recapture(&mut self, job: &Value, target: &Path) -> Result<(), String> {
+            use std::io::Write;
+            if self.1.is_none() {
+                self.start_reader("recapture.py", job)?;
+            }
+            let input = self.1.as_mut().unwrap().stdin.as_mut().ok_or("missing shutter input")?;
+            writeln!(input, "{job}").map_err(|e| e.to_string())?;
+            let ready = target.join("snapshot-ready");
+            self.await_reader(&ready)?;
+            ready
+                .is_file()
+                .then_some(())
+                .ok_or_else(|| "shutter reader exited early".into())
+        }
+
+        fn await_reader(&mut self, ready: &Path) -> Result<(), String> {
             while !ready.try_exists().map_err(|e| e.to_string())? {
                 if self
                     .1
@@ -326,11 +353,27 @@ mod metal {
 
     // A shutter sample owns exactly one temporary snapshot. Drop it
     // before asking Blender for the next one, even on early return.
-    fn capture(output: &Path, job: &mut Value, motion: &mut Option<String>) -> Result<(Scratch, Value), String> {
+    fn capture(
+        output: &Path,
+        job: &mut Value,
+        motion: &mut Option<String>,
+        reader: Option<&mut Scratch>,
+    ) -> Result<(Scratch, Value), String> {
         let mut scratch =
             Scratch::new(output).map_err(|e| format!("cannot prepare output {}: {e}", output.display()))?;
         job["out"] = json!(scratch.0);
-        if let Err(error) = scratch.read_project(job) {
+        let read = if let Some(worker) = reader {
+            // A failed worker must not cost us motion blur. Retry once
+            // in a clean process with a new, empty snapshot directory.
+            if worker.recapture(job, &scratch.0).is_err() {
+                drop(scratch);
+                return capture(output, job, motion, None);
+            }
+            Ok(())
+        } else {
+            scratch.read_project(job)
+        };
+        if let Err(error) = read {
             if let Ok(camera) = fs::read_to_string(scratch.0.join("shutter-camera")) {
                 *motion = Some(camera);
             }
@@ -345,7 +388,7 @@ mod metal {
             if job.get("bake_fields").is_none() && fields.as_array().is_some_and(|a| !a.is_empty()) {
                 job["bake_fields"] = fields;
                 drop(scratch);
-                return capture(output, job, motion);
+                return capture(output, job, motion, None);
             }
         }
         if scratch.1.is_some() {
@@ -430,7 +473,7 @@ mod metal {
     ) -> Result<(Scratch, Value, Vec<String>), String> {
         use neoblender_render::huge::instanced;
         let start = std::time::Instant::now();
-        let (mut scratch, mut details) = capture(output, job, motion)?;
+        let (mut scratch, mut details) = capture(output, job, motion, None)?;
         let mut times = Times {
             capture: start.elapsed().as_secs_f64() * 1000.0,
             ..Default::default()
@@ -448,6 +491,11 @@ mod metal {
                 scratch.preload(job, &details);
             }
             let common = shared.then(|| details.clone());
+            let mut reader = if !shared && steps.len() > 2 && details["stroke_geometry"] == true {
+                Scratch::new(output).ok()
+            } else {
+                None
+            };
             for (i, step) in steps.iter().enumerate() {
                 if let Some(snapshot) = &common {
                     details = snapshot.clone();
@@ -456,7 +504,7 @@ mod metal {
                     job["shutter_index"] = json!(i);
                     let next;
                     let begin = std::time::Instant::now();
-                    (scratch, next) = capture(output, job, motion)?;
+                    (scratch, next) = capture(output, job, motion, reader.as_mut())?;
                     times.capture += begin.elapsed().as_secs_f64() * 1000.0;
                     for field in [
                         "shutter",
@@ -479,6 +527,13 @@ mod metal {
                 times.add(&report);
                 record(&mut details, &report, &mut warnings)?;
                 details["shared_filter"] = report["shared_filter"].clone();
+            }
+            // Include reader shutdown in the layer timing, before film
+            // reconstruction and before any subsequent layer can start.
+            if let Some(worker) = reader {
+                let start = std::time::Instant::now();
+                drop(worker);
+                times.capture += start.elapsed().as_secs_f64() * 1000.;
             }
             if !capture_info.is_null() {
                 details["shutter_cache"] = capture_info;
