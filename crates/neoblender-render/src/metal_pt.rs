@@ -7686,7 +7686,7 @@ fn render_attempt(
         // queue and per-command path cap. Resolve still accumulates in
         // film_batch groups and stops at every adaptive boundary. This
         // saves repeated film checkpoint copies on dense glass paths.
-        batch = if quality
+        let group_transmission = quality
             && has_transmission
             && !has_volume
             && !compact
@@ -7699,16 +7699,15 @@ fn render_attempt(
             && film_batch == 1
             && npx >= crate::metal_still::TRACE_PATHS
             && w as usize <= crate::metal_still::TRACE_PATHS / 8
-            && neoblender_ir::envvar::var_os("WF_TILE_PATHS").is_none()
-        {
+            && neoblender_ir::envvar::var_os("WF_TILE_PATHS").is_none();
+        let planes = if group_transmission {
             ordinary_batch.max(8.min(spp))
         } else {
             ordinary_batch
         };
-        if compact || batch > film_batch {
-            params.sample_group = film_batch;
-        }
-        let need_paths = npx * batch as usize;
+        // Select the queue with the original group. Widen the strip only
+        // after the memory check confirms that the large queue fits.
+        let initial_paths = npx * planes as usize;
         // Plain wavefront stills have no cross-strip state. The whole film
         // retains its batch size, but each command reuses the same queue.
         // Volume history, compact passes and specialized eye programs have
@@ -7720,7 +7719,7 @@ fn render_attempt(
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or_else(|| {
-                    if need_paths <= 393_216 {
+                    if initial_paths <= 393_216 {
                         0
                     } else if quality
                         && !track_emitters
@@ -7747,6 +7746,20 @@ fn render_attempt(
         } else {
             queue_limit
         };
+        batch = if group_transmission && queue_limit == QUALITY_QUEUE_PATHS {
+            planes.max(crate::metal_still::transmission_planes(
+                w as usize,
+                npx,
+                spp,
+                queue_limit,
+            ))
+        } else {
+            planes
+        };
+        if compact || batch > film_batch {
+            params.sample_group = film_batch;
+        }
+        let need_paths = npx * batch as usize;
         let queue_paths = crate::metal_still::queue_capacity(w as usize, npx, batch as usize, queue_limit);
         let tiled = queue_paths < need_paths;
         if dbg {
@@ -11518,14 +11531,37 @@ impl GpuAnimSession {
             // Never allocate extra space or expose stale lanes from a different image.
             let available = need_paths.max(wf.cap_paths.min(npx));
             let compact_limit = if paced { batch } else { u32::MAX };
+            // The recoverable fixed-rate movie pass owns an unshared film
+            // and visits every pixel once per sample. No temporal history,
+            // shutter packets, adaptive sampling or sparse repair here.
+            let strip_batch = if recover
+                && self.quality_flags != 0
+                && separate_filter
+                && !paced
+                && !has_volume
+                && cam1.is_none()
+                && sample_start == 0
+                && sample_count == total_spp
+                && batch == 1
+            {
+                movie::strip_batch(w as usize, h as usize, pass1_spp)
+            } else {
+                batch
+            };
             let mut batches =
-                temporal::batches(plan, npx, pass1_spp, batch, full_batch, available, compact_limit).peekable();
+                temporal::batches(plan, npx, pass1_spp, strip_batch, full_batch, available, compact_limit).peekable();
             while let Some(step) = batches.peek() {
                 params.sample_start = sample_start + step.start;
                 params.sample_count = step.samples;
                 let rows = if recover {
                     let (row, rows) = self.movie_film.band(&params, true);
                     params.replay_offset = row as u32;
+                    if strip_batch > batch {
+                        let stride = rows * w as usize;
+                        debug_assert!(stride * params.sample_count as usize <= need_paths);
+                        params.pad_g[0] = stride as u32;
+                        params.sample_group = batch;
+                    }
                     rows
                 } else if step.live == 0 {
                     h as usize
@@ -11757,6 +11793,10 @@ impl GpuAnimSession {
                     cbs.push(cb);
                 }
                 batches.next();
+            }
+            if strip_batch > batch {
+                params.pad_g[0] = 0;
+                params.sample_group = 0;
             }
             params.replay_offset = 0;
             _wf_guard_hold = Some(wf_guard);

@@ -1166,7 +1166,7 @@ fn render_clip_once(
                     if pixels > crate::pathtracer::NN_MAX_PIXELS ||
                         (vopts.temporal_stability && crate::pathtracer::resident_movie(samples, pixels, enabled.as_deref(), || true)));
                 if gpu && candidate {
-                    format!("{settings} metal-movie-oidn-v2 {enabled:?}")
+                    format!("{settings} metal-movie-oidn-v3 {enabled:?}")
                 } else {
                     settings
                 }
@@ -1610,7 +1610,9 @@ fn render_clip_once(
                             match renderer
                                 .try_gpu_frame(scene, fr, cam_end_owned.as_ref(), &subframes, sample_index, pipeline)
                                 .and_then(|pending| {
-                                    if replay_oidn && renderer.stats.denoiser != "oidn-balanced-metal" {
+                                    if replay_oidn
+                                        && renderer.stats.denoiser != crate::pathtracer::movie_filter_name(samples)
+                                    {
                                         Err("Metal OIDN changed during video replay".into())
                                     } else {
                                         Ok(pending)

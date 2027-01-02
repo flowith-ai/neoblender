@@ -529,6 +529,39 @@ fn tile_budget_partial_rows_use_only_real_paths() {
     }
 }
 
+// Large transmission films spend most of their time in the wavefront
+// path. Amortize film snapshots over more sample planes without growing
+// the queue or changing the summation group. Preserve room for a full
+// 8-row workgroup in a filled strip.
+pub(super) fn transmission_planes(width: usize, pixels: usize, samples: u32, queue: usize) -> u32 {
+    let depth = if pixels >= 4 * queue && width <= queue / (8 * 32) {
+        32
+    } else {
+        8
+    };
+    samples.min(depth)
+}
+
+#[test]
+fn transmission_groups_keep_full_workgroups_and_short_tails() {
+    const QUEUE: usize = 1 << 20;
+    assert_eq!(transmission_planes(1920, 1920 * 1080, 96, QUEUE), 8);
+    assert_eq!(transmission_planes(3840, 3840 * 2160, 112, QUEUE), 32);
+    assert_eq!(transmission_planes(4097, 4097 * 2160, 112, QUEUE), 8);
+    for width in [1920, 2731, 3840, 4096, 4097, 8192] {
+        for samples in [1, 7, 9, 32, 49, 112] {
+            let group = transmission_planes(width, width * 2160, samples, QUEUE);
+            assert!(group <= samples);
+            for start in (0..samples).step_by(group as usize) {
+                let count = (samples - start).min(group) as usize;
+                let rows = trace_rows(width, 2160, count, QUEUE).unwrap();
+                assert!(rows >= 8 && rows % 8 == 0);
+                assert!(rows * width * count <= QUEUE);
+            }
+        }
+    }
+}
+
 /// A queue needs one entire row at the original sample depth. Splitting
 /// only spatially preserves the film's per-pixel summation order.
 pub(super) fn queue_capacity(width: usize, pixels: usize, depth: usize, limit: usize) -> usize {

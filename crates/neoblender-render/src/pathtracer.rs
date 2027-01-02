@@ -7946,7 +7946,11 @@ impl Output {
 
     fn filter(self, metal: bool, spp: u32, pixels: usize, transmissive: bool) -> Denoiser {
         if self == Self::MetalOidnMovie {
-            return Denoiser::Oidn;
+            return if symmetric_movie(spp) {
+                Denoiser::OidnQuality
+            } else {
+                Denoiser::Oidn
+            };
         }
         if matches!(self, Self::MetalCyclesStill | Self::MetalQualityStill { .. }) {
             return Denoiser::OidnQuality;
@@ -8007,6 +8011,21 @@ fn resident_metal_still(
         && automatic()
 }
 
+// At high sample counts the sample positions already correlate frames.
+// Resolve two orientations of the current frame. Screen-space history
+// cannot track moving objects under a fixed camera.
+fn symmetric_movie(samples: u32) -> bool {
+    samples >= 64
+}
+
+pub(crate) fn movie_filter_name(samples: u32) -> &'static str {
+    if symmetric_movie(samples) {
+        "oidn-symmetric-metal"
+    } else {
+        "oidn-balanced-metal"
+    }
+}
+
 // Validate the full film before allocating either device. Only use the
 // resident path through UHD when the entire plan fits. A packed sample index leaves
 // 21 low bits for the current sample and 11 for the previous receiver.
@@ -8062,10 +8081,16 @@ fn metal_movie_respects_filter_limits_before_opening_a_device() {
     ] {
         assert!(!resident_movie(samples, pixels, None, || unreachable!()));
     }
+    assert_eq!(movie_filter_name(63), "oidn-balanced-metal");
+    assert_eq!(movie_filter_name(64), "oidn-symmetric-metal");
     assert!(!Output::MetalOidnMovie.is_still());
     assert_eq!(
-        Output::MetalOidnMovie.filter(true, 64, 1920 * 1080, false),
+        Output::MetalOidnMovie.filter(true, 32, 1920 * 1080, false),
         Denoiser::Oidn
+    );
+    assert_eq!(
+        Output::MetalOidnMovie.filter(true, 64, 1920 * 1080, false),
+        Denoiser::OidnQuality
     );
 }
 
@@ -8611,7 +8636,11 @@ fn finish_hdr<E>(
             // OIDN on Metal can slow the next trace on an M6. Use a fixed policy per
             // request and keep the existing preview threshold outside dedicated plans.
             let policy = if output == Output::MetalOidnMovie {
-                OidnDevice::PreferMetalMovie
+                if symmetric_movie(spp) {
+                    OidnDevice::PreferMetalSymmetric
+                } else {
+                    OidnDevice::PreferMetalMovie
+                }
             } else if matches!(output, Output::MetalQualityStill { .. }) {
                 OidnDevice::PreferMetalSymmetric
             } else if output == Output::MetalCyclesStill {
@@ -9488,7 +9517,7 @@ pub(crate) struct AnimPostprocess {
 }
 
 impl AnimPostprocess {
-    fn new(_width: u32, _height: u32, _temporal_stability: bool, _metal_session: bool) -> Self {
+    fn new(_width: u32, _height: u32, _temporal_stability: bool, _metal_post: bool) -> Self {
         Self {
             #[cfg(any(target_os = "macos", feature = "cuda"))]
             display: (ViewTransform::AgX, 0.),
@@ -9498,10 +9527,7 @@ impl AnimPostprocess {
             temporal: _temporal_stability
                 .then(|| crate::temporal::TemporalFilter::new(_width as usize, _height as usize)),
             #[cfg(target_os = "macos")]
-            metal_post: if _metal_session
-                && _temporal_stability
-                && neoblender_ir::envvar::var("ANIM_GPU_POST").map_or(true, |s| s != "0")
-            {
+            metal_post: if _metal_post && neoblender_ir::envvar::var("ANIM_GPU_POST").map_or(true, |s| s != "0") {
                 crate::metal_post::MetalPost::new(_width, _height)
                     .map_err(|e| eprintln!("hb: GPU postprocess: {e}"))
                     .ok()
@@ -9571,7 +9597,12 @@ impl AnimPostprocess {
         if let Some(post) = &mut self.metal_post {
             let start = Instant::now();
             post.prepare_lens(lens);
-            match post.render(&frame_out, cam_main) {
+            let rendered = if self.temporal.is_some() {
+                post.render(&frame_out, cam_main)
+            } else {
+                post.display_only(&frame_out.hdr_color, cam_main, 0.)
+            };
+            match rendered {
                 Ok(image) => {
                     self.tone_ms += start.elapsed().as_secs_f64() * 1e3;
                     return Ok(image);
@@ -10096,7 +10127,13 @@ impl AnimSequenceRenderer {
         let post_temporal = temporal_stability && zero_copy_post.is_none();
         #[cfg(not(target_os = "macos"))]
         let post_temporal = temporal_stability;
-        let postprocess = Some(AnimPostprocess::new(w, h, post_temporal, metal_ok));
+        // Retain Metal AgX even for a frame with no history. In that
+        // case avoid allocating or checkpointing a CPU history buffer.
+        let metal_post = metal_ok && post_temporal;
+        #[cfg(target_os = "macos")]
+        let post_temporal =
+            post_temporal && !(movie_output == Output::MetalOidnMovie && symmetric_movie(samples) && metal_ok);
+        let postprocess = Some(AnimPostprocess::new(w, h, post_temporal, metal_post));
 
         Self {
             #[cfg(any(target_os = "macos", feature = "cuda"))]

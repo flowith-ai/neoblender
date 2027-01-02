@@ -19,6 +19,53 @@ impl ShutterGrid {
     }
 }
 
+const PATHS: usize = 1 << 20;
+
+// A full-resolution film previously occupied one wavefront plane per
+// sample. Process several planes of a shorter strip in the same space.
+// Each plane still resolves separately and in increasing Sobol order.
+pub(super) fn strip_batch(width: usize, height: usize, samples: u32) -> u32 {
+    if width.saturating_mul(height) < PATHS || width > PATHS / (8 * 8) {
+        return 1;
+    }
+    // Even a reduced strip must hold an aligned 8-row workgroup.
+    samples.min(if width <= PATHS / (8 * 16) { 16 } else { 8 })
+}
+
+#[test]
+fn grouped_movie_strips_fit_the_original_queue_and_cover_short_tails() {
+    assert_eq!(strip_batch(1280, 720, 64), 1);
+    assert_eq!(strip_batch(PATHS / 64 + 1, 96, 64), 1);
+    for (width, height) in [(1920, 1080), (3840, 2160), (1971, 1081), (16384, 64)] {
+        for samples in [1, 3, 8, 16, 31, 65, 71] {
+            let step = strip_batch(width, height, samples);
+            assert_eq!(step, samples.min(if width <= 8192 { 16 } else { 8 }));
+            let mut film = Film::default();
+            film.start(height);
+            for start in (0..samples).step_by(step as usize) {
+                let count = (samples - start).min(step);
+                let params = Params {
+                    width: width as u32,
+                    height: height as u32,
+                    sample_count: count,
+                    ..Default::default()
+                };
+                film.row = 0;
+                while film.row < height {
+                    let (row, rows) = film.band(&params, true);
+                    assert_eq!(row, film.row);
+                    assert_eq!(row % 8, 0);
+                    assert!(rows > 0 && row + rows <= height);
+                    assert!(rows * width * count as usize <= PATHS.min(width * height));
+                    film.row += rows;
+                    film.primed |= film.row >= film.cap;
+                }
+                assert_eq!(film.row, height);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Film {
     saved: Vec<u8>,
@@ -70,7 +117,6 @@ impl Film {
     pub fn band(&mut self, params: &Params, wave: bool) -> (usize, usize) {
         // Keep even a first, uncalibrated command bounded. Divide into
         // roughly equal strips instead of leaving one tiny tail per pass.
-        const PATHS: usize = 1 << 20;
         let height = params.height as usize;
         let per_row = params.width as usize * params.sample_count as usize;
         let align = if wave { 8 } else { 1 };
