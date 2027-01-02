@@ -475,6 +475,19 @@ mod tests {
     }
 
     #[test]
+    fn dense_curve_wave_stays_in_measured_rows_and_respects_pressure() {
+        let mut b = Bands::camera(48, 1024, true, false, false);
+        assert_eq!(b.groom_rows(0, 48, false), 4);
+        b.record(0, 12, 6.);
+        assert_eq!(b.groom_rows(0, 48, false), 12);
+        b.record(12, 4, 36.);
+        assert_eq!(b.groom_rows(12, 36, false), 2);
+        assert_eq!(b.groom_rows(16, 32, false), 4);
+        assert_eq!(b.groom_rows(0, 48, true), 2);
+        assert_eq!(b.groom_rows(0, 0, false), 0);
+    }
+
+    #[test]
     fn serial_tail_keeps_the_launch_limits_and_still_backs_off() {
         let mut b = Bands::camera(1024, 512, false, false, false);
         let launch = (b.rate.next, b.rate.cap);

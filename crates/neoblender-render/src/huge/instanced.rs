@@ -1664,8 +1664,12 @@ fn render_inner<'scope>(
         && c.strands < 1 << 16
         && (shadows.fallback || features.legacy_walk);
     let dense_curves = spec.project && c.points >= 1_000_000 && !profile && !optical_tree;
+    // A shadow-VM wave normally has a permanent 4K ceiling. For large
+    // grooms permit the dense-grid ceiling *only* under the local row
+    // budget. Unseen strips retain the original launch bound.
+    let local_groom = dense_curves && !features.portals && (!wave || shadows.fallback);
     let row_limit = if spec.project {
-        let paths = bands::project_paths(wave, shadows.fallback, dense_scene);
+        let paths = bands::project_paths(wave, shadows.fallback && !local_groom, dense_scene);
         // Serial traversal has no stage fence. A strip crossing a dense
         // groom can take several times as long as nearby background rows.
         // Cap expanded paths before committing the full bounce loop.
@@ -2732,12 +2736,10 @@ fn render_inner<'scope>(
                         let first_row = *cursor;
                         let wanted = if profile {
                             end
+                        } else if local_groom && phase == 0 {
+                            scheduler.groom_rows(first_row, end - first_row, throttle.get().active())
                         } else {
-                            if dense_curves && !wave && phase == 0 {
-                                scheduler.groom_rows(first_row, end - first_row, throttle.get().active())
-                            } else {
-                                scheduler.next(first_row, end - first_row)
-                            }
+                            scheduler.next(first_row, end - first_row)
                         };
                         let wanted = wanted.min(row_limit);
                         let wanted = retry.limit(build_budget::Work { rows: wanted, stages }).rows;
@@ -2776,6 +2778,7 @@ fn render_inner<'scope>(
                     // Only join stages after an earlier sample group measured
                     // this same strip. Unseen or slow regions keep both fences.
                     let head = if dense_curves
+                        && phase == 0
                         && wave
                         && !throttle.get().active()
                         && camera.measured_below(first_row, height, 16.)
