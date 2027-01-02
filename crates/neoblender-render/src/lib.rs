@@ -889,6 +889,11 @@ mod tests {
             true,
             RenderDevice::Gpu,
         );
+        assert_eq!(movie.frame_seed(14), movie.frame_seed(15));
+        assert_eq!(movie.frame_seed(0), 42);
+        movie.locked_seed = Some(137);
+        assert_eq!(movie.frame_seed(15), 137);
+        movie.locked_seed = None;
         let a = movie.render_frame(&scene, &first, None, &[], 0);
         let b = movie.render_frame(&scene, &last, None, &[], 1);
         assert_eq!(movie.stats.cpu_frames, 0);

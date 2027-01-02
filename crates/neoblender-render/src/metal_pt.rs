@@ -3636,6 +3636,34 @@ fn still_budget_leaves_room_for_uhd_on_a_small_device() {
     assert!(!still_fits(usize::MAX, 0, 10 << 30));
 }
 
+// UHD movies hold a full film and temporal history while the encoder
+// drains earlier frames. Reserve three still-film equivalents (1,536
+// bytes per pixel) before opening OIDN. Keep the existing floor, device
+// allocation subtraction, user ceiling and macOS pressure checks.
+fn movie_film_units(pixels: usize) -> usize {
+    if pixels > 2_097_152 {
+        pixels.saturating_mul(3)
+    } else {
+        pixels
+    }
+}
+
+pub(crate) fn movie_memory_available(pixels: usize) -> bool {
+    still_memory_available(movie_film_units(pixels))
+}
+
+#[test]
+fn movie_memory_accounts_for_history_and_encoding() {
+    let hd = 1920 * 1080;
+    assert_eq!(movie_film_units(hd), hd);
+    let uhd = movie_film_units(3840 * 2160);
+    let device = 32 << 30;
+    assert!(still_fits(uhd, 2 << 30, device));
+    assert!(!still_fits(uhd, 0, still_budget(device, Some("12288"))));
+    assert!(!still_fits(uhd, 4 << 30, 16 << 30));
+    assert!(!still_fits(movie_film_units(usize::MAX), 0, device));
+}
+
 pub(crate) fn still_memory_available(pixels: usize) -> bool {
     if disabled() {
         return false;
@@ -10271,6 +10299,10 @@ fn profile_trace_commands(
             profile.refit_gpu_ms += ms;
             profile.refits += 1;
         }
+    }
+    #[cfg(feature = "bench-oidn-commands")]
+    if let Some(cb) = cbs.first() {
+        crate::oidn::commands::install(cb);
     }
     profile.trace_gpu_ms += gpu_elapsed(cbs, prior_end);
     for cb in cbs {

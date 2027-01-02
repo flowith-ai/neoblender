@@ -1156,6 +1156,21 @@ fn render_clip_once(
             } else {
                 settings
             };
+            // A prefix rendered with the phase cycle or the old UHD filter
+            // cannot be continued under the new movie sampling policy.
+            #[cfg(target_os = "macos")]
+            let settings = {
+                let pixels = width as usize * height as usize;
+                let enabled = neoblender_ir::envvar::var("METAL_VIDEO_OIDN").ok();
+                let candidate = matches!(mode, VideoMode::PathTrace { samples, denoise: true }
+                    if pixels > crate::pathtracer::NN_MAX_PIXELS ||
+                        (vopts.temporal_stability && crate::pathtracer::resident_movie(samples, pixels, enabled.as_deref(), || true)));
+                if gpu && candidate {
+                    format!("{settings} metal-movie-oidn-v2 {enabled:?}")
+                } else {
+                    settings
+                }
+            };
             let key = checkpoint::fingerprint(scene, &settings)?;
             let mut log = checkpoint::Checkpoint::open(
                 out_path,

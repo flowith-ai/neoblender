@@ -399,6 +399,7 @@ fn gpu_device() -> Option<&'static Mutex<Device>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Guides {
     Noisy,
+    MovieUhd,
     Prefilter,
     BalancedPrefilter,
     BalancedAlbedo,
@@ -557,7 +558,9 @@ fn packed_experiments_keep_unrequested_networks_and_identify_actual_backend() {
         assert_eq!(q, quality);
         assert!(name.contains(key) && name.ends_with("-metal"));
     }
-    assert!(!Guides::Noisy.prefilter(false) && !Guides::Noisy.prefilter(true));
+    for g in [Guides::Noisy, Guides::MovieUhd] {
+        assert!(!g.prefilter(false) && !g.prefilter(true));
+    }
 }
 
 impl Guides {
@@ -565,7 +568,7 @@ impl Guides {
         match self {
             Self::Prefilter | Self::BalancedPrefilter => true,
             Self::BalancedAlbedo => !normal,
-            Self::Noisy | Self::Clean | Self::Joint => false,
+            Self::Noisy | Self::MovieUhd | Self::Clean | Self::Joint => false,
         }
     }
 }
@@ -789,6 +792,10 @@ impl Plan {
                     // OIDN can otherwise hold several GiB per network
                     // at UHD. Let it tile the RT networks internally.
                     Some(if w * h > 2_097_152 { 384 } else { 768 })
+                } else if kind == "metal" && guides == Guides::MovieUhd {
+                    // Keep the balanced colour network, but let OIDN tile
+                    // its intermediate storage. Cache this plan separately.
+                    Some(384)
                 } else {
                     cpu_filter_budget_mb(kind, key)
                 };
@@ -826,7 +833,11 @@ impl Plan {
             }
             (api.oidnSetFilterImage)(f, c_output.as_ptr(), plan.output, OIDN_FORMAT_FLOAT3, w, h, 0, 0, 0);
             (api.oidnSetFilterBool)(f, c_hdr.as_ptr(), true);
-            (api.oidnSetFilterBool)(f, c_clean.as_ptr(), guides != Guides::Noisy && has_alb);
+            (api.oidnSetFilterBool)(
+                f,
+                c_clean.as_ptr(),
+                !matches!(guides, Guides::Noisy | Guides::MovieUhd) && has_alb,
+            );
             if let (Some(bits), Some(set_float)) = (input_scale, api.oidnSetFilterFloat) {
                 // A fixed scale replaces OIDN's autoexposure (a region denoised with its full frame's value).
                 set_float(f, c("inputScale").as_ptr(), f32::from_bits(bits));
@@ -1749,7 +1760,11 @@ pub(crate) fn denoise_scaled<E>(
                 // never borrow a previous frame's guide prefilters.
                 if policy == OidnDevice::PreferMetalMovie {
                     gpu_key.2 = 5;
-                    gpu_key.3 = Guides::Noisy;
+                    gpu_key.3 = if w.saturating_mul(h) > 2_097_152 {
+                        Guides::MovieUhd
+                    } else {
+                        Guides::Noisy
+                    };
                 }
                 if quality && albedo.is_some() && normal.is_some() {
                     gpu_key.3 = match policy {
