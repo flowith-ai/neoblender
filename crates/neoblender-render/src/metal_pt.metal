@@ -1905,6 +1905,20 @@ inline float4 eval_closure(thread const Closure &c, float3 wi, float3 wo, uint s
         dot(c.lobes[K_SPEC].tint,wo)*dot(c.lobes[K_SPEC].tint,c.lobes[K_SPEC].n)<0.f;
 #if NB_RECIPROCAL
 #ifdef NB_STILL_EXTRAS
+    // For a single packed interface the incoming layer weight is already
+    // in the lobe. Preserve both visibility masks and the PDF arithmetic.
+    if (WF_LOBE_LIMIT != 0u && WF_DIRECTIONAL && FC_HAS_TRANSMISSION &&
+        use_directional(c) && c.n == 1u && !diffuse_share) {
+        Lobe l = c.lobes[0];
+        if (l.kind == K_GLASS) {
+            if (hidden & lobe_ray(K_GLASS, geo_trans)) return float4(0);
+            l.kind = K_GLASS;
+            float4 r = compensated_lobe(c, l, wi, wo, geo_trans);
+            return float4(r.xyz, c.sw_sum > 0.f ? (l.sw * r.w) / c.sw_sum : 0.f);
+        }
+        // No other ordinary lobe can scatter across the surface.
+        if (geo_trans) return float4(0);
+    }
     if (WF_DIRECTIONAL && FC_FIXED_LOBES && !diffuse_share) {
         // Match the packed closure's insertion order for both NEE and
         // the sampled direction. Respect each light's visibility mask.
