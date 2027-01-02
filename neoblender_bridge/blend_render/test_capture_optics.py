@@ -112,6 +112,30 @@ class ExposureTests(unittest.TestCase):
         model.ground_albedo = 0
         self.assertFalse(np.allclose(a, hosek(xyz, model)))
 
+    def test_enhanced_ozone_field_is_shared_only_by_equivalent_domes(self):
+        from unittest.mock import patch
+        import sky_field
+
+        sky = SimpleNamespace(type="TEX_SKY", sky_type="SINGLE_SCATTERING",
+                              name="Atmosphere", mute=False, outputs=[SimpleNamespace(is_linked=True)],
+                              altitude=0, sun_elevation=0.4, sun_rotation=0, sun_disc=False,
+                              air_density=1, aerosol_density=1, ozone_density=2)
+        baseline = SimpleNamespace(**{**vars(sky), "ozone_density": 1})
+        rotated = SimpleNamespace(**{**vars(sky), "sun_rotation": 1.2})
+        scene = SimpleNamespace(world=SimpleNamespace(name="World", node_tree=SimpleNamespace(
+            nodes=[baseline, sky, rotated])))
+        pixels = np.ones((sky_field.ROWS + 1, sky_field.COLS + 1, 3))
+        with patch.object(sky_field, "tables", {}), patch.object(sky_field, "sample", return_value=pixels) as bake:
+            sky_field.prepare(scene, set())
+            bake.assert_called_once_with(sky, sky_field.ROWS, sky_field.COLS)
+            self.assertIs(SkyAtmosphere(rotated).sky, pixels)
+            self.assertNotIn(sky_field.key(baseline), sky_field.tables)
+            bake.side_effect = ValueError("unavailable")
+            notes = set()
+            sky_field.prepare(scene, notes)
+            self.assertFalse(sky_field.tables)
+            self.assertIn("World / World / Atmosphere", notes.pop())
+
     def test_atmosphere_ground_occlusion_and_disc_rotation(self):
         model = SimpleNamespace(
             altitude=0.0,

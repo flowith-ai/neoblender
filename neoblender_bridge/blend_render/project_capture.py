@@ -191,10 +191,11 @@ def configure(req):
     request_rest_positions(bpy.data.objects)
     from shutter import apply
 
-    import tiled_images
+    import sky_field
     from displacement_field import prepare as displacement_fields
 
-    tiled_images.prepare(bpy)
+    sky_field.prepare(scene, notes)
+
 
     global fixed, prepared_fields
     prepared_fields = displacement_fields(scene, layer.material_override)
@@ -448,7 +449,7 @@ def missing_channel(material, kind, name, layer):
         require(not strict, f"{label}: unsupported {layer.domain} {layer.data_type}")
         notes.add(f"{label}: unsupported {layer.domain} {layer.data_type}, using default values")
         return
-    notes.add(f"{label}: missing {kind} channel, using default values")
+    notes.add(f"{label}: missing {kind} channel, using default values, linked masks and highlights may differ")
 
 
 def generated(o, mesh, program, points, lo, hi):

@@ -1,4 +1,4 @@
-"""Scene-linear world sky models. No film, Blender render or environment bake."""
+"""Scene-linear sky models with an optional precomputed angular field."""
 
 import math
 
@@ -98,9 +98,16 @@ class SkyAtmosphere:
                 * (attenuation @ self.response)
                 / (4 * math.pi * math.sin(self.disc / 2) ** 2)
             )
-        self.rows = 128
-        self.cols = 64
-        self.sky = self.integrate()
+        import sky_field
+
+        self.rows = sky_field.ROWS
+        self.cols = sky_field.COLS
+        self.sky = None
+        if getattr(node, "sky_type", None) == "SINGLE_SCATTERING":
+            self.sky = sky_field.tables.get(sky_field.key(node))
+        self.tabulated = self.sky is not None
+        if not self.tabulated:
+            self.sky = self.integrate()
 
     def transmission(self, r, mu, disc=False):
         half = distance(r, mu) * 0.5
