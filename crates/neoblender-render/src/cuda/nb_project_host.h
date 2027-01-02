@@ -205,11 +205,12 @@ struct ProjectGpu {
         p.film = reinterpret_cast<float *>(film.ptr);
         start = ProjectClock::now();
         seconds[4] += project_seconds(setup);
-        // Bound individual launches on display adapters with a watchdog.
-        unsigned rows = 262144 / info.width;
+        // Give each lane exactly one path. Reordered lanes can finish
+        // independently without carrying a second sample through traversal.
+        // Keep the previous watchdog budget of 2 * 262144 paths per launch.
+        unsigned rows = 524288 / info.width;
         if (!rows) rows = 1;
-        for (p.sample = 0; p.sample < info.samples; p.sample += p.batch) {
-            p.batch = std::min(2u, info.samples - p.sample);
+        for (p.sample = 0; p.sample < info.samples; ++p.sample) {
             for (p.first = 0; p.first < info.height; p.first += rows) {
                 // All preceding launches have completed at this point.
                 if (cancelled && cancelled()) fail("render interrupted");
