@@ -73,6 +73,8 @@ pub(crate) struct GpuImage {
     pub denoised: Option<Vec<[f32; 3]>>,
     /// GPU time of the denoiser (0 without it).
     pub denoise_ms: f64,
+    pub optix_passes: u32,
+    pub optix_intensity: Option<f32>,
     /// Which GPU denoiser produced `denoised`.
     pub denoiser: &'static str,
     /// Display-transformed RGBA8 (when a GPU display transform was requested and available); `denoised` /
@@ -500,7 +502,8 @@ const _: () = assert!(std::mem::size_of::<ImageDescG>() == 48);
 const _: () = assert!(std::mem::size_of::<TexMatG>() == 48);
 const _: () = assert!(std::mem::size_of::<TexTriG>() == 48);
 const _: () = assert!(std::mem::size_of::<RenderDesc>() == 1328);
-const _: () = assert!(std::mem::size_of::<RenderOut>() == 112);
+const _: () = assert!(std::mem::size_of::<RenderOut>() == 120);
+const _: () = assert!(std::mem::offset_of!(RenderOut, optix_passes) == 112);
 const _: () = assert!(std::mem::size_of::<TriG>() == 48);
 const _: () = assert!(std::mem::size_of::<TriV>() == 48);
 const _: () = assert!(std::mem::size_of::<MatG>() == 96);
@@ -798,6 +801,8 @@ struct RenderOut {
     adapt_checks: u32,
     adapt_active_end: u32,
     adapt_samples: u64,
+    optix_passes: u32,
+    optix_intensity: f32,
 }
 
 impl Default for RenderOut {
@@ -819,6 +824,8 @@ impl Default for RenderOut {
             adapt_checks: 0,
             adapt_active_end: 0,
             adapt_samples: 0,
+            optix_passes: 0,
+            optix_intensity: 0.0,
         }
     }
 }
@@ -1585,8 +1592,18 @@ pub(crate) fn render(
     denoise: bool,
     display: Option<(crate::tonemap::ViewTransform, f32)>,
     adaptive: Option<crate::adaptive::Adaptive>,
-    quality: bool,
+    plan: crate::pathtracer::OptixStill,
+    opts: &crate::pathtracer::PathTraceOptions,
 ) -> Result<GpuImage, String> {
+    use crate::pathtracer::OptixStill;
+    // Match nb_shared.h. The first bit enables better lens and light sampling
+    // independently of the choice of environment map and denoiser.
+    const QUALITY: u32 = 1;
+    const ORDERED_ENV: u32 = 2;
+    const DUAL_FILTER: u32 = 4;
+    const BUDGET_FILTER: u32 = 8;
+    let quality = plan != OptixStill::Legacy;
+    let ordered = plan == OptixStill::Ordered;
     ctx.validate_cuda_visibility()?;
     if ctx.fog_box.is_some() || (ctx.volume_bounces > 0 && ctx.fog_density > 0.) {
         return Err("local volumes and volume bounces require CPU or Metal".into());
@@ -1616,7 +1633,7 @@ pub(crate) fn render(
     let lights: Vec<LightG> = ls.analytic.iter().map(light_g).collect();
     // The sampling table's layout is part of the resident scene's identity.
     let key = fnv1a_128(&[
-        &[quality as u8],
+        &[ordered as u8],
         &geometry_key(&ctx.tris).to_le_bytes(),
         slice_bytes(&mats),
         slice_bytes(&ctx.obj_inv),
@@ -1637,7 +1654,7 @@ pub(crate) fn render(
     if !hit {
         *guard = None;
         let pk = pack(ctx, false);
-        let (scene, build_ms) = create_scene(ctx, &pk, false, quality)?;
+        let (scene, build_ms) = create_scene(ctx, &pk, false, ordered)?;
         if dbg {
             eprintln!("hb: cuda AS build {build_ms:7.2} ms ({} tris)", pk.tri_g.len());
         }
@@ -1678,7 +1695,19 @@ pub(crate) fn render(
         sc.n_opaque,
         sc.has_transparent,
     );
-    p.quality = quality as u32;
+    p.quality = match plan {
+        OptixStill::Legacy => 0,
+        OptixStill::Compact => QUALITY,
+        OptixStill::Ordered => QUALITY | ORDERED_ENV | DUAL_FILTER,
+        OptixStill::Uniform => {
+            QUALITY
+                | match opts.window.and(opts.optix_passes) {
+                    Some(2) => DUAL_FILTER,
+                    Some(1) => 0,
+                    _ => BUDGET_FILTER,
+                }
+        }
+    };
     let t = ctx.transport;
     if quality && t.directional != 0 {
         // The fourth word marks explicit values, including zero-bounce settings.
@@ -1746,6 +1775,12 @@ pub(crate) fn render(
     let mut normal = Vec::new();
     let mut den = Vec::new();
     let mut out = RenderOut::default();
+    if quality && opts.window.is_some() && opts.optix_passes.is_some_and(|p| p > 0) {
+        out.optix_intensity = opts
+            .denoise_scale
+            .filter(|x| x.is_finite() && *x > 0.)
+            .unwrap_or_default();
+    }
     if want_raw {
         color = vec![0.0f32; npx * 3];
         albedo = vec![0.0f32; npx * 3];
@@ -1797,6 +1832,9 @@ pub(crate) fn render(
         albedo: to_rgb(albedo),
         normal: to_rgb(normal),
         denoise_ms: if denoise { out.denoise_ms } else { 0.0 },
+        optix_passes: out.optix_passes,
+        optix_intensity: (out.optix_passes > 0 && out.optix_intensity.is_finite() && out.optix_intensity > 0.)
+            .then_some(out.optix_intensity),
         denoised,
         denoiser: dn_kind.name(),
         rgba,

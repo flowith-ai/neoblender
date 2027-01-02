@@ -6,12 +6,13 @@ use neoblender_render::{render_pathtrace_gpu_only, PathTraceOptions, RenderDevic
 
 #[test]
 #[ignore = "needs an OptiX device and the CUDA build, including the denoiser"]
-fn quality_preserves_the_default_sampler_and_transmitted_light() {
+fn optix_still_defaults_opt_out_and_region_filter() {
     neoblender_render::prepare_persistent();
     std::env::set_var("NB_DENOISER", "optix");
     std::env::set_var("NB_ADAPTIVE", "0.01");
     std::env::set_var("NB_ADAPTIVE_MIN", "0");
     switch_quality_and_restore_the_alias_table();
+    check_uniform_filter();
     check_transmitted_light();
     std::env::set_var("NB_OPTIX_QUALITY", "0");
     check_spot_scattering();
@@ -152,14 +153,79 @@ fn switch_quality_and_restore_the_alias_table() {
     let baseline = render("0");
     let quality = render("1");
     assert!(quality != baseline);
+    std::env::remove_var("NB_OPTIX_QUALITY");
+    let (default, stats) = render_pathtrace_gpu_only(scene, &frame, &opts).unwrap();
+    assert!(default.rgba == quality);
+    assert_eq!(stats.optix_passes, 1);
+    assert!(stats.denoise_scale.is_some_and(|x| x > 0.));
+    let mut raw = opts.clone();
+    raw.denoise = false;
+    assert!(!raw.use_optix_quality());
+    std::env::set_var("NB_DENOISER", "none");
+    assert!(!opts.use_optix_quality());
+    std::env::set_var("NB_DENOISER", "optix");
+    raw.optix_quality = true;
+    assert!(raw.use_optix_quality());
+    // Crossing the preview limit changes the resident map layout.
+    let mut full = opts.clone();
+    full.samples = 64;
+    let (ordered, stats) = render_pathtrace_gpu_only(scene, &frame, &full).unwrap();
+    assert_eq!(stats.optix_passes, 2);
     assert!(render("1") == quality);
     assert!(render("0") == baseline);
+    full.optix_quality = true;
+    let (forced, _) = render_pathtrace_gpu_only(scene, &frame, &full).unwrap();
+    assert!(ordered.rgba == forced.rgba);
     let mut explicit = opts.clone();
     explicit.optix_quality = true;
     let (image, _) = render_pathtrace_gpu_only(scene, &frame, &explicit).unwrap();
     assert!(image.rgba == quality);
     let (restored, _) = render_pathtrace_gpu_only(scene, &frame, &opts).unwrap();
     assert!(restored.rgba == baseline);
+}
+
+fn check_uniform_filter() {
+    let mut session = neoblender_dsl::SceneSession::new();
+    session
+        .eval_script(
+            r#"
+        env("solid", color=#bac9d4, strength=0.6)
+        a = sphere(.25) | mat("ceramic")
+        cam("v", pos=(0,-5,0),target=(0,0,0),lens=35)
+    "#,
+            true,
+        )
+        .unwrap();
+    let scene = &session.scene;
+    let frame = neoblender_kernel::evaluate_frame(scene, 0.);
+    std::env::remove_var("NB_OPTIX_QUALITY");
+    let mut opts = PathTraceOptions {
+        width: 384,
+        height: 256,
+        samples: 64,
+        denoise: true,
+        device: RenderDevice::Gpu,
+        ..Default::default()
+    };
+    let render = |o: &PathTraceOptions| render_pathtrace_gpu_only(scene, &frame, o).unwrap().1;
+    let st = render(&opts);
+    assert_eq!(st.optix_passes, 2);
+    // A recorded decision must win over the convergence of the crop.
+    opts.denoise_scale = st.denoise_scale;
+    opts.window = Some(neoblender_render::PixelRect {
+        x: 0,
+        y: 0,
+        w: 96,
+        h: 96,
+    });
+    opts.optix_passes = Some(1);
+    let crop = render(&opts);
+    assert_eq!(crop.optix_passes, 1);
+    assert_eq!(crop.denoise_scale, st.denoise_scale);
+    opts.window = None;
+    std::env::set_var("NB_ADAPTIVE_MIN", "64");
+    assert_eq!(render(&opts).optix_passes, 1);
+    std::env::set_var("NB_ADAPTIVE_MIN", "0");
 }
 
 fn check_transmitted_light() {

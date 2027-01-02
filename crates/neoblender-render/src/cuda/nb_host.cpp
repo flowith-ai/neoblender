@@ -43,7 +43,7 @@
 static_assert(sizeof(NbParams) == 1184, "NbParams layout");
 static_assert(sizeof(NbImageDesc) == 48 && sizeof(NbTexMat) == 48 && sizeof(NbTexTri) == 48, "texture records");
 static_assert(sizeof(NbcRenderDesc) == 1328, "NbcRenderDesc layout");
-static_assert(sizeof(NbcRenderOut) == 112, "NbcRenderOut layout");
+static_assert(sizeof(NbcRenderOut) == 120 && offsetof(NbcRenderOut, optix_passes) == 112, "NbcRenderOut layout");
 
 namespace {
 
@@ -720,7 +720,7 @@ void ensure_optix_denoiser() {
     }
 }
 
-void run_optix_denoiser(unsigned w, unsigned h, OptixWorkspace &work) {
+void run_optix_denoiser(unsigned w, unsigned h, OptixWorkspace &work, const float *intensity) {
     Denoiser &d = g.dn;
     Lap lap;
     if (d.w != w || d.h != h) {
@@ -750,7 +750,14 @@ void run_optix_denoiser(unsigned w, unsigned h, OptixWorkspace &work) {
         return im;
     };
     OptixImage2D in = img(work.color), alb = img(work.albedo), nrm = img(work.normal), out = img(work.output);
-    OX(optixDenoiserComputeIntensity(d.den, g.stream, &in, d.intensity.ptr, work.scratch.ptr, d.scratch_size));
+    // Both orientations see the same radiance. The second invocation reuses
+    // the first intensity, and a window reuses the original full-film value.
+    if (intensity) {
+        if (*intensity > 0.0f)
+            CK(cu.cuMemcpyHtoDAsync(d.intensity.ptr, intensity, sizeof(float), g.stream));
+        else
+            OX(optixDenoiserComputeIntensity(d.den, g.stream, &in, d.intensity.ptr, work.scratch.ptr, d.scratch_size));
+    }
     OptixDenoiserParams dp = {};
     dp.hdrIntensity = d.intensity.ptr;
     dp.blendFactor = 0.0f;
@@ -1365,7 +1372,14 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
             bool want3 = rd->want_raw != 0 || want_oidn || (disp && !want_dn) || temporal;
             bool want_depth = rd->want_depth || temporal;
             OptixWorkspace work{g.wf_rays, g.wf_states, g.wf_hits, g.wf_outs, g.wf_shadows};
-            const bool dual = want_dn && rd->P.quality;
+            // With a uniform world, spend part of the work actually saved by
+            // convergence on a second orientation. The sample count is already
+            // on the host. Windows use the full frame's recorded decision.
+            const uint64_t budget = (uint64_t)npx * rd->sample_count;
+            const bool saved = out->adapt_samples <= budget - (budget + 7) / 8;
+            const bool dual = want_dn && ((rd->P.quality & NB_DUAL_FILTER) ||
+                                           ((rd->P.quality & NB_BUDGET_FILTER) && saved));
+            out->optix_passes = want_dn ? (dual ? 2u : 1u) : 0u;
             if (want_oidn || dual) g.out3.reserve(npx * 12);
             if (want_dn) work.reserve_images(npx);
             // A second pass still needs the input color after the first pack.
@@ -1394,13 +1408,13 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
             void *args[] = {&acc_c, &acc_a, &acc_n, &npx32, &inv, &adaptive, &cr, &cup, &cf, &c4, &a4, &n4, &c3, &a3, &n3, &dp};
             launch_kernel(km.resolve, npx32, args);
             if (want_dn) {
-                run_optix_denoiser(w, h, work);
+                run_optix_denoiser(w, h, work, &out->optix_intensity);
                 void *pargs[] = {&work.output.ptr, &filtered, &npx32};
                 launch_kernel(km.pack3, npx32, pargs);
                 if (dual) {
                     void *targs[] = {&c4, &a4, &n4, &npx32};
                     launch_kernel(km.rotate_guides, npx32, targs);
-                    run_optix_denoiser(w, h, work);
+                    run_optix_denoiser(w, h, work, nullptr);
                     launch_kernel(km.average_rotated, npx32, pargs);
                 }
             }
@@ -1461,6 +1475,8 @@ int nbc_render(NbcScene *s, const NbcRenderDesc *rd, NbcRenderOut *out, char *er
                 launch_kernel(km.display, npx32, dargs);
             }
             CK(cu.cuEventRecord(g.ev[4], st));
+            if (want_dn && rd->P.quality && !(out->optix_intensity > 0.0f))
+                CK(cu.cuMemcpyDtoHAsync(&out->optix_intensity, g.dn.intensity.ptr, sizeof(float), st));
             if (disp && out->rgba) {
                 CK(cu.cuMemcpyDtoHAsync(out->rgba, g.rgba.ptr, npx * 4, st));
                 out->rgba_ok = 1;
