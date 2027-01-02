@@ -199,6 +199,10 @@ fn mark_dependencies(rows: &mut [Row]) {
         i += 4 + rows[i][2] as usize;
     }
     for _ in 0..rows[11][1] as usize {
+        // Tag a direct Normal Map socket in the unused leaf header. Do
+        // not change register alpha or infer the node type from RGB values.
+        let normal = rows[i + 1][2] as usize;
+        rows[i][2] = u8::from(rows[i][0] == 0. && normal < count && rows[headers[normal]][0] == 14.) as f32;
         let (shadow, light): (&[usize], &[usize]) = match rows[i][0] as u32 {
             0 => (&[0, 7], &[0, 7, 23, 24]),
             6 => (&[0, 1], &[]),

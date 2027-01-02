@@ -793,6 +793,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
     const float4 *leaves = op;
     float total = 0.f;
     const float *choice = nullptr;
+    bool mapped = false;
     unsigned kind = 0;
     for (unsigned i = 0; i < unsigned(g[11].y); ++i, op += 8) {
         unsigned k = unsigned(op->x);
@@ -840,6 +841,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         if (draw * total < w) {
             choice = in;
             kind = k;
+            mapped = op->z != 0.f;
             s.glossy = k == 2;
             s.multi = op->y == 1;
             s.velvet = k == 8 && s.multi;
@@ -884,7 +886,10 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         s.coat_normal = is_zero(cn) ? q.n : safe_normalize(cn);
         s.spec_level = kind == 0 ? SOCKET(16).x : .5f;
         float3 n = xyz(SOCKET(2));
-        if (!is_zero(n) && dot(n, q.wi) > 0.f && dot(n, q.ng) > 0.f) s.n = safe_normalize(n);
+        // A tangent-space normal can point below the smooth horizon at
+        // grazing incidence. Replacing it with q.n erases dark texels.
+        // Geometry and the specular reflection guard still use q.ng.
+        if (!is_zero(n) && (mapped || (dot(n, q.wi) > 0.f && dot(n, q.ng) > 0.f))) s.n = safe_normalize(n);
         s.translucent = kind == 5;
         s.glass = kind == 3 || kind == 4;
         s.refract = kind == 4;

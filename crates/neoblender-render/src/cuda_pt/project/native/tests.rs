@@ -182,3 +182,16 @@ fn shadow_folding_requires_proven_bounded_transmission() {
     rows[17][0] = 15.;
     assert_eq!(uniform_shadow(&rows), None);
 }
+
+#[test]
+fn normal_map_tag_is_local_to_the_principled_normal_socket() {
+    let mut rows = vec![[0.; 4]; 12 + 4 + 4 + 8 * 3];
+    rows[11] = [2., 3., 0., 0.];
+    rows[16][0] = 14.;
+    rows[21][2] = 1.;
+    rows[29][1] = 1.;
+    rows[36][0] = 1.;
+    rows[37][2] = 1.;
+    mark_dependencies(&mut rows);
+    assert_eq!([rows[20][2], rows[28][2], rows[36][2]], [1., 0., 0.]);
+}
