@@ -266,6 +266,54 @@ impl Bands {
         }
     }
 
+    /// Probe unfamiliar rows at the original conservative groom size.
+    /// Keep the ordinary dense-grid ceiling on later groups.
+    pub(crate) fn start_groom(&mut self) {
+        self.rate.goal = 32.;
+    }
+
+    pub(crate) fn measured_below(&self, first: u32, rows: u32, ms: f64) -> bool {
+        let mut total = 0.;
+        for &cost in &self.history[first as usize..(first + rows) as usize] {
+            if cost <= 0. {
+                return false;
+            }
+            total += f64::from(cost);
+        }
+        total < ms
+    }
+
+    pub(crate) fn groom_rows(&self, first: u32, remaining: u32, pressure: bool) -> u32 {
+        let probe = (4096 / self.stride).max(1) as u32;
+        let probe = probe.min(remaining);
+        if pressure {
+            return probe.div_ceil(2);
+        }
+        // Cost is not proportional to width for divergent walks. The same
+        // long path can occupy an entire command even in a one-row strip.
+        // Repeatedly shrinking from such a per-row estimate starves later
+        // samples. Probe the *local* 4K strip, at most halve it if slow,
+        // and let cheap neighbours grow under their own measured budget.
+        let rows = &self.history[first as usize..][..remaining as usize];
+        let initial = &rows[..probe as usize];
+        if initial.contains(&0.) {
+            return probe;
+        }
+        let mut ms = f64::from(initial.iter().sum::<f32>());
+        if ms > 1.6 * self.target() {
+            return probe.div_ceil(2);
+        }
+        let ceiling = remaining.min((16384 / self.stride).max(1) as u32);
+        for i in probe..ceiling {
+            let cost = f64::from(rows[i as usize]);
+            ms += cost;
+            if cost <= 0. || ms > self.target() {
+                return i;
+            }
+        }
+        ceiling
+    }
+
     /// Serial paths with a long tail can cost nearly as much at half
     /// occupancy. Leave room for a full trial before reducing the band.
     /// The initial grid, hard path limit and reset backoff stay unchanged.
@@ -406,6 +454,39 @@ impl Bands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_curve_history_expands_only_previously_cheap_strips() {
+        let mut b = Bands::camera(64, 256, false, false, false);
+        b.start_groom();
+        assert_eq!(b.groom_rows(0, 64, false), 16);
+        assert!(!b.measured_below(0, 16, 16.));
+        b.record(0, 16, 2.);
+        b.record(16, 16, 2.);
+        assert!(b.measured_below(0, 32, 16.));
+        assert!(b.groom_rows(0, 32, false) > 16);
+        assert!(b.groom_rows(32, 32, false) <= 16);
+        b.record(0, 16, 64.);
+        assert!(!b.measured_below(0, 16, 16.));
+        assert_eq!(b.groom_rows(0, 32, false), 8);
+        assert_eq!(b.groom_rows(16, 16, false), 16);
+        assert_eq!(b.groom_rows(16, 16, true), 8);
+        assert_eq!(b.groom_rows(63, 1, false), 1);
+    }
+
+    #[test]
+    fn dense_curve_wave_stays_in_measured_rows_and_respects_pressure() {
+        let mut b = Bands::camera(48, 1024, true, false, false);
+        b.start_groom();
+        assert_eq!(b.groom_rows(0, 48, false), 4);
+        b.record(0, 12, 6.);
+        assert_eq!(b.groom_rows(0, 48, false), 12);
+        b.record(12, 4, 60.);
+        assert_eq!(b.groom_rows(12, 36, false), 2);
+        assert_eq!(b.groom_rows(16, 32, false), 4);
+        assert_eq!(b.groom_rows(0, 48, true), 2);
+        assert_eq!(b.groom_rows(0, 0, false), 0);
+    }
 
     #[test]
     fn serial_tail_keeps_the_launch_limits_and_still_backs_off() {

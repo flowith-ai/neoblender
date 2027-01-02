@@ -281,19 +281,42 @@ mod project {
         // both logs to a private file: a full stdout pipe must never block
         // the ready signal. Scratch owns the child on every error path.
         fn read_project(&mut self, job: &Value) -> Result<(), String> {
-            if job["shutter_index"].as_u64().is_some_and(|i| i != 0)
-                || job["layer"].is_string()
-                || job["blend"]
+            if job["shutter_index"].as_u64().is_some_and(|i| i != 0) {
+                return self.blender("instanced.py", job);
+            }
+            let retain = !job["layer"].is_string()
+                && !job["blend"]
                     .as_str()
                     .and_then(|p| fs::metadata(p).ok())
-                    .is_some_and(|m| m.len() > 256 << 20)
-            {
+                    .is_some_and(|m| m.len() > 256 << 20);
+            if !retain && !cfg!(target_os = "macos") {
                 return self.blender("instanced.py", job);
             }
             let mut args = job.clone();
-            args["retain_writer"] = json!(true);
+            args["retain_writer"] = json!(retain);
+            let ready = if cfg!(target_os = "macos") {
+                args["compile_ahead"] = json!(true);
+                "program-ready"
+            } else {
+                "writer-ready"
+            };
             self.start_reader("instanced.py", &args)?;
-            self.await_reader(&self.0.join("writer-ready"))
+            self.await_reader(&self.0.join(ready))
+        }
+
+        fn preparing(&self) -> bool {
+            cfg!(target_os = "macos") && self.1.is_some() && self.0.join("program-ready").is_file()
+        }
+
+        // The early fence never authorizes cache publication, film reuse or
+        // sample submission. Only the final fence (or clean reader exit) does.
+        fn sealed(&mut self, details: &mut Value) {
+            if self.1.is_some() {
+                details["retained_writer"] = json!(true);
+            }
+            if let Some(ticket) = &mut self.2 {
+                ticket.begin(&self.0);
+            }
         }
 
         fn start_reader(&mut self, script: &str, args: &Value) -> Result<(), String> {
@@ -491,11 +514,8 @@ mod project {
                 return capture(output, job, motion, None);
             }
         }
-        if scratch.1.is_some() {
-            details["retained_writer"] = json!(true);
-        }
-        if let Some(ticket) = &mut scratch.2 {
-            ticket.begin(&scratch.0);
+        if !scratch.preparing() {
+            scratch.sealed(&mut details);
         }
         Ok((scratch, details))
     }
@@ -535,6 +555,7 @@ mod project {
     #[derive(Default)]
     struct Times {
         capture: f64,
+        overlap: f64,
         pipeline: f64,
         build: f64,
         trace: f64,
@@ -562,6 +583,7 @@ mod project {
         fn summary(&self, wall: std::time::Duration) -> Value {
             json!({
                 "capture_ms": self.capture,
+                "reader_overlap_ms": self.overlap,
                 "pipeline_ms": self.pipeline,
                 "acceleration_ms": self.build,
                 "setup_ms": self.setups,
@@ -715,7 +737,20 @@ mod project {
                 details["optix"] = report["optix"].clone();
             }
             #[cfg(target_os = "macos")]
-            let report = instanced::render(&scratch.0, samples, seed, 1, "combined").map_err(native_error)?;
+            let report = if scratch.preparing() {
+                let dir = scratch.0.clone();
+                let begin = std::time::Instant::now();
+                instanced::render_during_export(&dir, samples, seed, &mut || {
+                    scratch.await_reader(&dir.join("writer-ready"))?;
+                    times.overlap = begin.elapsed().as_secs_f64() * 1000.;
+                    times.capture += times.overlap;
+                    scratch.sealed(&mut details);
+                    Ok(())
+                })
+            } else {
+                instanced::render(&scratch.0, samples, seed, 1, "combined")
+            }
+            .map_err(native_error)?;
             times.add(&report);
             record(&mut details, &report, &mut warnings)?;
             details["shared_filter"] = report["shared_filter"].clone();

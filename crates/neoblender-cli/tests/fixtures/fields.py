@@ -52,3 +52,23 @@ for x, z in [(-1, 3), (1, 2.5)]:
     tree.links.new(absorb.outputs[0], target.inputs["Volume"])
 
 bpy.ops.wm.save_as_mainfile(filepath=str(Path(sys.argv[-1]) / "fields.blend"))
+
+# Camera-only portals jump below both slabs. Only the white one has
+# unit throughput. The tinted portal must retain its transport weight.
+for x, transmission in [(-1.5, 1.0), (1.5, 0.25)]:
+    bpy.ops.mesh.primitive_plane_add(size=1, location=(x, 0, 6))
+    _, tree, target = material("Window")
+    switch = tree.nodes.new("ShaderNodeMixShader")
+    path = tree.nodes.new("ShaderNodeLightPath")
+    portal = tree.nodes.new("ShaderNodeBsdfRayPortal")
+    portal.inputs["Color"].default_value = (transmission,) * 3 + (1,)
+    destination = tree.nodes.new("ShaderNodeCombineXYZ")
+    destination.inputs["Z"].default_value = 0.5
+    tree.links.new(destination.outputs[0], portal.inputs["Position"])
+    portal.inputs["Direction"].default_value = (0, 0, -1)
+    tree.links.new(path.outputs["Is Camera Ray"], switch.inputs[0])
+    tree.links.new(tree.nodes.new("ShaderNodeBsdfDiffuse").outputs[0], switch.inputs[1])
+    tree.links.new(portal.outputs[0], switch.inputs[2])
+    tree.links.new(switch.outputs[0], target.inputs["Surface"])
+
+bpy.ops.wm.save_as_mainfile(filepath=str(Path(sys.argv[-1]) / "windows.blend"))

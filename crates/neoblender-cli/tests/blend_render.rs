@@ -160,7 +160,7 @@ fn fixture(case: &str) -> std::path::PathBuf {
         "linked_input.py"
     } else if case == "shutter" {
         "shutter.py"
-    } else if case == "fields" {
+    } else if case == "fields" || case == "windows" {
         "fields.py"
     } else if case == "mattes" {
         "mattes.py"
@@ -353,6 +353,12 @@ fn native_combined_passes_through_the_saved_compositor() {
     assert!(details["denoiser"].as_str().unwrap().starts_with("oidn_"));
     assert_eq!(details["compositing"], true);
     assert_eq!(details["retained_writer"], true);
+    #[cfg(target_os = "macos")]
+    {
+        let t = &details["timings"];
+        let concurrent = t["reader_overlap_ms"].as_f64().unwrap();
+        assert!(concurrent > 0. && concurrent <= t["capture_ms"].as_f64().unwrap());
+    }
     assert!(details["timings"]["capture_ms"].as_f64().unwrap() > 0.);
     assert!(details["timings"]["finish_ms"].as_f64().unwrap() > 0.);
     assert!(details["timings"]["trace_gpu_ms"].is_number());
@@ -689,6 +695,25 @@ fn overlapping_slabs_preserve_both_optical_depths_and_procedural_displacement() 
     // sRGB(exp(-depth)), away from the filtered edges.
     for (x, value) in [(6, 255), (32, 163), (64, 103), (96, 163), (121, 255)] {
         assert!((gray(x) - value).abs() < 6, "x={x}, actual {}: {result}", gray(x));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Blender 5.3 and a ray-tracing Metal device"]
+fn isolated_camera_portal_preserves_direction_and_tinted_throughput() {
+    let dir = fixture("windows");
+    let result = invoke(&dir, &["windows.blend", "--samples", "8", "--out", "film.png"], true);
+    let mut reader = png::Decoder::new(fs::File::open(dir.join("film.png")).unwrap())
+        .read_info()
+        .unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut bytes).unwrap();
+    assert_eq!((info.width, info.height), (128, 48));
+    for (x, value) in [(40, 255), (64, 103), (88, 137)] {
+        let red = i32::from(bytes[4 * (24 * 128 + x)]);
+        assert!((red - value).abs() < 6, "x={x}, actual {red}: {result}");
     }
     fs::remove_dir_all(dir).unwrap();
 }

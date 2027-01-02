@@ -76,6 +76,7 @@ impl Layouts {
     }
 
     fn observe_surface(&mut self, p: &mut Program, project: bool) {
+        let mut portal = false;
         if project {
             let mut at = 12;
             for _ in 0..p.rows[11][0] as usize {
@@ -83,11 +84,14 @@ impl Layouts {
                 self.opcodes |= 1u64.checked_shl(row[0] as u32).unwrap_or(u64::MAX);
                 at += 4 + row[2] as usize;
             }
+            // A camera-only portal can be opaque to shadow rays. Its
+            // continuation still evaluates this graph on every crossing.
+            portal = (0..p.rows[11][1] as usize).any(|i| p.rows[at + i * 8][0] == 16.);
         }
         p.rows[8][3] = 0.;
         // Cutouts can evaluate the same surface hundreds of times along
         // one ray. Reuse the layout budget for larger transparent graphs.
-        let body = if project && p.transparent && !p.medium && !p.queries && p.rows[7][3] != 0. {
+        let body = if project && p.transparent && !p.medium && !p.queries && (portal || p.rows[7][3] != 0.) {
             p.specialize_cutout()
         } else {
             p.specialize_compact()
@@ -888,8 +892,25 @@ pub fn render(dir: &Path, spp: u32, seed: u32, runs: u32, tag: &str) -> Result<V
     {
         return Err("invalid render request".into());
     }
-    std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, runs, tag, None)))
+    std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, runs, tag, Input::Ready)))
 }
+/// Plan the exact project shader after its graph is immutable, but require
+/// a second fence before mapping geometry, textures or submitting GPU work.
+pub fn render_during_export(dir: &Path, spp: u32, seed: u32, seal: &mut dyn FnMut() -> Result<()>) -> Result<Value> {
+    if !CAMERA_SPP.contains(&spp) {
+        return Err("invalid project samples".into());
+    }
+    std::thread::scope(|scope| {
+        autoreleasepool(|_| render_inner(scope, dir, spp, seed, 1, "combined", Input::Exporting(seal)))
+    })
+}
+
+enum Input<'a> {
+    Ready,
+    Exposure(&'a mut Exposure),
+    Exporting(&'a mut dyn FnMut() -> Result<()>),
+}
+
 fn render_inner<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     dir: &Path,
@@ -897,8 +918,13 @@ fn render_inner<'scope>(
     seed: u32,
     runs: u32,
     tag: &str,
-    mut exposure: Option<&mut Exposure>,
+    input: Input<'_>,
 ) -> Result<Value> {
+    let (mut exposure, seal) = match input {
+        Input::Ready => (None, None),
+        Input::Exposure(film) => (Some(film), None),
+        Input::Exporting(seal) => (None, Some(seal)),
+    };
     let launch = Instant::now();
     let staged = std::env::var("NB_PROJECT_STAGED").as_deref() == Ok("1");
     let dev = system_default_device().ok_or("Metal required")?;
@@ -1424,6 +1450,9 @@ fn render_inner<'scope>(
     // The compiler only consumes source. Wait for Batch to finish writing
     // all streams before uploading buffers or starting any BLAS builds.
     let pending_geometry = Instant::now();
+    if let Some(seal) = seal {
+        seal()?;
+    }
     if early {
         wait_for("layout")?;
     }
@@ -1634,14 +1663,19 @@ fn render_inner<'scope>(
         && !features.queries
         && c.strands < 1 << 16
         && (shadows.fallback || features.legacy_walk);
+    let dense_curves = spec.project && c.points >= 1_000_000 && !profile && !optical_tree;
+    // A shadow-VM wave normally has a permanent 4K ceiling. For large
+    // grooms permit the dense-grid ceiling *only* under the local row
+    // budget. Unseen strips retain the original launch bound.
+    let local_groom = dense_curves && !features.portals && (!wave || shadows.fallback);
     let row_limit = if spec.project {
-        let paths = bands::project_paths(wave, shadows.fallback, dense_scene);
+        let paths = bands::project_paths(wave, shadows.fallback && !local_groom, dense_scene);
         // Serial traversal has no stage fence. A strip crossing a dense
         // groom can take several times as long as nearby background rows.
         // Cap expanded paths before committing the full bounce loop.
         let paths = if features.portals {
-            paths.min(2048)
-        } else if !wave && c.strands >= 1 << 16 {
+            paths.min(4096)
+        } else if !wave && !dense_curves && c.strands >= 1 << 16 {
             paths.min(4096)
         } else if long_serial {
             crate::metal_budget::SERIAL_PATHS as u32
@@ -2549,6 +2583,11 @@ fn render_inner<'scope>(
         if long_serial {
             camera.allow_serial_tail();
         }
+        if dense_curves {
+            // Charge the complete band to the local target. Waves include
+            // all continuation stages in this time, not just their head.
+            camera.start_groom();
+        }
         camera.check_row()?;
         if deferred {
             visibility.check_row()?;
@@ -2699,6 +2738,8 @@ fn render_inner<'scope>(
                         let first_row = *cursor;
                         let wanted = if profile {
                             end
+                        } else if local_groom && phase == 0 {
+                            scheduler.groom_rows(first_row, end - first_row, throttle.get().active())
                         } else {
                             scheduler.next(first_row, end - first_row)
                         };
@@ -2736,6 +2777,18 @@ fn render_inner<'scope>(
                             active[slot].contents().as_ptr().cast::<u8>().write_bytes(0, 4096);
                         }
                     }
+                    // Only join stages after an earlier sample group measured
+                    // this same strip. Unseen or slow regions keep both fences.
+                    let head = if dense_curves
+                        && phase == 0
+                        && wave
+                        && !throttle.get().active()
+                        && camera.measured_below(first_row, height, camera.target())
+                    {
+                        4
+                    } else {
+                        2
+                    };
                     let walk = walks.as_ref().filter(|_| phase == 0);
                     let desktop = std::cell::Cell::new(false);
                     let encoded = std::cell::Cell::new(0usize);
@@ -2767,7 +2820,7 @@ fn render_inner<'scope>(
                                     *cb = queue.commandBuffer().ok_or("timestamp")?;
                                     Ok(())
                                 };
-                            let mut batch_steps = if spec.project { steps.min(2) } else { steps };
+                            let mut batch_steps = if spec.project { steps.min(head) } else { steps };
                             for stage in 0..steps {
                                 // Replay and adaptive mode are mutually exclusive.
                                 // Band origins are independent of the packed job count.
@@ -2950,11 +3003,11 @@ fn render_inner<'scope>(
                                 // Even a two-row band with several inline visibility walks
                                 // can impede desktop interaction. Split at stage fences so
                                 // the sample IDs, continuation order and filter stay intact.
-                                let sparse_tail = spec.project && batch_steps > 2 && !throttle.get().active();
+                                let sparse_tail = spec.project && batch_steps > head && !throttle.get().active();
                                 let limit = retry.limit(throttle.get().trace(
                                     stage_capacity,
                                     if spec.project && !sparse_tail {
-                                        batch_steps.min(2)
+                                        batch_steps.min(if throttle.get().active() { 2 } else { head })
                                     } else {
                                         batch_steps
                                     },
@@ -2973,6 +3026,9 @@ fn render_inner<'scope>(
                                         let alive =
                                             unsafe { active.contents().as_ptr().cast::<u32>().add(stage + 1).read() };
                                         batch_steps = bands::tail_stages(pixels * group, alive, steps - stage - 1);
+                                        if batch_steps != 0 && head > 2 {
+                                            batch_steps = batch_steps.max(head).min(steps - stage - 1);
+                                        }
                                         if batch_steps == 0 {
                                             // The last band still owes the complete film pass.
                                             if !has_film {
@@ -3917,6 +3973,19 @@ mod tests {
         layouts.observe_surface(&mut p, true);
         assert!(layouts.fallback);
         assert_eq!(layouts.opcodes, 1 | (1 << 1) | (1 << 3) | (1 << 36));
+    }
+
+    #[test]
+    fn camera_portal_layout_does_not_require_a_transparent_shadow() {
+        let mut m = material(16);
+        let ops = m["node_graph"]["ops"].as_array_mut().unwrap();
+        ops.resize(56, json!(["constant", 0, [], [[0, 0, 0, 0]]]));
+        let mut p = Program::read_instanced(Path::new("."), &m, &mut Atlas::default()).unwrap();
+        assert!(p.specialize_compact().is_none());
+        let mut layouts = Layouts::default();
+        assert_eq!(p.rows[7][3], 0.);
+        layouts.observe_surface(&mut p, true);
+        assert_eq!(layouts.bodies.len(), 1);
     }
 
     #[test]

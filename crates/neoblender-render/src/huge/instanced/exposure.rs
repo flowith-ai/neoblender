@@ -154,7 +154,9 @@ impl Exposure {
         if !CAMERA_SPP.contains(&spp) || !CAMERA_SPP.contains(&(self.samples + spp)) {
             return Err("invalid shutter sample budget".into());
         }
-        std::thread::scope(|scope| autoreleasepool(|_| render_inner(scope, dir, spp, seed, 1, "combined", Some(self))))
+        std::thread::scope(|scope| {
+            autoreleasepool(|_| render_inner(scope, dir, spp, seed, 1, "combined", Input::Exposure(self)))
+        })
     }
 
     pub(super) fn add(
