@@ -542,9 +542,17 @@ def mesh_object(o, mesh):
             uv = None
         elif project and graph["uv_name"] and not uv:
             project.missing_channel(m, "uv", graph["uv_name"], None)
+        # A Normal Map or Tangent node can name a different UV set.
+        # Texture Coordinate.UV and an empty UV Map always read the
+        # render-active layer, even if a tangent source is absent.
+        tangent_uv = uv
+        if project and graph["uv_name"]:
+            uv = next((l for l in mesh.uv_layers if l.active_render), mesh.uv_layers.active)
+            if uv and not project.usable_uv(uv, len(cn), m):
+                uv = None
         if batch:
             tex = active_uv
-            if graph["uv_name"]:
+            if graph["uv_name"] and not project:
                 tex = batch.array(uv.data, "uv", 2) if uv else None
         elif uv:
             # Slots share the same loop array. Retain at most one UV map
@@ -576,17 +584,20 @@ def mesh_object(o, mesh):
                 sphere_tangents = spherical_tangents(p, cn, normals, slots)
             values = sphere_tangents[group_index]
             m["node_instance"][10][3] = 1.0
-        elif "MikkTSpace" in graph["needs"] and uv:
+        elif "MikkTSpace" in graph["needs"] and tangent_uv:
             index = len(materials) - 1
             m["node_attr"] = index
             m["node_instance"][10][3] = 1.0
             if req.get("staged") and not has_ngons(mesh):
                 # Keep Blender API work on this thread and inside this
                 # render callback. Retain no object-instance iterator data.
-                deferred_tangents.append((mesh, uv.name, idx.copy(), index))
+                deferred_tangents.append((mesh, tangent_uv.name, idx.copy(), index))
             else:
                 # Send n-gons first so worker-side Mikk overlaps the quads.
-                write_tangents(mesh, uv.name, idx, index, (p, cn, normals, tex))
+                tangent_tex = tex
+                if project and (not uv or tangent_uv.name != uv.name):
+                    tangent_tex = data(tangent_uv.data, "uv", 2)[idx]
+                write_tangents(mesh, tangent_uv.name, idx, index, (p, cn, normals, tangent_tex))
             values = None
         else:
             values = None
