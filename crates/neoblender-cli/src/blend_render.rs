@@ -223,12 +223,59 @@ mod project {
             self.check(script, result)
         }
 
+        // A single-layer still can hand its immutable snapshot to the
+        // tracer and wait on stdin in the very same Blender process. Spool
+        // both logs to a private file: a full stdout pipe must never block
+        // the ready signal. Scratch owns the child on every error path.
+        fn read_project(&mut self, job: &Value) -> Result<(), String> {
+            use std::process::Stdio;
+            if job["shutter_index"].as_u64().is_some_and(|i| i != 0)
+                || job["layer"].is_string()
+                || job["blend"]
+                    .as_str()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .is_some_and(|m| m.len() > 256 << 20)
+            {
+                return self.blender("instanced.py", job);
+            }
+            let mut args = job.clone();
+            args["retain_writer"] = json!(true);
+            let log = fs::File::create(self.0.join("reader.log")).map_err(|e| e.to_string())?;
+            let child = self
+                .command("instanced.py", &args)
+                .stdin(Stdio::piped())
+                .stdout(log.try_clone().map_err(|e| e.to_string())?)
+                .stderr(log)
+                .spawn()
+                .map_err(|e| format!("could not start Blender: {e}. Set NEOBLENDER_BLENDER to Blender 5.3"))?;
+            self.1 = Some(child);
+            let ready = self.0.join("writer-ready");
+            while !ready.try_exists().map_err(|e| e.to_string())? {
+                if self
+                    .1
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                {
+                    let output = self.1.take().unwrap().wait_with_output().map_err(|e| e.to_string())?;
+                    return self.check("instanced.py", output);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            Ok(())
+        }
+
         // Overlap import of the display settings with a long exposure. The
         // child has no access to the film until we send the success byte.
         // Limit this to small, single-layer projects to bound peak memory.
         fn preload(&mut self, job: &Value, details: &Value) {
             use std::process::Stdio;
-            if details["pass_plan"].as_object().is_some_and(|p| p.len() > 1)
+            // A backend can also request a preload for a still. Never
+            // replace a live reader: Scratch must finish or reap it.
+            if self.1.is_some()
+                || details["pass_plan"].as_object().is_some_and(|p| p.len() > 1)
                 || !job["blend"]
                     .as_str()
                     .and_then(|p| fs::metadata(p).ok())
@@ -267,6 +314,13 @@ mod project {
                 let message = fs::read_to_string(self.0.join("error.txt")).unwrap_or_else(|_| {
                     let mut log = result.stdout;
                     log.extend(result.stderr);
+                    if log.is_empty() {
+                        use std::io::{Read, Seek, SeekFrom};
+                        if let Ok(mut file) = fs::File::open(self.0.join("reader.log")) {
+                            let _ = file.seek(SeekFrom::End(-2500));
+                            let _ = file.take(2500).read_to_end(&mut log);
+                        }
+                    }
                     String::from_utf8_lossy(&log[log.len().saturating_sub(2500)..]).into_owned()
                 });
                 return Err(format!("Blender {script} failed ({}): {message}", result.status));
@@ -305,9 +359,10 @@ mod project {
     // A shutter sample owns exactly one temporary snapshot. Drop it
     // before asking Blender for the next one, even on early return.
     fn capture(output: &Path, job: &mut Value, motion: &mut Option<String>) -> Result<(Scratch, Value), String> {
-        let scratch = Scratch::new(output).map_err(|e| format!("cannot prepare output {}: {e}", output.display()))?;
+        let mut scratch =
+            Scratch::new(output).map_err(|e| format!("cannot prepare output {}: {e}", output.display()))?;
         job["out"] = json!(scratch.0);
-        if let Err(error) = scratch.blender("instanced.py", job) {
+        if let Err(error) = scratch.read_project(job) {
             if let Ok(camera) = fs::read_to_string(scratch.0.join("shutter-camera")) {
                 *motion = Some(camera);
             }
@@ -324,6 +379,9 @@ mod project {
                 drop(scratch);
                 return capture(output, job, motion);
             }
+        }
+        if scratch.1.is_some() {
+            details["retained_writer"] = json!(true);
         }
         Ok((scratch, details))
     }
@@ -358,6 +416,45 @@ mod project {
         Ok(())
     }
 
+    /// Per-layer timings. Pipeline creation and BVH construction overlap.
+    /// Report actual GPU time separately from the host's critical path.
+    #[derive(Default)]
+    struct Times {
+        capture: f64,
+        pipeline: f64,
+        build: f64,
+        trace: f64,
+        submit: f64,
+        setups: f64,
+        archives: Vec<String>,
+    }
+
+    impl Times {
+        fn add(&mut self, report: &Value) {
+            self.pipeline += report["pipeline_ready_ms"].as_f64().unwrap_or_default();
+            self.build += report["bvh_ready_ms"].as_f64().unwrap_or_default();
+            self.setups += report["load_ms"].as_f64().unwrap_or_default();
+            self.trace += report["trace_ms"][0].as_f64().unwrap_or_default();
+            self.submit += report["ms"][0].as_f64().unwrap_or_default();
+            if let Some(status) = report["archive"]["status"].as_str() {
+                self.archives.push(status.to_owned());
+            }
+        }
+
+        fn summary(&self, wall: std::time::Duration) -> Value {
+            json!({
+                "capture_ms": self.capture,
+                "pipeline_ms": self.pipeline,
+                "acceleration_ms": self.build,
+                "setup_ms": self.setups,
+                "trace_gpu_ms": self.trace,
+                "trace_wall_ms": self.submit,
+                "layer_ms": wall.as_secs_f64() * 1000.0,
+                "pipeline_archives": self.archives,
+            })
+        }
+    }
+
     fn trace(
         output: &Path,
         job: &mut Value,
@@ -365,7 +462,12 @@ mod project {
     ) -> Result<(Scratch, Value, Vec<String>), String> {
         #[cfg(target_os = "macos")]
         use neoblender_render::huge::instanced;
+        let start = std::time::Instant::now();
         let (mut scratch, mut details) = capture(output, job, motion)?;
+        let mut times = Times {
+            capture: start.elapsed().as_secs_f64() * 1000.0,
+            ..Default::default()
+        };
         let samples = job["samples"].as_u64().unwrap() as u32;
         let seed = job["seed"].as_u64().unwrap() as u32;
         let mut warnings = Vec::new();
@@ -394,7 +496,9 @@ mod project {
                     drop(scratch);
                     job["shutter_index"] = json!(i);
                     let next;
+                    let begin = std::time::Instant::now();
                     (scratch, next) = capture(output, job, motion)?;
+                    times.capture += begin.elapsed().as_secs_f64() * 1000.0;
                     for field in [
                         "shutter",
                         "camera",
@@ -413,6 +517,7 @@ mod project {
                 let n = step["samples"].as_u64().ok_or("invalid shutter plan")? as u32;
                 let stream = seed.wrapping_add((i as u32).wrapping_mul(0x9e37_79b9));
                 let report = film.sample(&scratch.0, n, stream).map_err(native_error)?;
+                times.add(&report);
                 record(&mut details, &report, &mut warnings)?;
                 details["shared_filter"] = report["shared_filter"].clone();
             }
@@ -447,12 +552,14 @@ mod project {
             }
             #[cfg(target_os = "macos")]
             let report = instanced::render(&scratch.0, samples, seed, 1, "combined").map_err(native_error)?;
+            times.add(&report);
             record(&mut details, &report, &mut warnings)?;
             details["shared_filter"] = report["shared_filter"].clone();
             if details["denoising"] == true {
                 details["denoiser"] = report["denoiser"].clone();
             }
         }
+        details["timings"] = times.summary(start.elapsed());
         warnings.sort();
         warnings.dedup();
         Ok((scratch, details, warnings))
@@ -497,6 +604,7 @@ mod project {
                         if info["pass_plan"] != details["pass_plan"] || info["view_layer"] != *name {
                             return Err(format!("changed compositor inputs on layer {name}"));
                         }
+                        details["timings"]["additional_layers"][name] = info["timings"].clone();
                         warnings.extend(notes);
                         job["layer_paths"][name] = json!(film.0);
                         layers.push(film);
@@ -511,7 +619,20 @@ mod project {
                 }
             }
         }
-        if let Err(error) = scratch.finish(&job) {
+        let start = std::time::Instant::now();
+        let result = scratch.finish(&job).or_else(|error| {
+            if details["retained_writer"] != true {
+                return Err(error);
+            }
+            // Some engines expose different compositor sockets after a
+            // render. Retry with the original scene before omitting any
+            // passes, including in strict mode. Keep the same traced film.
+            details["retained_writer"] = json!(false);
+            scratch
+                .blender("finish.py", &job)
+                .map_err(|retry| format!("{error}. Reload: {retry}"))
+        });
+        if let Err(error) = result {
             if job["strict"] == true || details["compositing"] != true {
                 return Err(error);
             }
@@ -527,6 +648,7 @@ mod project {
             ));
             details["compositing"] = json!(false);
         }
+        details["timings"]["finish_ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
         diagnostics::order(&mut warnings);
         if crate::json_mode() {
             crate::report_field("warnings", json!(warnings));

@@ -354,6 +354,8 @@ def channel(mesh, kind, name, corners, ix, material):
     if kind == "uv":
         layer = mesh.uv_layers.get(name)
         if layer:
+            if project and not project.usable_uv(layer, len(corners), material):
+                return np.zeros((len(ix), 2), np.float32)
             return data(layer.data, "uv", 2)[ix]
     # Cycles looks up the named geometry attribute even for UV Map. A
     # same-name corner color takes priority over an unrelated active UV.
@@ -476,7 +478,8 @@ def mesh_object(o, mesh):
     ids = []
     if project:
         lo, hi = texture_bounds(mesh, lo, hi)
-    sphere_tangents = None
+    sphere_tangents = curvature = uv_data = None
+    last_uv = None
     for group_index, (slot, loops) in enumerate(slots):
         if project and not 0 <= slot < len(o.material_slots) and slot != 0:
             # Evaluated meshes with missing library overrides can have stale
@@ -510,25 +513,36 @@ def mesh_object(o, mesh):
                 (l for l in mesh.uv_layers if l.active_render), mesh.uv_layers.active
             )
         )
-        if project and graph["uv_name"] and not uv:
+        if project and uv and not project.usable_uv(uv, len(cn), m):
+            uv = None
+        elif project and graph["uv_name"] and not uv:
             project.missing_channel(m, "uv", graph["uv_name"], None)
         if batch:
             tex = active_uv
             if graph["uv_name"]:
                 tex = batch.array(uv.data, "uv", 2) if uv else None
+        elif uv:
+            # Slots share the same loop array. Retain at most one UV map
+            # within this mesh, never a view across a depsgraph update.
+            if not project or uv.name != last_uv:
+                uv_data = data(uv.data, "uv", 2)
+                last_uv = uv.name
+            tex = uv_data[idx]
         else:
-            tex = data(uv.data, "uv", 2)[idx] if uv else np.zeros((n, 2), np.float32)
+            tex = np.zeros((n, 2), np.float32)
         if project and tex is not None:
             tex = project.finite_attribute(tex, m, uv.name if uv else "UV")
         attr = graph["attribute"]
         if attr == "__POINTINESS__":
-            v = pointiness(
-                p,
-                data(mesh.vertices, "normal", 3),
-                data(mesh.edges, "vertices", 2, np.int32),
-            )
+            if curvature is None:
+                curvature = pointiness(
+                    p,
+                    data(mesh.vertices, "normal", 3),
+                    data(mesh.edges, "vertices", 2, np.int32),
+                    project=bool(project),
+                )
             values = np.ones((n, 4), np.float32)
-            values[:, :3] = v[cn[idx], None]
+            values[:, :3] = curvature[cn[idx], None]
         elif attr:
             values = channel(mesh, "attr", attr, cn, idx, m)
         elif project and "MikkTSpace" in graph["needs"] and not graph["uv_name"] and not uv:
@@ -1230,3 +1244,29 @@ print(
     ),
     flush=True,
 )
+
+
+# The CLI can keep this Blender process as its color-managed film writer.
+# Only signal after closing the entire snapshot. No GPU work or project
+# scripts run here while the parent owns the film.
+if project and req.get("retain_writer"):
+    import os
+    import runpy
+
+    summary = json.loads((out / "summary.json").read_text())
+    if (
+        len(summary["pass_plan"]) <= 1
+        and not summary.get("bake_fields")
+        and not summary.get("shutter")
+        and stats["corners"] + stats["points"] <= 15_000_000
+    ):
+        (out / "writer-ready").touch(exist_ok=False)
+        if os.read(0, 1) == b"1":
+            view.view_transform, view.look, view.gamma, view.use_curve_mapping = project_view
+            # The capture engine has no named passes. Switching back restores
+            # Depth, Mist and the other saved Render Layers sockets before
+            # the compositor substitutes our own input images.
+            if summary["compositing"]:
+                sc.render.engine = summary["saved_engine"]
+            sc.render.use_compositing = project_post
+            runpy.run_path(str(out / "finish.py"), init_globals={"retained_scene": sc})

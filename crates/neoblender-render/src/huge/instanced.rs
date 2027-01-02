@@ -27,6 +27,7 @@ mod rectangle_test;
 mod registers;
 mod ribbons;
 mod shared;
+mod walk_bounds;
 mod world;
 
 const CAMERA_SPP: std::ops::RangeInclusive<u32> = 1..=8192;
@@ -756,6 +757,16 @@ fn wave_rows(w: u32, h: u32, lanes: u32, expensive: bool) -> u32 {
     (budget / w / lanes).clamp(1, h)
 }
 
+// A cone with half-angle a covers (1 - cos(a)) of a hemisphere.
+// An extra camera-segment proposal is worthwhile only for a small
+// solid angle. Broad spots should keep the ordinary free-flight draw.
+const BEAM_COS: f32 = 1. - 1. / 16.;
+fn needs_beam_sampling(lamps: &[[[f32; 4]; 6]]) -> bool {
+    lamps
+        .iter()
+        .any(|l| l[0][3] == 5. && l[1][0] >= BEAM_COS && l[4][3] as u32 & 32 != 0)
+}
+
 /// Specialize only properties shared by every emitter after live edits.
 /// A variable count avoids unrolling long lists or keying the pipeline
 /// archive by arbitrary scene sizes. Position, color and power stay dynamic.
@@ -824,7 +835,7 @@ pub fn precompile(dir: &Path, spp: u32) -> Result<Value> {
             debug: "#define NB_BORDER 0\n",
         };
         let plan = generator.plan_snapshot(dir)?;
-        let (_, mut stats) = archive::compile(&dev, &plan.source, &plan.entries)?;
+        let (_, mut stats) = archive::compile(&dev, &plan.source, &plan.entries, false)?;
         if stats["fallback"] != false
             || stats["bytes"].as_u64().unwrap_or_default() == 0
             || stats["errors"] != json!([])
@@ -890,13 +901,13 @@ fn render_inner<'scope>(
         launch
     };
     let bootstrap_ms = (start - launch).as_secs_f64() * 1e3;
-    let compile = |source: String, entries: Vec<&'static str>| {
+    let compile = |source: String, entries: Vec<&'static str>, project| {
         let device = dev.clone();
         std::thread::Builder::new()
             .name("scene-pipeline".into())
             .spawn_scoped(scope, move || {
                 autoreleasepool(|_| {
-                    let (pipes, stats) = archive::compile(&device, &source, &entries)?;
+                    let (pipes, stats) = archive::compile(&device, &source, &entries, project)?;
                     Ok::<_, String>((pipes, stats, start.elapsed().as_secs_f64() * 1e3))
                 })
             })
@@ -913,7 +924,7 @@ fn render_inner<'scope>(
         let prediction = generator.predict(dir);
         let worker = match prediction {
             Ok(p) => {
-                let task = compile(p.source.clone(), p.entries.clone())?;
+                let task = compile(p.source.clone(), p.entries.clone(), false)?;
                 Some(((p.source, p.entries), task))
             }
             Err(reason) => {
@@ -1082,6 +1093,9 @@ fn render_inner<'scope>(
     };
     let light_code = lamp_defines(&spec.lamps);
     let mut debug = format!("{debug}{light_code}");
+    if spec.project && needs_beam_sampling(&spec.lamps) {
+        debug.push_str(&format!("#define NB_BEAM_COS {BEAM_COS}f\n"));
+    }
     if spec.project && spec.materials.iter().any(|m| m["integrate_emission"] == true) {
         debug.push_str("#define NB_RADIANT_MEDIA 1\n");
     }
@@ -1116,8 +1130,13 @@ fn render_inner<'scope>(
     } else {
         debug
     };
-    let world = world::append(dir, spec.environment, spec.environment_bsdf_only, &mut shading)?;
-    let visible_world = world::camera(dir, spec.camera_environment, &mut shading)?;
+    let sampled_world = change
+        .as_ref()
+        .filter(|v| v.world_map)
+        .map(|_| dir.join(format!("world-{step}")));
+    let sky = sampled_world.as_deref().unwrap_or(dir);
+    let world = world::append(sky, spec.environment, spec.environment_bsdf_only, &mut shading)?;
+    let visible_world = world::camera(sky, spec.camera_environment, &mut shading)?;
     let c = &spec.stats;
     if spec.basis != "catmull_rom"
         || w == 0
@@ -1324,7 +1343,7 @@ fn render_inner<'scope>(
                 if let Some((_, worker)) = other {
                     let _ = worker.join();
                 }
-                compile(source, entries)?
+                compile(source, entries, spec.project)?
             }
         }
     };
@@ -1411,6 +1430,11 @@ fn render_inner<'scope>(
         }
         descriptors.push(inst);
     }
+    // The capture assigns one nonzero owner ID per object, shared by
+    // all of its material slots. Contact rays only accept other owners.
+    let single_owner = spec.project
+        && (c.placements == 1
+            || (data[60..64] == 1f32.to_le_bytes() && data.chunks_exact(64).all(|p| p[60..64] == data[60..64])));
     let [lamp_share, inv_area, mesh_table] = area_lights.rebuild(
         &spec.assets,
         &can_draw,
@@ -1418,6 +1442,23 @@ fn render_inner<'scope>(
         region(&mut corners, 0, c.corners, 32)?,
         &mut shading,
     )?;
+    // Limit the extra CPU scan and table memory. Larger or live scenes
+    // keep the original intersection query on every flight.
+    let mut walk_bounds = 0.;
+    if spec.project
+        && features.legacy_walk
+        && !live
+        && !staged
+        && std::env::var_os("NB_FRAME_UPDATES").is_none()
+        && c.placements <= 131072
+        && c.corners <= 2_000_000
+        && c.points == 0
+    {
+        if let Some(bounds) = walk_bounds::build(&spec.assets, data, region(&mut corners, 0, c.corners, 32)?) {
+            walk_bounds = f32::from_bits(shading.len() as u32);
+            shading.extend(bounds);
+        }
+    }
     if profile {
         let mut uses = vec![0; spec.assets.len()];
         for i in &descriptors {
@@ -1517,7 +1558,7 @@ fn render_inner<'scope>(
             || u32::from(spec.materials[s.mat]["channels"][0][0] == "uv"),
             ribbons::Channels::packed,
         );
-        let mut flags = flags;
+        let mut flags = flags | (u32::from(single_owner) << 14);
         if spec.project_mattes != 0 {
             let selected = spec.materials[s.mat]["matte_mask"].as_u64().unwrap_or(0);
             if selected >= 1u64 << spec.project_mattes {
@@ -1633,6 +1674,10 @@ fn render_inner<'scope>(
     if let Some([bounces, distance, gain]) = spec.fast_gi {
         camera.resize(15, [0.; 4]);
         camera.push([bounces, distance, gain, 0.]);
+    }
+    if spec.project {
+        camera.resize(16, [0.; 4]);
+        camera[15][3] = walk_bounds;
     }
     let mut cam = buf_with(d, &camera).ok_or("camera")?;
     let output_size = (w * h) as usize * film_stride;
@@ -2571,6 +2616,7 @@ fn render_inner<'scope>(
                                     *cb = queue.commandBuffer().ok_or("timestamp")?;
                                     Ok(())
                                 };
+                            let mut batch_steps = if spec.project { steps.min(2) } else { steps };
                             for stage in 0..steps {
                                 // Replay and adaptive mode are mutually exclusive.
                                 // Band origins are independent of the packed job count.
@@ -2753,15 +2799,37 @@ fn render_inner<'scope>(
                                 // Even a two-row band with several inline visibility walks
                                 // can impede desktop interaction. Split at stage fences so
                                 // the sample IDs, continuation order and filter stay intact.
-                                let batch_steps = if spec.project { steps.min(2) } else { steps };
-                                let limit =
-                                    retry.limit(throttle.get().trace(stage_capacity, batch_steps, serial_bands));
+                                let sparse_tail = spec.project && batch_steps > 2 && !throttle.get().active();
+                                let limit = retry.limit(throttle.get().trace(
+                                    stage_capacity,
+                                    if spec.project && !sparse_tail {
+                                        batch_steps.min(2)
+                                    } else {
+                                        batch_steps
+                                    },
+                                    serial_bands && !sparse_tail,
+                                ));
                                 if (more_stages || has_film)
                                     && (split
                                         || (more_stages && encoded.get() >= limit.stages)
                                         || (!more_stages && (replayable || serial_bands || throttle.get().active())))
                                 {
                                     boundary(&mut cb, if phase == 1 { "visibility" } else { "trace_shade" }, stage)?;
+                                    if spec.project && more_stages && !split && !debug_interval {
+                                        // SAFETY: boundary waited for this stage. Project bands
+                                        // are serial and use a disjoint, zeroed counter block.
+                                        let active = &continuations.as_ref().unwrap().0[slot];
+                                        let alive =
+                                            unsafe { active.contents().as_ptr().cast::<u32>().add(stage + 1).read() };
+                                        batch_steps = bands::tail_stages(pixels * group, alive, steps - stage - 1);
+                                        if batch_steps == 0 {
+                                            // The last band still owes the complete film pass.
+                                            if !has_film {
+                                                return Ok((None, subtotal));
+                                            }
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             // Neighbouring filter footprints can straddle a band edge.
@@ -3344,6 +3412,23 @@ mod tests {
         assert!(!lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
         lamp[0][3] = 5.;
         assert!(lamp_defines(&[lamp]).contains("NB_SPOT_CONES"));
+    }
+
+    #[test]
+    fn beam_sampling_requires_a_narrow_spot_affecting_volume() {
+        let mut wide = [[0.; 4]; 6];
+        wide[0][3] = 5.;
+        wide[1][0] = 0.7;
+        wide[4][3] = 62.;
+        let mut narrow = wide;
+        narrow[1][0] = BEAM_COS;
+        assert!(!needs_beam_sampling(&[wide]));
+        assert!(needs_beam_sampling(&[wide, narrow]));
+        narrow[4][3] = 30.;
+        assert!(!needs_beam_sampling(&[wide, narrow]));
+        narrow[4][3] = 62.;
+        narrow[0][3] = 1.;
+        assert!(!needs_beam_sampling(&[narrow]));
     }
 
     #[test]

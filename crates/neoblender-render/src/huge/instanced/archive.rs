@@ -59,17 +59,27 @@ pub(super) fn compile(
     device: &ProtocolObject<dyn MTLDevice>,
     source: &str,
     names: &[&'static str],
+    project: bool,
 ) -> Result<(Pipes, Value)> {
     let start = Instant::now();
     let ms = || 1000. * start.elapsed().as_secs_f64();
+    // Project-specific shader graphs have a high first-use cost.
+    // Optimize these libraries for code size and keep their archives
+    // separate. Other capture paths retain their original keys and flags.
     let key = format!(
-        "{:016x}-{:032x}",
+        "{:016x}-{:032x}{}",
         device.registryID(),
-        crate::metal_pt::fnv1a_128(&[source.as_bytes(), names.join(",").as_bytes()])
+        crate::metal_pt::fnv1a_128(&[source.as_bytes(), names.join(",").as_bytes()]),
+        if project { "-size" } else { "" }
     );
     let path = directory().map(|dir| dir.join(format!("{key}.metalarc")));
+    let options = project.then(|| {
+        let opts = MTLCompileOptions::new();
+        opts.setOptimizationLevel(MTLLibraryOptimizationLevel::Size);
+        opts
+    });
     let lib = device
-        .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+        .newLibraryWithSource_options_error(&NSString::from_str(source), options.as_deref())
         .map_err(|e| e.localizedDescription().to_string())?;
     let mut functions = vec![];
     for &name in names {

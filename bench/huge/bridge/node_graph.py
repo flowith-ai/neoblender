@@ -1181,16 +1181,41 @@ def fixed_surface(n):
     )
 
 
-def pointiness(points, normals, edges):
+def welded_ring(points, edges):
+    """Match unique(axis=0) ordering without sorting structured arrays."""
+    # Lexicographic order keeps both the welded positions and subsequent
+    # floating-point reductions in the same order as the original exporter.
+    order = np.lexsort(points.T[::-1])
+    sorted_points = points[order]
+    start = np.ones(len(points), dtype=bool)
+    start[1:] = np.any(sorted_points[1:] != sorted_points[:-1], axis=1)
+    vertices = sorted_points[start]
+    index = np.empty_like(order)
+    index[order] = np.cumsum(start) - 1
+    # Undirected pairs of 32-bit mesh indices fit in one integer. Numeric
+    # sort of (low * n + high) is lexicographic on the original pair.
+    a, b = index[edges].T
+    n = max(1, len(vertices))
+    keys = np.minimum(a, b) * n + np.maximum(a, b)
+    keys.sort()
+    first = np.ones(len(keys), dtype=bool)
+    first[1:] = keys[1:] != keys[:-1]
+    return vertices, index, np.divmod(keys[first], n)
+
+
+def pointiness(points, normals, edges, *, project=False):
     """Cycles mesh pointiness, evaluated on a welded one-ring per vertex."""
 
     def normalized(x):
         return x / np.maximum(1.0e-15, np.linalg.norm(x, axis=1, keepdims=True))
 
-    vertices, index = np.unique(points, axis=0, return_inverse=True)
-    index = index.ravel()
+    if project:
+        vertices, index, (a, b) = welded_ring(points, edges)
+    else:
+        vertices, index = np.unique(points, axis=0, return_inverse=True)
+        index = index.ravel()
+        a, b = np.unique(np.sort(index[edges], axis=1), axis=0).T
     n = len(vertices)
-    a, b = np.unique(np.sort(index[edges], axis=1), axis=0).T
     mask = a != b
     a, b = a[mask], b[mask]
 
