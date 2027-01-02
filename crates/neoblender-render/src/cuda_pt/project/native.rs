@@ -5,6 +5,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{collections::BTreeSet, fs};
 
+mod exposure;
+pub use exposure::Exposure;
+use exposure::{Film, Layout, Step};
+
 type Row = [f32; 4];
 #[derive(Deserialize)]
 struct Asset {
@@ -540,8 +544,24 @@ pub fn render_interruptible(
     cancelled: Option<extern "C" fn() -> i32>,
 ) -> Result<Value, String> {
     let start = std::time::Instant::now();
+    let (film, mut report) = trace(dir, samples, seed, strict, cancelled, 0)?;
+    film.write(dir)?;
+    report["optix"]["seconds"]["native"] = json!(start.elapsed().as_secs_f64());
+    Ok(report)
+}
+
+fn trace(
+    dir: &Path,
+    samples: u32,
+    seed: u32,
+    strict: bool,
+    cancelled: Option<extern "C" fn() -> i32>,
+    step: usize,
+) -> Result<(Film, Value), String> {
+    let start = std::time::Instant::now();
     let file = fs::File::open(dir.join("native.json")).map_err(|e| e.to_string())?;
-    let spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    let mut spec: Spec = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    let change = (step != 0).then(|| Step::load(dir, step, &mut spec)).transpose()?;
     let [left, top, width, height] = film_window(spec.width, spec.height, spec.border)?;
     let (w, h) = (width as usize, height as usize);
     if !cfg!(target_endian = "little")
@@ -571,7 +591,7 @@ pub fn render_interruptible(
             material(dir, m, &mut atlas, &mut nodes, &mut notes, strict).map_err(|e| format!("{}: {e}", m["name"]))?,
         );
     }
-    let corners = read::<8>(dir, "corners.bin")?;
+    let mut corners = read::<8>(dir, "corners.bin")?;
     let points = read::<4>(dir, "points.bin")?;
     let channels = read::<4>(dir, "channels.bin")?;
     let roots = read::<8>(dir, "roots.bin")?;
@@ -593,7 +613,16 @@ pub fn render_interruptible(
             [corners.len(), points.len(), channels.len(), roots.len()],
         )?);
     }
-    let placements = read::<16>(dir, "instances.bin")?;
+    let mut placements = read::<16>(dir, "instances.bin")?;
+    if let Some(delta) = &change {
+        let packet = fs::File::open(dir.join(format!("step-{step}.bin"))).map_err(|e| e.to_string())?;
+        delta.apply(
+            std::io::BufReader::new(packet),
+            &spec.assets,
+            &mut placements,
+            &mut corners,
+        )?;
+    }
     if placements.len() > 1 << 24 {
         return Err("invalid OptiX instance count".into());
     }
@@ -634,9 +663,13 @@ pub fn render_interruptible(
     for light in &mut emitters {
         light.cdf /= total as f32;
     }
+    let sampled_world = change
+        .filter(|c| c.world_map)
+        .map(|_| dir.join(format!("world-{step}")));
+    let sky = sampled_world.as_deref().unwrap_or(dir);
     let size = spec.environment.unwrap_or_default();
     let mut world = if spec.environment.is_some() {
-        read::<3>(dir, "world.rgb")?
+        read::<3>(sky, "world.rgb")?
     } else {
         vec![]
     };
@@ -653,12 +686,12 @@ pub fn render_interruptible(
         flags |= 32;
     } else if !matches!(spec.pixel_filter.as_str(), "" | "BOX") {
         notes.insert(format!(
-            "OptiX preview: approximating {} pixel filter with a box",
+            "OptiX preview: {} pixel filter is unsupported. Using a box filter.",
             spec.pixel_filter
         ));
     }
     if let Some([x, y, screen]) = spec.camera_environment {
-        let visible = read::<3>(dir, "camera-world.rgb")?;
+        let visible = read::<3>(sky, "camera-world.rgb")?;
         if size != [x, y] || visible.len() != world.len() || screen > 1 {
             return Err("unsupported camera/lighting map layout".into());
         }
@@ -781,32 +814,24 @@ pub fn render_interruptible(
     if film.iter().flatten().any(|v| !v.is_finite()) {
         return Err("nonfinite OptiX film".into());
     }
-    let (film, aux) = film.split_at(w * h * planes as usize);
-    fs::write(dir.join("combined-0.film"), cast_slice(film)).map_err(|e| e.to_string())?;
-    let guide = |i: usize| {
-        aux.chunks_exact(2)
-            .map(|p| std::array::from_fn::<_, 3, _>(|j| p[i][j] / samples as f32))
-            .collect::<Vec<_>>()
+    let layout = Layout {
+        w,
+        h,
+        planes,
+        denoise: spec.project_denoise,
+        save_guides: spec.project_guides,
+        mattes: spec.project_mattes,
+        normal: spec.project_normal,
     };
-    let albedo = guide(0);
-    let normal = guide(1);
-    if spec.project_guides {
-        for (name, values) in [("albedo.rgb", &albedo), ("normal.rgb", &normal)] {
-            fs::write(dir.join(name), cast_slice(values)).map_err(|e| e.to_string())?;
-        }
-    }
     if spec.project_denoise {
-        let rgb = film
-            .iter()
-            .step_by(planes as usize)
-            .map(|v| std::array::from_fn(|i| v[i] / samples as f32))
-            .collect::<Vec<_>>();
-        let clean = crate::oidn::denoise(w, h, &rgb, Some(&albedo), Some(&normal), samples)
-            .ok_or("project requires OpenImageDenoise; install OIDN or use --no-denoise")?;
-        fs::write(dir.join("denoised.rgb"), cast_slice(&clean)).map_err(|e| e.to_string())?;
         notes.insert("OptiX preview: OIDN with first-surface albedo and camera-space normals".into());
     }
-    Ok(
+    Ok((
+        Film {
+            layout,
+            samples,
+            data: film,
+        },
         json!({"warnings":notes,"denoiser":if spec.project_denoise{"oidn_guided"}else{"none"},"shared_filter":false,
             "pipeline_ready_ms":seconds[0]*1000., "bvh_ready_ms":seconds[1]*1000.,
             "load_ms":seconds[4]*1000., "trace_ms":[seconds[3]*1000.], "ms":[seconds[2]*1000.],
@@ -816,7 +841,7 @@ pub fn render_interruptible(
             "seconds":{"compile":seconds[0],"acceleration":seconds[1],"trace":seconds[2],
                 "gpu":seconds[3],"setup":seconds[4],"upload":seconds[5],"readback":seconds[6],
                 "native":start.elapsed().as_secs_f64()}}}),
-    )
+    ))
 }
 
 #[cfg(test)]

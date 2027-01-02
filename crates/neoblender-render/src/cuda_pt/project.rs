@@ -21,4 +21,19 @@ pub fn render_interruptible(
 #[cfg(nb_cuda_built)]
 mod native;
 #[cfg(nb_cuda_built)]
-pub use native::render_interruptible;
+pub use native::{render_interruptible, Exposure};
+
+#[cfg(not(nb_cuda_built))]
+pub struct Exposure;
+#[cfg(not(nb_cuda_built))]
+impl Exposure {
+    pub fn new(_: bool, _: bool, _: Option<extern "C" fn() -> i32>) -> Self {
+        Self
+    }
+    pub fn sample(&mut self, dir: &Path, samples: u32, seed: u32) -> Result<Value, String> {
+        render(dir, samples, seed, false)
+    }
+    pub fn finish(self, _: &Path, _: u32) -> Result<Option<String>, String> {
+        Err("this build lacks the CUDA toolkit or OptiX SDK".into())
+    }
+}

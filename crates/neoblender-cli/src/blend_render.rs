@@ -491,19 +491,24 @@ mod project {
         let seed = job["seed"].as_u64().unwrap() as u32;
         let mut warnings = Vec::new();
         let native_error = |e: String| format!("NeoBlender project render failed: {e}");
-        #[cfg(not(target_os = "macos"))]
-        if details["shutter"].is_array() {
-            *motion = details["camera"].as_str().map(str::to_owned);
-            return Err("OptiX supports a single shutter instant".into());
-        }
-        #[cfg(target_os = "macos")]
         let shutter = details["shutter"].as_array().cloned();
-        #[cfg(target_os = "macos")]
         if let Some(steps) = &shutter {
             *motion = details["camera"].as_str().map(str::to_owned);
-            let mut film = instanced::Exposure::default();
             let capture_info = details["shutter_cache"].clone();
             let shared = capture_info["captures"] == 1;
+            #[cfg(target_os = "macos")]
+            let mut film = instanced::Exposure::default();
+            #[cfg(not(target_os = "macos"))]
+            let mut film = neoblender_render::optix_project::Exposure::new(
+                shared,
+                job["strict"] == true,
+                #[cfg(windows)]
+                Some(interrupt::cancelled),
+                #[cfg(not(windows))]
+                None,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let mut strata = Vec::new();
             if shared {
                 scratch.preload(job, &details);
             }
@@ -536,9 +541,32 @@ mod project {
                 let n = step["samples"].as_u64().ok_or("invalid shutter plan")? as u32;
                 let stream = seed.wrapping_add((i as u32).wrapping_mul(0x9e37_79b9));
                 let report = film.sample(&scratch.0, n, stream).map_err(native_error)?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    warnings.extend(
+                        report["warnings"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                    strata.push(report["optix"].clone());
+                }
                 times.add(&report);
                 record(&mut details, &report, &mut warnings)?;
                 details["shared_filter"] = report["shared_filter"].clone();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut seconds = std::collections::BTreeMap::<&str, f64>::new();
+                for step in &strata {
+                    for (key, value) in step["seconds"].as_object().ok_or("missing OptiX timing")? {
+                        *seconds.entry(key.as_str()).or_default() += value.as_f64().ok_or("invalid OptiX timing")?;
+                    }
+                }
+                details["optix"] =
+                    json!({"device": strata.first().map(|v| &v["device"]), "seconds":seconds, "steps":strata});
             }
             if !capture_info.is_null() {
                 details["shutter_cache"] = capture_info;
@@ -547,11 +575,7 @@ mod project {
                 details["denoiser"] = json!(denoiser);
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let still = true;
-        #[cfg(target_os = "macos")]
-        let still = shutter.is_none();
-        if still {
+        if shutter.is_none() {
             #[cfg(not(target_os = "macos"))]
             scratch.preload(job, &details);
             #[cfg(not(target_os = "macos"))]
@@ -598,6 +622,8 @@ mod project {
         Ok(match trace(output, job, &mut motion) {
             Ok(result) => result,
             Err(error) => {
+                #[cfg(windows)]
+                interrupt::check()?;
                 if job["strict"] == true {
                     return Err(error);
                 }
