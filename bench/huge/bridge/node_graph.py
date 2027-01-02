@@ -1113,15 +1113,31 @@ class Compiler:
                 return fixed
         bump_reference = None
         if self.project and disp and disp.type != "DISPLACEMENT" and mat.displacement_method == "BUMP":
-            # Blender converts a scalar or color wired directly to the
-            # displacement socket to a vector before auto-bump. Use its
-            # scalar height and keep any authored shading normal.
+            # Cycles projects a directly connected displacement vector
+            # onto the shading normal. Automatic bump runs before a
+            # surface Bump node consumes the new default normal.
             socket = output.inputs["Displacement"]
-            self.issues.append(f"{disp.name}: implicit displacement vector approximated by a scalar bump")
-            heights = [self.input(socket, shift) for shift in range(3)]
+            base = self.coord("Normal")
+            previous = self.bump_width
+            self.bump_width = 1.0
+            try:
+                heights = [
+                    self.emit("vector", [self.input(socket, shift), base, self.zero, self.zero], 8)
+                    for shift in range(3)
+                ]
+                reference = self.emit("bump", [*heights, base, self.one, self.one], 0)
+            finally:
+                self.bump_width = previous
             for _, _, args in self.leaves:
-                normal = self.coord("Normal") if args[2] == self.zero else args[2]
-                args[2] = self.emit("bump", [*heights, normal, self.one, self.one], 0)
+                if args[2] in (base, self.zero):
+                    args[2] = reference
+                else:
+                    op, mode, links, rows = self.ops[args[2]]
+                    if op == "bump" and links[3] == base:
+                        args[2] = self.emit(op, [*links[:3], reference, *links[4:]], mode, rows)
+                    else:
+                        self.issues.append(f"{disp.name}: custom normal may override automatic displacement bump")
+                bump_reference = reference
         elif disp and mat.displacement_method != "DISPLACEMENT":
             require(
                 disp.type == "DISPLACEMENT"

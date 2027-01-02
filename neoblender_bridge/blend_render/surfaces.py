@@ -338,6 +338,13 @@ class ProjectSurface(Surface):
                     self.issues.append(warning)
         return result
 
+    def image(self, n, uv, alpha):
+        if n.image and n.image.source == "TILED":
+            from tiled_images import sample
+
+            return sample(self, n, uv, alpha, super().image)
+        return super().image(n, uv, alpha)
+
     def _shifted_channel(self, kind, name, shift):
         # Use the named channel's barycentric interpolation. Nested bumps
         # translate in both directions before evaluating the texture.

@@ -13,6 +13,7 @@ with patch.object(sys, "path", [*map(str, paths), *sys.path]):
     from node_graph import Unsupported
     from displacement import displacement_source
     from surfaces import ProjectSurface, disconnect_muted
+    import tiled_images
 
 
 class Graph(unittest.TestCase):
@@ -31,6 +32,25 @@ class Graph(unittest.TestCase):
         link.from_node = wire
         with self.assertRaisesRegex(Unsupported, "Wire"):
             displacement_source(outer)
+
+    def test_udim_sampling_distinguishes_rows_and_keeps_valid_tiles(self):
+        self.assertEqual(tiled_images.coordinates(1014), (3, 1))
+        c = ProjectSurface(bench, {}, None, {}, None)
+        tex = SimpleNamespace(name="Surface", image=SimpleNamespace(name_full="Tiles"),
+                              projection="FLAT", projection_blend=0, extension="REPEAT",
+                              interpolation="Linear", outputs=[])
+        table = [(0, 0, "first"), (1, 0, None), (3, 1, "last")]
+        called = []
+        def image(node, uv, alpha):
+            called.append(node.image)
+            return c.one
+        with patch.object(tiled_images, "resolved", {"Tiles": table}):
+            result = tiled_images.sample(c, tex, c.coord("Generated"), False, image)
+        self.assertEqual(called, ["first", "last"])
+        self.assertEqual(c.ops[result][0], "mix")
+        self.assertIn("Surface / Tiles: missing image tile 1002", c.issues)
+        with self.assertRaisesRegex(Unsupported, "Surface / Tiles"):
+            tiled_images.sample(c, tex, c.zero, True, image)
 
     def test_muted_shader_uses_blender_passthrough(self):
         c = ProjectSurface(bench, {}, None, {}, None)
