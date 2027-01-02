@@ -136,6 +136,30 @@ fn shadow_and_light_dependencies_are_distinct_and_transitive() {
 }
 
 #[test]
+fn mirror_sampling_distinguishes_refraction_from_glass() {
+    for kind in [1, 3, 4] {
+        let input = json!({
+            "name": "Interface", "node_instance": vec![[0.;4];11],
+            "node_graph": {
+                "version": 2, "ops": [["constant", 0, [], [[1., 1., 1., 1.]]]],
+                "leaves": [[2, 0, vec![0;28]], [kind, 0, vec![0;28]]]
+            }
+        });
+        let mat = material(
+            Path::new("."),
+            &input,
+            &mut Atlas::default(),
+            &mut Vec::new(),
+            &mut BTreeSet::new(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(mat.flags & 64 != 0, kind == 4);
+        assert_eq!(mat.flags >> 8, 1);
+    }
+}
+
+#[test]
 fn disabled_light_sampling_preserves_the_emission_program() {
     let mut m = json!({
         "name": "Glow", "node_instance": vec![[0.;4];11],

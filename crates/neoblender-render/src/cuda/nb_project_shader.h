@@ -796,6 +796,11 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
     // evaluation below. A transparent continuation keeps its ray flags.
     bool reflective = ray != 36u || project.info.camera[8][2] > 0.f;
     bool refractive = ray != 36u || project.info.camera[8][3] > 0.f;
+    // Refraction is a transmission-only closure. Its companion mirror
+    // gets its own weight from the graph. Thinning that mirror by tint
+    // makes rare hits exceed the sample clamp even after PDF compensation.
+    // Glass already contains both Fresnel branches and stays independent.
+    bool thin_mirror = g[11].y > 1.f && !(m.flags & 64u);
     float total = 0.f;
     const float *choice = nullptr;
     bool mapped = false;
@@ -844,7 +849,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         // A dark perfect mirror in a mix needs fewer draws. Divide its
         // response by the same factor after reservoir selection.
         s.surface_mass += w;
-        if (k == 2 && SOCKET(3).x == 0.f && g[11].y > 1.f) w *= avg3(base);
+        if (k == 2 && SOCKET(3).x == 0.f && thin_mirror) w *= avg3(base);
         if ((!reflective && k == 2) || (!refractive && k == 4) || (!reflective && !refractive && k == 3))
             continue;
         if (w <= 0) continue;
@@ -891,7 +896,7 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         s.base = max3(f3(0.f), xyz(SOCKET(1)));
         if (!is_zero(s.diffuse)) s.base *= SOCKET(0).x;
         // Correct throughput, keeping the albedo guide in material space.
-        if (kind == 2 && SOCKET(3).x == 0.f && g[11].y > 1.f && avg3(s.base) > 0.f)
+        if (kind == 2 && SOCKET(3).x == 0.f && thin_mirror && avg3(s.base) > 0.f)
             s.weight *= 1.f / avg3(s.base);
         s.rough = sat(SOCKET(3).x);
         s.metal = kind == 2 ? 1.f : kind == 0 ? sat(SOCKET(5).x) : 0.f;

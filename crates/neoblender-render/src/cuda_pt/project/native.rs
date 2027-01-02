@@ -452,6 +452,7 @@ fn material(
     let scatter = mark_dependencies(&mut program.rows);
     let glow = camera_glow(graph);
     let mut emissive = false;
+    let mut explicit_refraction = false;
     for leaf in graph["leaves"].as_array().ok_or("missing surface closures")? {
         let kind = leaf[0].as_u64().ok_or("invalid surface")?;
         let limit = match kind {
@@ -459,7 +460,10 @@ fn material(
             1 => "Diffuse (Lambert, rough diffuse in shared GGX pairs)",
             2 => "Glossy (isotropic GGX or Beckmann)",
             3 => "Glass (GGX)",
-            4 => "Refraction (GGX glass)",
+            4 => {
+                explicit_refraction = true;
+                "Refraction (GGX glass)"
+            }
             5 => "Translucent (diffuse transmission)",
             6 => continue,
             7 => {
@@ -500,6 +504,7 @@ fn material(
     // length in the mesh record to avoid a dependent global load at SER.
     let flags = ((mask as u32) << 16)
         | ((ops.len() as u32) << 8)
+        | (u32::from(explicit_refraction) << 6)
         | (u32::from(scatter) << 5)
         | (u32::from(shadow.is_some()) << 3)
         | u32::from(program.transparent)
