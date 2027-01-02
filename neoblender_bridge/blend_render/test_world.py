@@ -11,11 +11,23 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bench" / "huge" / "bridge"))
 try:
     from world import orient, radiance, rotation
+    from directional_world import WorldGraph
 finally:
     sys.path.pop(0)
 
 
 class WorldTests(unittest.TestCase):
+    def test_object_space_background_transforms_the_hit_position(self):
+        graph = WorldGraph(None)
+        graph.direction = np.array([[1, 0, 0], [0, 0, -1]], np.float32)
+        basis = [[0, -2, 0, 1], [4, 0, 0, 2], [0, 0, 1, -1], [0, 0, 0, 1]]
+        node = Stub(name="Coordinates", type="TEX_COORD", object=Stub(name="Guide", matrix_world=basis))
+        out = Stub(name="Object")
+        np.testing.assert_allclose(graph.evaluate(node, out, 0), [[-0.5, 0, 1], [-0.5, 0.5, 0]])
+        node.object.matrix_world = np.zeros((4, 4))
+        with self.assertRaisesRegex(ValueError, "Guide"):
+            graph.evaluate(node, out, 0)
+
     def test_rows_and_longitude_wrap(self):
         img = np.arange(24, dtype=np.float32).reshape(2, 4, 3)
         np.testing.assert_equal(orient(img, math.pi / 2, 1, None), img[::-1, [3, 0, 1, 2]])
