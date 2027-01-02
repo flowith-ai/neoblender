@@ -456,6 +456,39 @@ NB_INLINE bool scatter_surface(ProjectHit hit, const Surface &s, SurfacePoint &q
     return true;
 }
 
+// Zero-width standalone BSDFs and glass with matched indices have
+// probability mass, not a solid-angle density (huge/base.metal).
+// A sampled delta has no competing direct-light proposal.
+NB_INLINE bool project_delta(const Surface &s) {
+    return (s.glass && s.eta == 1.f) || ((s.glass || s.glossy) && s.rough == 0.f);
+}
+NB_INLINE bool delta_sample(const Surface &s, const SurfacePoint &q, float draw, float3 &wo, float3 &f,
+                            unsigned &label) {
+    f = s.base;
+    if (s.glass && s.eta == 1.f) {
+        wo = -q.wi;
+        label = L_TRANSMIT;
+        return true;
+    }
+    float3 n = ensure_valid_specular_reflection(q.ng, q.wi, s.n);
+    float mu = sat(dot(n, q.wi));
+    if (s.glass) {
+        float eta = q.back ? 1.f / s.eta : s.eta;
+        float2 fc = fresnel_dielectric(mu, eta);
+        if (s.refract && fc.y <= 0.f) return false;
+        // A Glass BSDF applies the same tint to both Fresnel branches.
+        // Sampling proportional to each term cancels it in throughput.
+        if (s.refract || draw >= fc.x) {
+            wo = safe_normalize(n * (mu / eta - fc.y) - q.wi / eta);
+            label = L_TRANSMIT;
+            return dot(q.ng, wo) < 0.f;
+        }
+    }
+    wo = n * (2.f * mu) - q.wi;
+    label = L_GLOSSY;
+    return dot(q.ng, wo) > 0.f;
+}
+
 // The same film layout is consumed by the shared compositor for each view
 // layer. Accumulate camera visibility before any transparent branch draw.
 NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film, float4 *guide, bool first) {
@@ -551,64 +584,79 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
         }
         if (s.weight <= 0.f || depth >= unsigned(cam[6][0]) + 1) break;
         tp *= s.weight;
-        NbMatG mat = {};
-        mat.p1[1] = s.eta;
-        mat.p1[2] = s.trans;
-        mat.p1[3] = s.coat;
-        mat.p2[0] = s.coat_rough;
-        Aov aux;
-        aov_clear(aux);
-        Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, 0.f, false, aux, s.metal, f3(0.f),
-                                   false, f3(1.f), s.coat_normal, s.spec_level);
-        // Glossy has a constant reflectance. Principled metallic has a
-        // view-dependent Fresnel term and a distinct multiscatter gain.
-        if (s.glossy) {
-            cl.metal_f0 = f3(1.f);
-            cl.wt[S_METAL] =
-                s.base * (s.multi ? energy_multiplier(s.rough * s.rough, sat(dot(q.wi, cl.n_spec)), s.base) : f3(1.f));
-        }
-        if (s.scatter.w > 0.f && !scatter_surface(hit, s, q, cl, tp, rng)) break;
-        for (unsigned light = 0; light < 2; light++) {
-            if (!(light ? info.emitters : info.lamps)) continue;
-            float4 u = next4(rng);
-            ProjectLight l = light ? draw_emitter(q.p, depth, u, window) : draw_lamp(q.p, depth, u);
-            if (is_zero(l.energy)) continue;
-            if (!(l.mask & 14u) || (s.translucent && !(l.mask & 8u))) continue;
-            float4 f = project_eval(cl, s, q.wi, l.dir);
-            if ((l.mask & 14u) != 14u) {
-                // Retain the full sampling PDF. Visibility affects radiance
-                // alone, so the competing light hit keeps the same weight.
-                if (s.beckmann || s.velvet || s.translucent) {
-                    unsigned bit = s.beckmann ? 4u : s.velvet ? 2u : 8u;
-                    if (!(l.mask & bit)) continue;
-                } else {
-                    float3 visible = f3(0.f);
-                    bool trans = dot(cl.ng, l.dir) < 0.f;
-#pragma unroll
-                    for (int i = 0; i < N_SLOTS; ++i) {
-                        unsigned bit = trans ? 8u : i == S_DIFF ? 2u : 4u;
-                        if ((l.mask & bit) && cl.sw[i] > 0.f) visible += xyz(eval_slot(cl, i, q.wi, l.dir, trans));
-                    }
-                    f = f4(visible, f.w);
-                }
-            }
-            if (is_zero(xyz(f))) continue;
-            float3 contribution = tp * xyz(f) * l.energy * (l.pdf > 0.f ? power_mis(l.pdf, f.w) : 1.f);
-            if (l.shadow) {
-                float3 org = shift_origin(q.p, q.ng, l.dir);
-                float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
-                contribution *= visibility(org, l.dir, limit, depth, window);
-            }
-            radiance += project_clamp(contribution, cam[8][depth ? 1 : 0]);
-        }
-        if (depth >= unsigned(cam[6][0])) break;
         float3 f, wo;
-        float pdf;
+        float pdf = 1.f;
         unsigned label;
-        if (!project_sample(cl, s, q.wi, next4(rng), wo, f, pdf, label)) break;
-        if (s.translucent) {
-            wo = -wo;
-            label = L_TRANSMIT;
+        bool delta = project_delta(s);
+        if (delta) {
+            if (depth >= unsigned(cam[6][0]) || !delta_sample(s, q, next1(rng), wo, f, label)) break;
+        } else {
+            NbMatG mat = {};
+            mat.p1[1] = s.eta;
+            mat.p1[2] = s.trans;
+            mat.p1[3] = s.coat;
+            mat.p2[0] = s.coat_rough;
+            Aov aux;
+            aov_clear(aux);
+            Closure cl = build_closure(mat, s.base, s.rough, s.n, q.ng, q.wi, q.back, 0.f, false, aux, s.metal, f3(0.f),
+                                       false, f3(1.f), s.coat_normal, s.spec_level);
+            // Glossy has a constant reflectance. Principled metallic has a
+            // view-dependent Fresnel term and a distinct multiscatter gain.
+            if (s.glossy) {
+                cl.metal_f0 = f3(1.f);
+                cl.wt[S_METAL] =
+                    s.base *
+                    (s.multi ? energy_multiplier(s.rough * s.rough, sat(dot(q.wi, cl.n_spec)), s.base) : f3(1.f));
+            }
+            if (s.glass) {
+                // Standalone glass uses the socket color for both reflection
+                // and transmission. Only Principled takes its square root.
+                cl.glass_tint = f3(1.f);
+                cl.wt[S_GLASS] =
+                    s.base * (s.multi ? glass_energy_multiplier(s.rough * s.rough, sat(dot(q.wi, cl.n_spec)),
+                                                                cl.glass_eta, f3(1.f))
+                                      : f3(1.f));
+            }
+            if (s.scatter.w > 0.f && !scatter_surface(hit, s, q, cl, tp, rng)) break;
+            for (unsigned light = 0; light < 2; light++) {
+                if (!(light ? info.emitters : info.lamps)) continue;
+                float4 u = next4(rng);
+                ProjectLight l = light ? draw_emitter(q.p, depth, u, window) : draw_lamp(q.p, depth, u);
+                if (is_zero(l.energy)) continue;
+                if (!(l.mask & 14u) || (s.translucent && !(l.mask & 8u))) continue;
+                float4 f = project_eval(cl, s, q.wi, l.dir);
+                if ((l.mask & 14u) != 14u) {
+                    // Retain the full sampling PDF. Visibility affects radiance
+                    // alone, so the competing light hit keeps the same weight.
+                    if (s.beckmann || s.velvet || s.translucent) {
+                        unsigned bit = s.beckmann ? 4u : s.velvet ? 2u : 8u;
+                        if (!(l.mask & bit)) continue;
+                    } else {
+                        float3 visible = f3(0.f);
+                        bool trans = dot(cl.ng, l.dir) < 0.f;
+#pragma unroll
+                        for (int i = 0; i < N_SLOTS; ++i) {
+                            unsigned bit = trans ? 8u : i == S_DIFF ? 2u : 4u;
+                            if ((l.mask & bit) && cl.sw[i] > 0.f) visible += xyz(eval_slot(cl, i, q.wi, l.dir, trans));
+                        }
+                        f = f4(visible, f.w);
+                    }
+                }
+                if (is_zero(xyz(f))) continue;
+                float3 contribution = tp * xyz(f) * l.energy * (l.pdf > 0.f ? power_mis(l.pdf, f.w) : 1.f);
+                if (l.shadow) {
+                    float3 org = shift_origin(q.p, q.ng, l.dir);
+                    float limit = l.distance - dot(org - q.p, l.dir) - fmaxf(.00001f, l.distance * 1.e-5f);
+                    contribution *= visibility(org, l.dir, limit, depth, window);
+                }
+                radiance += project_clamp(contribution, cam[8][depth ? 1 : 0]);
+            }
+            if (depth >= unsigned(cam[6][0])) break;
+            if (!project_sample(cl, s, q.wi, next4(rng), wo, f, pdf, label)) break;
+            if (s.translucent) {
+                wo = -wo;
+                label = L_TRANSMIT;
+            }
         }
         if (++counts[label] > unsigned(cam[6][label + 1])) break;
         tp *= f / pdf;
@@ -618,7 +666,7 @@ NB_INLINE float4 project_path(unsigned x, unsigned y, Sampler &rng, float4 *film
             if (next1(rng) >= survive) break;
             tp *= 1.f / survive;
         }
-        previous = pdf;
+        previous = delta ? 0.f : pdf;
         mask = label == L_DIFFUSE ? 2 : label == L_GLOSSY ? 4 : 8;
         ray = mask == 2 ? 36 : mask == 4 ? 40 : 64;
         d = wo;

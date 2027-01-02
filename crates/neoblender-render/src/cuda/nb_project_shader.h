@@ -466,7 +466,7 @@ struct Surface {
     float3 base, n, coat_normal, emission, pass;
     float spec_level;
     float rough, metal, eta, trans, coat, coat_rough, weight, holdout;
-    bool translucent, glossy, beckmann, multi, velvet;
+    bool translucent, glossy, beckmann, multi, velvet, glass, refract;
     float4 scatter;
 };
 
@@ -838,6 +838,8 @@ NB_COLD Surface project_surface(ProjectHit hit, const SurfacePoint &q, unsigned 
         float3 n = xyz(SOCKET(2));
         if (!is_zero(n) && dot(n, q.wi) > 0.f && dot(n, q.ng) > 0.f) s.n = safe_normalize(n);
         s.translucent = kind == 5;
+        s.glass = kind == 3 || kind == 4;
+        s.refract = kind == 4;
         float4 scatter = SOCKET(26), profile = SOCKET(27);
         if (kind <= 1 && !m.stride && profile.x == 1.f && profile.y == 0.f &&
             fminf(scatter.x, fminf(scatter.y, scatter.z)) >= 1.e-8f)
