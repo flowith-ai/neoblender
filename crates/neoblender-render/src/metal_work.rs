@@ -292,6 +292,21 @@ pub(crate) fn checked_rgb(pixels: Vec<[f32; 3]>) -> Result<Vec<[f32; 3]>, String
     Ok(pixels)
 }
 
+/// Retry a self-contained CLI layer once on a *typed* device reset. The
+/// caller must allocate new scratch, film, guides and motion state for each
+/// call. A successful last command alone does not validate other queues.
+pub fn project_layer<T>(mut render: impl FnMut(bool) -> Result<T, String>) -> Result<T, String> {
+    crate::recovery::run(true, "project layer rendering", false, |attempt| {
+        let result = render(attempt.retrying);
+        // No renderer workers or buffers are held across attempts. Retire
+        // late completion notifications before accepting even a successful film.
+        drain();
+        let layer = result?;
+        attempt.check()?;
+        Ok(layer)
+    })
+}
+
 /// Wait between serial daemon requests before restoring the environment.
 pub fn drain() {
     WORK.wait(false);
@@ -306,6 +321,53 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_reset_discards_all_planes_and_starts_a_fresh_exposure() {
+        let mut tries = 0;
+        let film = project_layer(|retry| {
+            tries += 1;
+            assert_eq!(retry, tries == 2);
+            let mut layer = [[0u32; 6]; 9];
+            for sample in 1..=5 {
+                for (pixel, channels) in layer.iter_mut().enumerate() {
+                    for (pass, value) in channels.iter_mut().enumerate() {
+                        *value += (pixel + pass + sample) as u32;
+                    }
+                }
+                if !retry && sample == 3 {
+                    // Even a successful return with a half-written film must
+                    // be rejected when the completion handler observed reset.
+                    simulate(Outcome::Reset);
+                    return Ok(layer);
+                }
+            }
+            Ok(layer)
+        })
+        .unwrap();
+        assert_eq!(tries, 2);
+        for (i, pixel) in film.iter().enumerate() {
+            for (p, &value) in pixel.iter().enumerate() {
+                assert_eq!(value, (5 * (i + p) + 15) as u32);
+            }
+        }
+        let mut failed = 0;
+        assert!(project_layer::<()>(|_| {
+            failed += 1;
+            simulate(Outcome::Reset);
+            Err("partial write".into())
+        })
+        .is_err());
+        assert_eq!(failed, 2);
+        assert_eq!(
+            project_layer::<()>(|retry| {
+                assert!(!retry);
+                Err("Caused GPU Hang Error".into())
+            })
+            .unwrap_err(),
+            "Caused GPU Hang Error"
+        );
+    }
 
     #[test]
     fn reset_replays_once_and_ignores_unrelated_failures() {
