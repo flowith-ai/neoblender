@@ -191,10 +191,8 @@ def configure(req):
     request_rest_positions(bpy.data.objects)
     from shutter import apply
 
-    import tiled_images
     from displacement_field import prepare as displacement_fields
 
-    tiled_images.prepare(bpy)
 
     global fixed, prepared_fields
     prepared_fields = displacement_fields(scene, layer.material_override)

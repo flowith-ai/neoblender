@@ -55,11 +55,7 @@ def inputs(bpy):
             paths.add(bpy.path.abspath(image.filepath, library=image.library))
         elif image.source == "TILED":
             template = bpy.path.abspath(image.filepath, library=image.library)
-            tiles = tile_paths(template, image)
-            paths.update(tiles)
-            # The reader loads individual tile image IDs. Blender may
-            # collapse '..' in their file names when resolving a library.
-            paths.update(os.path.normpath(path) for path in tiles)
+            paths.update(tile_paths(template, image))
             templates.add(os.path.realpath(template))
     for path in bpy.utils.blend_paths(absolute=True, packed=False):
         if ("<UDIM>" in path or "<UVTILE>" in path) and os.path.realpath(path) in templates:
