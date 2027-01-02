@@ -322,19 +322,18 @@ fn check_movie_filter_size(
     let neoblender_render::VideoMode::PathTrace { samples, denoise } = mode else {
         return Ok(());
     };
-    // Keep in sync with render::pathtracer::NN_MAX_PIXELS. The bound is
-    // area, so e.g. a 3840x1200 panorama still fits in a single pass.
-    const NN_MAX_PIXELS: u64 = 2160 * 2160;
+    use neoblender_render::pathtracer::{separate_metal_movie_filter, NN_MAX_PIXELS};
     let pixels = u64::from(width) * u64::from(height);
     let shot = denoise && !clip.gif && options.temporal_stability && env("ANIM_SHOT").is_some_and(|s| s != "0");
     let transport = env("ANIM_TRANSPORT").is_some();
-    let oversized = denoise && width >= 4 && height >= 4 && pixels > NN_MAX_PIXELS;
+    let oversized = denoise && width >= 4 && height >= 4 && pixels > NN_MAX_PIXELS as u64;
     if !(shot || transport || oversized) || !metal() {
         return Ok(());
     }
     // These conditions mirror video::render_clip, including routes that
     // bypass the resident filter or cannot be combined with one another.
-    let filter = env("DENOISER").unwrap_or_default().to_ascii_lowercase();
+    let requested = env("DENOISER");
+    let filter = requested.as_deref().unwrap_or_default().to_ascii_lowercase();
     let disabled = matches!(filter.as_str(), "none" | "off" | "0");
     let video = env("VIDEO_DENOISE");
     let stills = options.shutter <= 1e-4 && (video.as_deref() == Some("still") || clip.has_visibility);
@@ -361,9 +360,9 @@ fn check_movie_filter_size(
         }
         return Ok(());
     }
-    // Match denoise_disabled_by_env and explicit_video_filter. The resident
-    // animation network is used at every spp unless a separate filter is requested.
-    if disabled || matches!(filter.as_str(), "oidn" | "quality" | "atrous" | "a-trous" | "guided") {
+    // No override differs from an explicit NN. Leave the memory-dependent
+    // choice of resident or separate OIDN to the renderer.
+    if disabled || separate_metal_movie_filter(pixels, requested.as_deref()) {
         return Ok(());
     }
     if temporal {
@@ -449,6 +448,34 @@ pub(crate) fn evaluate(session: &mut EditorSession, args: &Value, reset_default:
         diff,
         expectation,
     })
+}
+
+#[test]
+fn explicit_gpu_uhd_accepts_the_default_movie_filter_even_without_residency() {
+    use neoblender_render::{VideoMode, VideoOptions};
+
+    for (samples, switch) in [(64, None), (64, Some("0")), (8, None)] {
+        check_movie_filter_size(
+            (3840, 2160),
+            VideoMode::PathTrace { samples, denoise: true },
+            VideoOptions::default(),
+            MovieClip {
+                range: &(0u32..=2).into(),
+                has_visibility: false,
+                gif: false,
+            },
+            || true,
+            |key| {
+                if key == "METAL_VIDEO_OIDN" {
+                    switch.map(str::to_owned)
+                } else {
+                    None
+                }
+            },
+            || panic!("unexpected shot planning"),
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -538,8 +565,12 @@ fn movie_filter_size_follows_the_selected_video_path() {
     check(opts, true, 4, &[]).unwrap();
     check(opts, false, 4, &still).unwrap();
     check(opts, false, 8, &temporal).unwrap();
-    assert!(check(blur, true, 4, &still).is_err());
-    assert!(check(opts, false, 7, &temporal).is_err());
+    // When a route is ineligible, the default can still filter UHD.
+    // An explicit NN in the same situation must be rejected.
+    check(blur, true, 4, &still).unwrap();
+    check(opts, false, 7, &temporal).unwrap();
+    assert!(check(blur, true, 4, &[still[0], ("DENOISER", "nn")]).is_err());
+    assert!(check(opts, false, 7, &[temporal[0], ("DENOISER", "nn")]).is_err());
     assert!(check(opts, false, 8, &[temporal[0], ("DENOISER", "metal")]).is_err());
     for route in ["still", "temporal"] {
         let conflict = [("ANIM_SHOT", "1"), ("VIDEO_DENOISE", route)];

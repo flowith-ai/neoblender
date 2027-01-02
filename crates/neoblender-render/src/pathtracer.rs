@@ -503,7 +503,7 @@ const GPU_DENOISE_MAX_SPP: u32 = 16;
 const NN_MAX_SPP: u32 = 64;
 /// Largest image the Metal UNet takes in one pass (OIDN's default maximum tile, 2160 x 2160); larger ones
 /// default to OIDN, which tiles them.
-pub(crate) const NN_MAX_PIXELS: usize = 2160 * 2160;
+pub const NN_MAX_PIXELS: usize = 2160 * 2160;
 
 /// Denoiser choice: `NB_DENOISER=metal-nn|oidn|atrous|guided`. Default: the Metal UNet for GPU renders at preview
 /// sample counts (same network and output as OIDN "fast", ~3 ms instead of ~75 ms on the CPU), OIDN
@@ -527,7 +527,6 @@ pub(crate) fn denoise_disabled_by_env() -> bool {
     )
 }
 
-#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn explicit_video_filter(name: Option<&str>) -> bool {
     matches!(
         name.unwrap_or_default().to_ascii_lowercase().as_str(),
@@ -8019,13 +8018,19 @@ pub(crate) fn resident_movie(samples: u32, pixels: usize, switch: Option<&str>, 
         && ready()
 }
 
+/// Filter policy shared by GPU movie preflight and the Metal renderer.
+/// With no override an oversized movie can use a separate filter even if
+/// the resident OIDN plan is unavailable. A forced NN must still fit.
+pub fn separate_metal_movie_filter(pixels: u64, name: Option<&str>) -> bool {
+    explicit_video_filter(name) || (name.is_none() && pixels > NN_MAX_PIXELS as u64)
+}
+
 // If the resident pass was declined, keep tracing on the GPU. An
 // oversized film cannot enter the fused animation NN. Read back its
 // HDR and guides and use the existing size-aware output policy instead.
 #[cfg(any(test, target_os = "macos"))]
 fn separate_movie_filter(output: Output, denoise: bool, pixels: usize, name: Option<&str>) -> bool {
-    output == Output::MetalOidnMovie
-        || (denoise && (explicit_video_filter(name) || (name.is_none() && pixels > NN_MAX_PIXELS)))
+    output == Output::MetalOidnMovie || (denoise && separate_metal_movie_filter(pixels as u64, name))
 }
 
 #[test]
