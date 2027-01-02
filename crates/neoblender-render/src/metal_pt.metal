@@ -207,6 +207,10 @@ inline float2 film_size(constant Params &P) {
 }
 
 struct AliasEntry { float prob; uint alias; };
+// Params.env_solid high bits are set only for the standalone still path.
+constant uint STILL_ORDERED = 8u;
+constant uint STILL_RECEIVER = 16u;
+constant uint STILL_QUALITY = 32u;
 struct TriG { float4 gn; half4 n0, n1, n2; uint mat, obj; };
 struct TriV { float4 v0, e1, e2; };
 // base = (rgb, roughness); p1 = (metallic, ior, transmission, coat); p2 = (coat_rough, transparency, bump_strength, bump_distance)
@@ -579,6 +583,20 @@ inline float4 next4(thread Sampler &s, constant uint *T) {
         o[d] = to_unit(nus(sv, dseed));
     }
     return o;
+}
+// Use another scrambled two-dimensional projection for the aperture.
+// The path sampler still advances by one group for the entire camera.
+inline float4 camera_draw(thread Sampler &s, constant uint *T, constant Params &P) {
+    float4 uv = next4(s, T);
+    if ((P.env_solid & STILL_QUALITY) && P.aperture > 0.f) {
+        // Stratify all four camera dimensions together, but decorrelate
+        // the lens scramble from the pixel-filter scramble.
+        uint idx = nus(s.sample_index, hash_u32(hash_combine(s.pixel_seed, 0u)));
+        uint key = hash_u32(s.pixel_seed ^ 0xbb67ae85u);
+        uv.z = to_unit(nus(sobol(T, idx, 2u), hash_u32(hash_combine(key, 1u))));
+        uv.w = to_unit(nus(sobol(T, idx, 3u), hash_u32(hash_combine(key, 2u))));
+    }
+    return uv;
 }
 inline float next1(thread Sampler &s) {
     uint seed = hash_u32(hash_combine(s.pixel_seed ^ 0xa511e9b3u, s.group));
@@ -2328,32 +2346,34 @@ inline float env_pdf(thread const Ctx &c, float3 d) {
     uint j = min(uint((1.0f - uv.y) * float(c.P->env_h)), c.P->env_h - 1);
     return env_pdf_texel(c, i, j);
 }
-inline bool env_sample(thread const Ctx &c, float u1, float u2, float coin, thread float3 &d, thread float3 &le, thread float &pdf) {
-    if (env_black(c)) return false;
-    if (SOLID_LIGHTS || (c.P->env_solid & 1u) != 0u) {
-        float z = 1.0f - 2.0f * u1;
-        float r = sqrt(max(1.0f - z * z, 0.0f));
-        float phi = TAU_F * u2;
-        d = float3(r * cos(phi), r * sin(phi), z);
-        le = env_eval(c, d);
-        pdf = 1.0f / (4.0f * PI_F);
-        return true;
+// Endpoints in the ordered table are high/low pairs. Subtract the
+// high part first so the low part survives near a bin boundary.
+inline float endpoint_delta(AliasEntry e, float u) {
+    return (u - e.prob) - as_type<float>(e.alias);
+}
+inline uint env_inverse(device const AliasEntry *cdf, device const AliasEntry *guide,
+                        uint bins, float u, thread float &fraction) {
+    uint bucket = min(uint(u * float(bins)), bins - 1u);
+    // The rounded product can move a sample across an integer boundary.
+    if (bucket && fma(u, float(bins), -float(bucket)) < 0.f) --bucket;
+    AliasEntry span = guide[bucket];
+    uint lo = as_type<uint>(span.prob), hi = span.alias;
+    while (lo + 1u < hi) {
+        uint mid = (hi + lo) >> 1;
+        if (endpoint_delta(cdf[mid-1u], u) >= 0.f) lo = mid;
+        else hi = mid;
     }
+    float a = lo ? endpoint_delta(cdf[lo-1u], u) : u;
+    float b = -endpoint_delta(cdf[lo], u);
+    fraction = saturate(a / max(a + b, 1.e-30f));
+    return lo;
+}
+
+inline bool env_texel(thread const Ctx &c, uint i, uint j, float fx, float u2,
+                      thread float3 &d, thread float3 &le, thread float &pdf) {
     uint w = c.P->env_w, h = c.P->env_h;
-    // A single 24-bit draw cannot address every 8K texel, let alone
-    // supply an alias decision too. Pick the axes independently, keeping
-    // the sub-texel fractions for jitter and a separate draw for the coin.
-    float sx = u1 * float(w), sy = u2 * float(h);
-    uint col = min(uint(sx), w - 1u), row_index = min(uint(sy), h - 1u);
-    uint idx = row_index * w + col;
-    AliasEntry e = c.env_alias[idx];
-    uint k = coin < e.prob ? idx : e.alias;
-    float fx = sx - float(col);
-    u2 = sy - float(row_index);
     // Invert the Mapping rotation for source-to-world sampling.
     fx += c.P->env_solid_color.w * float(w);
-    uint j = k / w;
-    uint i = k - j * w;
     // Linearly sample z using sin²(theta/2) from the nearer pole, as in EnvMap::sample.
     bool south = j >= h - j;
     uint row = south ? h - 1u - j : j;
@@ -2368,6 +2388,42 @@ inline bool env_sample(thread const Ctx &c, float u1, float u2, float coin, thre
     pdf = env_pdf(c, d);
     le = env_eval(c, d);
     return true;
+}
+
+inline bool env_sample(thread const Ctx &c, float u1, float u2, float coin, thread float3 &d, thread float3 &le, thread float &pdf) {
+    if (env_black(c)) return false;
+    if (SOLID_LIGHTS || (c.P->env_solid & 1u) != 0u) {
+        float z = 1.0f - 2.0f * u1;
+        float r = sqrt(max(1.0f - z * z, 0.0f));
+        float phi = TAU_F * u2;
+        d = float3(r * cos(phi), r * sin(phi), z);
+        le = env_eval(c, d);
+        pdf = 1.0f / (4.0f * PI_F);
+        return true;
+    }
+    if (c.P->env_solid & STILL_ORDERED) {
+        uint cols = c.P->env_w, rows = c.P->env_h;
+        device const AliasEntry *cdf = c.env_alias;
+        device const AliasEntry *guide = cdf + rows + cols*rows;
+        uint nx = (cols + 3u) / 4u, ny = (rows + 3u) / 4u;
+        float fx, fy;
+        uint j = env_inverse(cdf, guide, ny, u1, fy);
+        uint i = env_inverse(cdf + rows + j*cols, guide + ny + j*nx, nx, u2, fx);
+        return env_texel(c, i, j, fx, fy, d, le, pdf);
+    }
+    uint w = c.P->env_w, h = c.P->env_h;
+    // A single 24-bit draw cannot address every 8K texel, let alone
+    // supply an alias decision too. Pick the axes independently, keeping
+    // the sub-texel fractions for jitter and a separate draw for the coin.
+    float sx = u1 * float(w), sy = u2 * float(h);
+    uint col = min(uint(sx), w - 1u), row_index = min(uint(sy), h - 1u);
+    uint idx = row_index * w + col;
+    AliasEntry e = c.env_alias[idx];
+    uint k = coin < e.prob ? idx : e.alias;
+    float fx = sx - float(col);
+    u2 = sy - float(row_index);
+    // Invert the Mapping rotation in env_texel for both samplers.
+    return env_texel(c, k % w, k / w, fx, u2, d, le, pdf);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2661,8 +2717,27 @@ inline float group_mass(thread const Ctx &c, thread int &index) {
 }
 // Estimate the visible hemisphere of an extended emitter. Keep a positive
 // residual for grazing reflection, transmission and partially visible areas.
+// Octahedral projection with a separate hemisphere bit. A unit normal
+// cannot map to code zero, reserved for transmissive surfaces.
+inline uint receiver_code(float3 n) {
+    float k = 15.5f / max(1.e-20f, dot(abs(n),float3(1.f)));
+    uint2 q = uint2(rint(n.xy*k + 15.5f));
+    return q.x | (q.y << 5) | (n.z < 0.f ? 1024u : 0u);
+}
+inline float3 receiver_normal(uint code) {
+    if (!code) return float3(0);
+    float2 xy = float2(code & 31u, (code >> 5) & 31u) - 15.5f;
+    float z = max(0.f, 15.5f - abs(xy.x) - abs(xy.y));
+    return safe_normalize(float3(xy, (code & 1024u) ? -z : z));
+}
 inline float projected_weight(thread const Ctx &c,float3 p,uint i,float3 normal) {
     float g=light_local_weight(c,p,i);
+    if (c.P->env_solid & STILL_RECEIVER) {
+        if (i >= c.P->n_lights || c.lights[i].kind != 0u || is_zero(normal)) return g;
+        float3 to = c.lights[i].a.xyz - p;
+        float cosine = dot(to,normal) * rsqrt(dot(to,to) + 1.e-12f);
+        return g * (.03f + .97f * max(cosine, 0.f));
+    }
     if (!(FC_PATH_FEATURES & 1u) || !c.P->limits.w || c.P->fast_gi.z!=-1.f || is_zero(normal)) return g;
     if (i>=c.P->n_lights || c.lights[i].kind==2u) return .35f*g;
     float3 to=c.lights[i].a.xyz-p;
@@ -3128,6 +3203,9 @@ inline bool sample_light(thread const Ctx &c, float3 p, float4 u, thread LightSa
     if (!FC_GRID || mode==0u) {
         if (FC_RECT_PROJECTED && primary && guide.rough>=0.3f && guide.metal<0.35f)
             return projected_emitter(c,p,normal,u,out);
+        // Feed the ordered map the first Sobol pair. The independently
+        // scrambled third coordinate selects the emitter.
+        if (c.P->env_solid & STILL_ORDERED) u = u.zxyw;
         if (!select_light(c,p,u.x,idx,psel,normal)) return false;
         return sample_emitter(c,p,u,idx,psel,out);
     }
@@ -5827,6 +5905,8 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
 
         bool direct_only=FC_HAS_RASTER && (uint(P.raster_lighting.w)&2u) && rough>0.075f && m.p1.z<=WEIGHT_CUTOFF;
         bool delta = delta_glass(P, cl);
+        float3 receiver = (P.env_solid & STILL_RECEIVER)
+            ? receiver_normal(m.p1.z <= WEIGHT_CUTOFF ? receiver_code(n) : 0u) : n;
         float4 u_light = next4(s, c.sobol);
         float4 u_bsdf = next4(s, c.sobol);
 
@@ -5847,7 +5927,7 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
             if (delta) break;
             bool dedicated = split_sun && k == 1u;
             bool valid = dedicated ? sample_emitter(c,p,u_light,sun-1u,1.f,ls)
-                                   : sample_light(c,p,draw,ls,n,s,st.camera_ray,GuideLobe{wi,rough,metal});
+                                   : sample_light(c,p,draw,ls,receiver,s,st.camera_ray,GuideLobe{wi,rough,metal});
             if (valid && (dedicated || !split_sun || ls.emitter+1u != sun) && lamp_visible_at(c,ls.emitter,st.bounce)) {
                 if (ls.pdf > 0.0f && !is_zero(ls.le)) {
                     bool background=P.fast_gi.z>=10.f && int(ls.emitter)==P.env_entry;
@@ -5880,7 +5960,7 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
 #ifdef NB_PATH_LOG
                                 uint light_id=0u;float select_pdf=0.f;
                                 if (dedicated) { light_id=sun-1u; select_pdf=1.f; }
-                                else select_light(c,p,draw.x,light_id,select_pdf,n);
+                                else select_light(c,p,draw.x,light_id,select_pdf,receiver);
                                 PATH_ROW(9,float4(float(light_id+1u),select_pdf,ls.pdf,fe.w));
                                 PATH_ROW(10,float4(fe.xyz,vis));
                                 PATH_ROW(11,float4(ls.le,w));
@@ -5907,7 +5987,7 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
         if (sun && lamp_visible_at(c,sun-1u,st.bounce)) {
             LightG l = c.lights[sun-1u];
             if (dot(wo,l.a.xyz) >= l.a.w) {
-                float q = (split_sun ? 1.f : light_sel_pdf(c,p,sun-1u,n)) * l.d.x;
+                float q = (split_sun ? 1.f : light_sel_pdf(c,p,sun-1u,receiver)) * l.d.x;
                 float w = label == L_STRAIGHT ? 1.f : still_mis(P,pdf,q,false);
                 float3 so = offset_ray(p,dot(ng,wo)>=0.f ? ng : -ng);
                 if (fiber) so = m.color2.z > 0.f ? p : fiber_origin(center,tangent,radius,wo);
@@ -5931,7 +6011,7 @@ inline bool path_step(thread const Accels &accel, thread const Ctx &c, thread Pa
         else { st.n_trans += 1; if (st.n_trans > (P.limits.w ? P.limits.z : P.transport.transmission)) st.terminate_next = true; }
         // Null surfaces do not change this normal. Reverse emitter PDFs
         // use the same orientation as the forward next-event proposal.
-        st.mis_n=n;
+        st.mis_n=receiver;
         st.mis_pdf = (delta || label == L_STRAIGHT || label == L_REFRACT || label == L_MIRROR) ? 0.f : pdf;
         st.mis_distance = 0.0f;
         if (!delta && label != L_STRAIGHT && label != L_REFRACT && label != L_MIRROR) st.min_ray_pdf = min(st.min_ray_pdf, pdf);
@@ -6576,7 +6656,7 @@ kernel void render_refine(primitive_acceleration_structure accel [[buffer(0)]],
     float3 eye = P.eye.xyz, fwd = P.fwd.xyz, right = P.right.xyz, up = P.up.xyz;
     uint si = P.sample_start + k + (P.guide_mode >> 16);
     Sampler s = sampler_new(px, py, P.seed, si);
-    float4 uc = next4(s, sobol_t);
+    float4 uc = camera_draw(s, sobol_t, P);
     float fx = float(px) + 0.5f + filter_offset(ftab, P, uc.x) * (P.limits.w ? P.controls.w : 1.f);
     float fy = float(py) + 0.5f + filter_offset(ftab, P, uc.y) * (P.limits.w ? P.controls.w : 1.f);
     float sx = (2.0f * fx / W - 1.0f) * P.half_w + P.right.w;
@@ -6751,7 +6831,7 @@ kernel void render(primitive_acceleration_structure accel [[buffer(0)]],
             if ((P.guide_mode & 0x100u) && si < uint(acc_a[idx].w)) continue;
             Sampler s = sampler_new(px, py, P.seed, si);
             if(P.limits.w && (P.guide_mode&4u)) s.pixel_seed=hash_u32(hash_combine(s.pixel_seed,si));
-            float4 uc = next4(s, sobol_t);
+            float4 uc = camera_draw(s, sobol_t, P);
             float fx = float(px) + 0.5f + filter_offset(ftab, P, uc.x) * (P.limits.w ? P.controls.w : 1.f);
             float fy = float(py) + 0.5f + filter_offset(ftab, P, uc.y) * (P.limits.w ? P.controls.w : 1.f);
             float4 optics = float4(P.half_w, P.half_h, P.aperture, P.focus);
@@ -6998,7 +7078,7 @@ kernel void wf_raygen(constant Params &P [[buffer(0)]],
             uint2 film = film_px(P, coord);
             uint px = film.x, py = film.y;
             Sampler s = sampler_new(px, py, P.seed, si);
-            float4 uc = next4(s, sobol_t);
+            float4 uc = camera_draw(s, sobol_t, P);
             // Edge-only queue. The tail of the reconstruction filter can cover
             // a tiny fraction of a very bright emitter or glossy rim. Sample
             // that tail more frequently and undo the change of variables in
@@ -9018,7 +9098,9 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
         WfState ws = states[pid];
 
         uint pixel_idx = ws.meta.x;
-        uint sample_index = ws.meta.y;
+        bool local_panels = (P.env_solid & STILL_RECEIVER) != 0u;
+        uint sample_index = local_panels ? ws.meta.y & 0x1fffffu : ws.meta.y;
+        uint receiver = local_panels ? ws.meta.y >> 21 : 0u;
         uint z = ws.meta.z;
         uint wbits = ws.meta.w;
 
@@ -9169,7 +9251,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                         float pdf_sa = rect_sample(mis_o, l.a.xyz, l.b.xyz, l.a.w, l.c.xyz, l.b.w, false, 0.0f, 0.0f, dummy);
                         hit = AnalyticHit{t, rect_radiance(l, t), pdf_sa};
                     } else continue;
-                    float lp = hit.pdf * light_sel_pdf(c, (o - d * mis_distance), li);
+                    float lp = hit.pdf * light_sel_pdf(c, (o - d * mis_distance), li, receiver_normal(receiver));
                     float w = mis_pdf > 0.0f ? power_heuristic(mis_pdf, lp) : 1.0f;
                     float3 clt = tp * hit.le * w;
                     if (!sharp_caustics(P) && FC_HAS_VOLUME && local_fog(P) && bounce > 1u &&
@@ -9274,7 +9356,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                 float w = 1.0f;
                 if (mis_pdf < 0.f && P.env_entry >= 0) w = 0.f;
                 if (!camera_ray && mis_pdf > 0.0f && P.env_entry >= 0) {
-                    w = power_heuristic(mis_pdf, env_pdf(c, d) * light_sel_pdf(c, o - d * mis_distance, uint(P.env_entry)));
+                    w = power_heuristic(mis_pdf, env_pdf(c, d) * light_sel_pdf(c, o - d * mis_distance, uint(P.env_entry), receiver_normal(receiver)));
                 }
                 add_clamped(P, L_add, tp * le * w, int(bounce) - 1);
                 if (aov_open) {
@@ -9415,7 +9497,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
                         float pm = ml.pm;
                         float cos_l = max(fabs(dot(gn, d)), 1e-6f);
                         float dist = wh.x + mis_distance;
-                        float lp = light_sel_pdf(c, o - d * mis_distance, uint(P.mesh_entry)) * pm / ml.area * dist * dist / cos_l;
+                        float lp = light_sel_pdf(c, o - d * mis_distance, uint(P.mesh_entry), receiver_normal(receiver)) * pm / ml.area * dist * dist / cos_l;
                         w = mis_pdf < 0.f ? 0.f : power_heuristic(mis_pdf, lp);
                     }
                 }
@@ -9455,9 +9537,11 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
             const bool overlay = FC_SOURCE_QUERY && P.precise_hit && tri.gn.w < 0.f &&
                                  htri < SURFACE_TRI_MASK;
             LightSample ls;
+            receiver = local_panels && m.p1.z <= WEIGHT_CUTOFF ? receiver_code(n) : 0u;
+            float3 proposal_n = local_panels ? receiver_normal(receiver) : n;
             bool separate = projecting && camera_ray && flight_history[P.width*P.height + htri].x > 0.f;
             if (!single && !delta && !separate &&
-                sample_light(c, p, u_light, ls, n, s,camera_ray,GuideLobe{wi,rough,m.p1.x}) &&
+                sample_light(c, p, u_light, ls, proposal_n, s,camera_ray,GuideLobe{wi,rough,m.p1.x}) &&
                 !reflect_all && !(projected_parent && ls.emitter == lamp) && !(mapped && bounce-start<cap && m.p1.z>0.f && isfinite(ls.dist))) {
                 if (ls.pdf > 0.0f && !is_zero(ls.le)) {
                     float4 fe = eval_closure(cl, wi, ls.dir, 0xffffffffu, nullptr, ls.hidden);
@@ -9593,7 +9677,7 @@ kernel void wf_shade(constant Params &P [[buffer(0)]],
             uint nw = (n_diff & 0x3fu) | ((n_gloss & 0x3fu) << 6) | ((n_trans & 0x3fu) << 12) | ((n_transp & 0x3fu) << 18)
                     | (diffuse_ray ? WF_DIFFUSE_BIT : 0u) | (camera_ray ? (1u << 24) : 0u) | (terminate_next ? (1u << 25) : 0u) | (aov_open ? (1u << 26) : 0u)
                     | ((rtype & 15u) << 27);
-            states[pid].meta = uint4(pixel_idx, sample_index, nz, nw);
+            states[pid].meta = uint4(pixel_idx, sample_index | (receiver << 21), nz, nw);
         }
     }
 

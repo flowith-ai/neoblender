@@ -2,6 +2,25 @@
 
 [English](metal-stills.md) · [项目首页](../README.zh-CN.md)
 
+## 在 Mac 上渲染静帧
+
+```sh
+neoblender eval examples/03_robot_arm_ik.nb -W 1920 -H 1080 -s 64 --pathtrace arm.png --json
+neoblender eval examples/03_robot_arm_ik.nb -W 1920 -H 1080 -s 64 --pathtrace arm.png --region 590,320,534,277
+```
+
+命令行、Studio 原生 `/render` 和 MCP 的 `nb_render` 都通过 `pathtrace` 使用这条路径。自动选设备时留空种子。需要固定种子时同时指定 `--device gpu`，或在请求中写 `device: "gpu"`。只指定种子会选 CPU。命令行的 JSON 结果中，`device` 为 `metal` 且 `denoiser` 为 `oidn-symmetric-metal` 表示已完成两遍降噪。
+
+默认条件为支持光线追踪的 Metal 设备、支持输入缩放的 Metal OIDN、开启降噪、至少 12 采样、整帧 262,144 至 8,847,360 像素。环境光有序采样，矩形灯按受光点选取，镜头使用独立的采样维度。普通表面采用方向相关的着色方式，涉及透明度时保留场景原有的着色方式。两遍降噪使用相反的图像方向和不同的输入缩放，在线性 HDR 空间取平均。最后利用颜色方差、法线和反照率保护边缘，抑制平整区域的残余噪声。
+
+支持 UHD 和 DCI 4K。超过 2,097,152 像素时，每个 OIDN 滤镜的工作内存目标为 384 MB。整进程还会用到场景、成片和其他缓冲区。渲染前会检查 Metal 建议工作集和系统内存压力，只保留一套按整帧测光的滤镜，反向输入分块上传。实际内存仍取决于场景复杂度和其他应用。
+
+局部重渲沿用原片的设备、采样、相机、显示变换和曝光。只追踪所选区域和周围留边。原片有渲染记录时，复用整帧测光值，以原尺寸运行 OIDN，让卷积分块对齐。框外像素保持不变。切换降噪设置后，先重渲整帧。
+
+在启动命令行、Studio 或 MCP 进程前设 `NB_METAL_QUALITY=0` 可恢复旧路径。尺寸、采样数、可用内存或 OIDN 不满足条件时自动沿用原路径。手动指定降噪器、可选渲染核心、参考模式、CPU、网页、光栅预览、LightMix 和动画的策略不变。
+
+## 早期画质测量
+
 下表只列渲染完整且通过预设画质门槛的场景。[完整结果和未通过项见 #72](https://github.com/flowith-ai/neoblender/pull/72)。测试版本为 `4bc4a94f`，平台为 Apple M6。每组用相同的种子、相机和采样上限，开启自适应采样与降噪，用独立的高采样 Cycles 参考图计算误差。
 
 | 场景 | 分辨率 | 采样上限 | 种子数 | 噪声比 | NRMSE 比 | 最大能量偏差 | 最大单通道偏差 |

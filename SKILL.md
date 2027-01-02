@@ -65,6 +65,13 @@ neoblender eval out/shot.nb --pathtrace out/final.png --quality final -W 1920 -H
    emissive, ...) to a non-negative multiplier or [r, g, b]. Use `device: "cpu"` for the CPU.
    The same session can change gains, `look` and `exposure` on a captured frame. Up to eight active
    groups plus world and emissive fit. Combine lights with `aliases` (light ID to group name).
+   On a Mac, use the ordinary `--pathtrace` command or `nb_render` with `mode: "pathtrace"`.
+   Denoised Metal stills at 12 or more samples and 262,144–8,847,360 pixels (including UHD)
+   automatically use the improved sampler and two OIDN passes when supported. Leave the seed
+   unset for automatic device selection. For a fixed seed request `--device gpu` explicitly.
+   Keep the full frame's settings for region edits. To restore the older path, set
+   `NB_METAL_QUALITY=0` before starting the CLI or worker and render a new full frame.
+   See [Metal stills](docs/metal-stills.md) for fallback conditions.
    For a cutout PNG use `--pathtrace out.png --device cpu --transparent`. Remove any visible
    floor. The world still appears in glass and reflections. Keep the same flag on region edits.
    Skip LightMix, volumes, haze and bloom for this shot.
