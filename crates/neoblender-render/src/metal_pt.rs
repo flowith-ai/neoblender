@@ -3544,6 +3544,22 @@ fn gpu() -> Result<&'static Gpu, String> {
 // earned the same grant. Budget::wave and pressure still cap each strip.
 const QUALITY_QUEUE_PATHS: usize = 1 << 20;
 
+// Opt in only on the regular still route. Alpha traversal still starts at
+// the *smaller* wave grant. The scheduler, not the allocation, sets the
+// path count of each command. Check memory again after scene upload.
+fn alpha_queue_enabled(value: Option<&str>, fits: impl FnOnce() -> bool) -> bool {
+    value == Some("1") && fits()
+}
+
+#[test]
+fn alpha_queue_requires_explicit_opt_in_and_headroom() {
+    for v in [None, Some("0"), Some(""), Some("true")] {
+        assert!(!alpha_queue_enabled(v, || panic!("unexpected device check")));
+    }
+    assert!(!alpha_queue_enabled(Some("1"), || false));
+    assert!(alpha_queue_enabled(Some("1"), || true));
+}
+
 #[test]
 fn still_queue_allows_the_opaque_grant_without_bypassing_transmission_ramp() {
     use crate::metal_budget::Budget;
@@ -7644,12 +7660,22 @@ fn render_attempt(
             neoblender_ir::envvar::var("WF_TILE_PATHS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(if need_paths <= 393_216 {
-                    0
-                } else if quality && !track_emitters && !has_transparent && !progress.backed_off {
-                    QUALITY_QUEUE_PATHS
-                } else {
-                    crate::metal_still::TRACE_PATHS
+                .unwrap_or_else(|| {
+                    if need_paths <= 393_216 {
+                        0
+                    } else if quality
+                        && !track_emitters
+                        && !progress.backed_off
+                        && (!has_transparent
+                            || alpha_queue_enabled(
+                                neoblender_ir::envvar::var("METAL_ALPHA_QUEUE").ok().as_deref(),
+                                || still_memory_available(film_npx),
+                            ))
+                    {
+                        QUALITY_QUEUE_PATHS
+                    } else {
+                        crate::metal_still::TRACE_PATHS
+                    }
                 })
         } else {
             0
