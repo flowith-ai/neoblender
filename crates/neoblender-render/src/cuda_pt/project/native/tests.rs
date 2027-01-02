@@ -66,3 +66,70 @@ fn instance_index_and_world_area_are_per_placement() {
     a[0] = 1.;
     assert_eq!(area(&a, &tri), 1.5);
 }
+
+// Exercise the packed layout without a GPU launch. In particular, skip
+// payloads and propagate liveness through a shared weight two steps back.
+
+#[test]
+fn shadow_and_light_dependencies_are_distinct_and_transitive() {
+    let mut rows = vec![[0.; 4]; 12];
+    rows[11] = [6., 2., 0., 0.];
+    let mut op = |code: f32, a: f32, b: f32| {
+        let start = rows.len();
+        let payload = usize::from(code == 0.);
+        rows.push([code, 0., payload as f32, 0.]);
+        rows.extend([[a, b, 0., 0.], [0.; 4], [0.; 4]]);
+        if payload != 0 {
+            rows.push([1.; 4]);
+        }
+        start
+    };
+    let zero = op(0., 0., 0.);
+    let shared = op(0., 0., 0.);
+    let tint = op(0., 0., 0.);
+    let radiance = op(0., 0., 0.);
+    let weight = op(3., 1., 0.);
+    let unused = op(0., 0., 0.);
+    let first = rows.len();
+    rows.extend([[0.; 4]; 16]);
+    rows[first][0] = 6.;
+    rows[first + 1] = [4., 2., 0., 0.];
+    rows[first + 8][0] = 7.;
+    rows[first + 9] = [4., 3., 0., 0.];
+    mark_dependencies(&mut rows);
+    assert_eq!(
+        [zero, shared, tint, radiance, weight, unused].map(|i| rows[i][3]),
+        [0., 0., 2., 1., 0., 3.]
+    );
+    assert_eq!(rows[zero + 4], [1.; 4]);
+}
+
+#[test]
+fn unsupported_socket_reports_the_material_or_fails_in_strict_mode() {
+    let m = json!({
+        "name":"Procedural finish",
+        "node_instance":vec![[0.;4];11],
+        "node_graph":{
+            "version":2,
+            "ops":[["constant",0,[],[[1.,1.,1.,1.]]],["magic",0,[0,0,0],[]]],
+            "leaves":[[1,0,vec![0;28]]]
+        }
+    });
+    let apply = |strict| {
+        let mut notes = BTreeSet::new();
+        material(
+            Path::new("."),
+            &m,
+            &mut Atlas::default(),
+            &mut Vec::new(),
+            &mut notes,
+            strict,
+        )
+        .map(|_| notes)
+    };
+    let notes = apply(false).unwrap();
+    assert!(notes
+        .iter()
+        .any(|n| n.contains("Procedural finish") && n.contains("magic")));
+    assert!(apply(true).unwrap_err().contains("magic"));
+}
