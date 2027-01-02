@@ -1259,5 +1259,10 @@ if project and req.get("retain_writer"):
         (out / "writer-ready").touch(exist_ok=False)
         if os.read(0, 1) == b"1":
             view.view_transform, view.look, view.gamma, view.use_curve_mapping = project_view
+            # The capture engine has no named passes. Switching back restores
+            # Depth, Mist and the other saved Render Layers sockets before
+            # the compositor substitutes our own input images.
+            if summary["compositing"]:
+                sc.render.engine = summary["saved_engine"]
             sc.render.use_compositing = project_post
             runpy.run_path(str(out / "finish.py"), init_globals={"retained_scene": sc})

@@ -553,7 +553,19 @@ mod metal {
             }
         }
         let start = std::time::Instant::now();
-        if let Err(error) = scratch.finish(&job) {
+        let result = scratch.finish(&job).or_else(|error| {
+            if details["retained_writer"] != true {
+                return Err(error);
+            }
+            // Some engines expose different compositor sockets after a
+            // render. Retry with the original scene before omitting any
+            // passes, including in strict mode. Keep the same traced film.
+            details["retained_writer"] = json!(false);
+            scratch
+                .blender("finish.py", &job)
+                .map_err(|retry| format!("{error}. Reload: {retry}"))
+        });
+        if let Err(error) = result {
             if job["strict"] == true || details["compositing"] != true {
                 return Err(error);
             }
