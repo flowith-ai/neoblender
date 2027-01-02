@@ -9,6 +9,8 @@ mod diagnostics;
 mod interrupt;
 #[cfg(target_os = "macos")]
 mod interrupt_macos;
+#[cfg(any(target_os = "macos", feature = "cuda", test))]
+mod snapshot;
 #[cfg(target_os = "macos")]
 use interrupt_macos as interrupt;
 
@@ -36,7 +38,7 @@ fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
             job["strict"] = json!(true);
             continue;
         }
-        if matches!(flag, "--no-denoise" | "--no-compositor") {
+        if matches!(flag, "--no-denoise" | "--no-compositor" | "--no-export-cache") {
             job[&flag[5..]] = json!(false);
             continue;
         }
@@ -127,6 +129,7 @@ mod project {
         "bench/huge/instanced.py",
         "bench/first_frame/bulk_mesh.py",
         "neoblender_bridge/blend_render/recapture.py",
+        "neoblender_bridge/blend_render/export_dependencies.py",
         "bench/huge/atlas_surface.py",
         "bench/huge/export_cache.py",
         "bench/huge/strand_cache.py",
@@ -159,7 +162,7 @@ mod project {
         "neoblender_bridge/blend_render/hosek_xyz.csv",
     ];
 
-    struct Scratch(PathBuf, Option<std::process::Child>);
+    struct Scratch(PathBuf, Option<std::process::Child>, Option<snapshot::Ticket>);
     impl Scratch {
         fn new(output: &Path) -> std::io::Result<Self> {
             let parent = output
@@ -178,7 +181,7 @@ mod project {
                     Ok(()) => {
                         #[cfg(target_os = "macos")]
                         interrupt::created(&dir)?;
-                        let scratch = Self(dir, None);
+                        let scratch = Self(dir, None, None);
                         for (file, source) in MODULES {
                             fs::write(scratch.0.join(Path::new(file).file_name().unwrap()), source)?;
                         }
@@ -351,6 +354,7 @@ mod project {
             // A backend can also request a preload for a still. Never
             // replace a live reader: Scratch must finish or reap it.
             if self.1.is_some()
+                || self.2.as_ref().is_some_and(|ticket| ticket.hit)
                 || details["pass_plan"].as_object().is_some_and(|p| p.len() > 1)
                 || !job["blend"]
                     .as_str()
@@ -410,8 +414,9 @@ mod project {
                 // and draining both logs before removing the scratch folder.
                 let _ = child.wait_with_output();
             }
-            // On Windows a child can finish with its working directory
-            // still held open briefly (notably after a Python exception).
+            drop(self.2.take()); // join the export verifier before removing its scratch
+                                 // On Windows a child can finish with its working directory
+                                 // still held open briefly (notably after a Python exception).
             let mut attempts = 0;
             loop {
                 match fs::remove_dir_all(&self.0) {
@@ -440,8 +445,22 @@ mod project {
     ) -> Result<(Scratch, Value), String> {
         let mut scratch =
             Scratch::new(output).map_err(|e| format!("cannot prepare output {}: {e}", output.display()))?;
+        if reader.is_none() {
+            let cmd = scratch.command("instanced.py", job);
+            if let Some(mut ticket) = snapshot::Ticket::new(job, Path::new(cmd.get_program())) {
+                if ticket.restore(&scratch.0).is_err() {
+                    // Never overlay a failed restore with new data.
+                    drop(scratch);
+                    scratch = Scratch::new(output).map_err(|e| e.to_string())?;
+                }
+                job["track_inputs"] = json!(!ticket.hit);
+                scratch.2 = Some(ticket);
+            }
+        }
         job["out"] = json!(scratch.0);
-        let read = if let Some(worker) = reader {
+        let read = if scratch.2.as_ref().is_some_and(|t| t.hit) {
+            Ok(())
+        } else if let Some(worker) = reader {
             // A failed worker must not cost us motion blur. Retry once
             // in a clean process with a new, empty snapshot directory.
             if worker.recapture(job, &scratch.0).is_err() {
@@ -472,6 +491,9 @@ mod project {
         }
         if scratch.1.is_some() {
             details["retained_writer"] = json!(true);
+        }
+        if let Some(ticket) = &mut scratch.2 {
+            ticket.begin(&scratch.0);
         }
         Ok((scratch, details))
     }
@@ -801,7 +823,28 @@ mod project {
         let start = std::time::Instant::now();
         #[cfg(windows)]
         interrupt::check()?;
-        let result = scratch.finish(&job).or_else(|error| {
+        let complete = job.get("compositor") == original.get("compositor")
+            && details["shutter"]
+                .as_array()
+                .is_none_or(|_| details["shutter_cache"]["captures"] == 1)
+            && scratch.2.is_some()
+            && layers.iter().all(|s| s.2.is_some());
+        let film = complete
+            .then(|| {
+                snapshot::film_key(
+                    std::iter::once(&scratch)
+                        .chain(&layers)
+                        .map(|s| (s.2.as_ref().unwrap(), s.0.as_path())),
+                )
+                .ok()
+            })
+            .flatten();
+        let reuse = film.as_ref().is_some_and(|hash| {
+            layers.iter().all(|s| s.2.as_ref().is_some_and(|t| t.hit))
+                && scratch.2.as_ref().is_some_and(|t| t.post_matches(hash))
+                && fs::rename(scratch.0.join("previous.png"), scratch.0.join("result.png")).is_ok()
+        });
+        let result = if reuse { Ok(()) } else { scratch.finish(&job) }.or_else(|error| {
             if details["retained_writer"] != true {
                 return Err(error);
             }
@@ -830,6 +873,17 @@ mod project {
             details["compositing"] = json!(false);
         }
         details["timings"]["finish_ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
+        let publishing = std::time::Instant::now();
+        let complete = complete && job.get("compositor") == original.get("compositor");
+        let describe = |s: &mut Scratch, film: Option<&str>| match &mut s.2 {
+            Some(ticket) => ticket.finish(&s.0, complete, film),
+            None => json!({"hit": false, "status": if job["export-cache"]==false {"off"} else {"bypassed"}}),
+        };
+        let mut cache = describe(&mut scratch, film.as_deref());
+        cache["post_reused"] = json!(reuse);
+        cache["additional_layers"] = Value::Array(layers.iter_mut().map(|s| describe(s, None)).collect());
+        details["export_cache"] = cache;
+        details["timings"]["cache_write_ms"] = json!(publishing.elapsed().as_secs_f64() * 1000.);
         diagnostics::order(&mut warnings);
         if crate::json_mode() {
             crate::report_field("warnings", json!(warnings));

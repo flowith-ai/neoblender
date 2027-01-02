@@ -156,7 +156,28 @@ def matte_mask(obj, material, selectors):
     return sum(1 << i for i, sel in enumerate(selectors) if labels[sel["kind"]] in sel["names"])
 
 
-def compose(scene, layer, images, width, height, path: Path):
+def image_only(scene, plan):
+    """True only when all scene-dependent inputs can be replaced by one film."""
+    if len(plan) != 1:
+        return False
+    pins = next(iter(plan.values()))
+    if pins.get("mattes") or pins.get("passes") != ["Image"]:
+        return False
+    # Conservatively leave cameras, masks, tracking, referenced images,
+    # drivers and unfamiliar operations on the original dependency graph.
+    permitted = {
+        "R_LAYERS", "GROUP", "GROUP_INPUT", "GROUP_OUTPUT", "REROUTE", "FRAME",
+        "CURVE_RGB", "LENSDIST", "MIX", "SEPARATE_COLOR", "COMBINE_COLOR",
+        "SETALPHA", "MATH", "BLUR", "GLARE", "COLORBALANCE", "EXPOSURE",
+        "RGB", "VALUE", "HUE_SAT", "BRIGHTCONTRAST", "VIEWER", "ALPHAOVER",
+    }
+    return all(
+        not group.animation_data and all(node.type in permitted for node in group.nodes)
+        for group in trees(scene.compositing_node_group)
+    )
+
+
+def compose(scene, layer, images, width, height, path: Path, *, film_only=False):
     import bpy
 
     tree = scene.compositing_node_group
@@ -220,6 +241,12 @@ def compose(scene, layer, images, width, height, path: Path):
             self.end_result(self.begin_result(0, 0, width, height))
 
     bpy.utils.register_class(Film)
+    if film_only:
+        # The saved camera and view transform stay on this scene. All render
+        # inputs have been rewired above. Do not evaluate their geometry
+        # a second time in the compositor's empty RenderEngine callback.
+        for child in layer.layer_collection.children:
+            child.exclude = True
     r = scene.render
     r.engine = Film.bl_idname
     r.resolution_x, r.resolution_y, r.resolution_percentage = width, height, 100

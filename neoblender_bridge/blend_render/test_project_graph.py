@@ -45,6 +45,21 @@ class Graph(unittest.TestCase):
                 self.assertEqual(c.ops[reg][:3], ["radial_tiling", 4 + index,
                                                  [c.coord("Generated"), c.literal(5.25), c.literal(0.25)]])
 
+    def test_film_only_excludes_camera_sensitive_and_animated_compositors(self):
+        from compositor import image_only
+
+        graph = SimpleNamespace(animation_data=None, nodes=[SimpleNamespace(type="R_LAYERS")])
+        scene = SimpleNamespace(compositing_node_group=graph)
+        plan = {"Layer": {"passes": ["Image"]}}
+        with patch("compositor.trees", side_effect=lambda root: [root]):
+            self.assertTrue(image_only(scene, plan))
+            self.assertFalse(image_only(scene, {"Layer": {"passes": ["Depth", "Image"]}}))
+            graph.animation_data = object()
+            self.assertFalse(image_only(scene, plan))
+            graph.animation_data = None
+            graph.nodes.append(SimpleNamespace(type="DEFOCUS"))
+            self.assertFalse(image_only(scene, plan))
+
     def test_muted_wires_are_absent_before_building_the_link_index(self):
         shader = SimpleNamespace(type="BSDF_PRINCIPLED")
         output = SimpleNamespace(type="OUTPUT_MATERIAL", inputs=[SimpleNamespace(is_linked=True)])

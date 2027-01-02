@@ -18,7 +18,7 @@
 mod addr;
 mod cli;
 mod save;
-mod sha256;
+pub(crate) mod sha256;
 mod sniff;
 mod transfer;
 /// The system curl, as the live view uses it to stream to a shared room.

@@ -2233,7 +2233,7 @@ USAGE:
   neoblender bpy --batch <new-directory> <script.py>... [--json]   Native GLBs, one per script
   neoblender render <scene.json|capture.json> [eval options]
   neoblender render <file.blend> --out <new.png> [--height H] [--samples N] [--seed S]
-                    [--frame F] [--layer NAME] [--strict] [--no-denoise] [--no-compositor] [--json]
+                    [--frame F] [--layer NAME] [--strict] [--no-denoise] [--no-compositor] [--no-export-cache] [--json]
     Native Combined with project denoising and compatible multi-layer compositing.
     Requires Blender 5.3 and Metal ray tracing on macOS or a CUDA build with NVIDIA OptiX.
     OptiX is a preview. Review material warnings in the log or --json before using the image.

@@ -50,6 +50,10 @@ if req.get("project"):
     # The CLI supplies these modules in its private, embedded bridge.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import project_capture as project
+
+    if req.get("track_inputs"):
+        import export_dependencies
+        initial_inputs = export_dependencies.observe(bpy)
     from generated_coords import render_color, texture_bounds
     from surfaces import ProjectSurface
 
@@ -1401,6 +1405,9 @@ print(
 )
 
 
+if project and req.get("track_inputs"):
+    export_dependencies.finish(bpy, initial_inputs, out)
+
 # The CLI can keep this Blender process as its color-managed film writer.
 # Only signal after closing the entire snapshot. No GPU work or project
 # scripts run here while the parent owns the film.
@@ -1422,6 +1429,9 @@ if project and req.get("retain_writer"):
             # Depth, Mist and the other saved Render Layers sockets before
             # the compositor substitutes our own input images.
             if summary["compositing"]:
-                sc.render.engine = summary["saved_engine"]
+                from compositor import image_only
+
+                if not image_only(sc, summary["pass_plan"]):
+                    sc.render.engine = summary["saved_engine"]
             sc.render.use_compositing = project_post
             runpy.run_path(str(out / "finish.py"), init_globals={"retained_scene": sc})

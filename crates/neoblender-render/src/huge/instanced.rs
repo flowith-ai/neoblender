@@ -982,7 +982,8 @@ fn render_inner<'scope>(
         (spec, None)
     };
     let delta = dir.join("delta.json");
-    let locations = if delta.try_exists().map_err(|e| e.to_string())? {
+    let edited = delta.try_exists().map_err(|e| e.to_string())?;
+    let locations = if edited {
         let patch: Delta = serde_json::from_reader(BufReader::new(File::open(delta).map_err(|e| e.to_string())?))
             .map_err(|e| e.to_string())?;
         patch.apply(&mut spec)?
@@ -1206,82 +1207,105 @@ fn render_inner<'scope>(
         Atlas::streaming()
     };
     let mut code = Vec::new();
-    let mut offsets = Vec::new();
-    let mut max_regs = 0;
-    let mut layouts = Layouts::default();
-    let mut shadows = Shadows::default();
-    let mut features = features::Features {
-        project: spec.project,
-        // On Metal, pruning even unreachable branches can perturb
-        // contraction and rounding in long visibility/volume loops. Keep
-        // the original program for these paths and for the film AO pass.
-        preserve_program: extended_film && ao_pass,
-        ..Default::default()
-    };
-    // A fresh exporter may still be computing MikkTSpace and decoding
-    // image data. Only the immutable graph and indexed mesh counts are needed
-    // to specialize the pipeline. Never submit a ray before the final fence.
-    let mut corners = vec![0usize; spec.materials.len()];
-    for shape in &spec.assets {
-        let size = corners.get_mut(shape.mat).ok_or("bad shader index")?;
-        if shape.stride == 0 {
-            *size = 3 * shape.count as usize;
-        }
-    }
+    // A step in a private shutter capture can resend identical patch
+    // values. Only a real edit invalidates the completed program table.
+    // Geometry, lamps, camera and time-dependent world maps stay separate.
+    let retain = shared && !live && !edited && !profile;
+    let prepared = exposure
+        .as_deref_mut()
+        .and_then(|film| film.programs.take())
+        .filter(|_| retain && change.as_ref().is_some_and(|p| !p.edited));
+    let programs_reused = prepared.is_some();
     let mut attributes = Vec::new();
-    for (i, m) in spec.materials.iter().enumerate() {
-        let pending = staged && m["node_attr"].is_u64();
-        let mut program = if pending {
-            Program::layout_instanced(dir, m, &mut atlas, corners[i])
-        } else {
-            Program::read_instanced(dir, m, &mut atlas)
-        }
-        .map_err(|e| material_error(m, &e))?;
-        features.observe(m);
-        features.preserve_program |= program.medium;
-        let n = code.len();
-        offsets.push((
-            n,
-            u32::from(program.medium) * 2
-                + u32::from(program.transparent)
-                + 128 * u32::from(program.queries)
-                + shadows.add_surface(m, &mut program, spec.project)
-                + 64 * u32::from(may_emit(m))
-                + 32 * u32::from(
-                    m["node_graph"]["leaves"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|leaf| leaf[0] == 7),
-                ),
-            program.rows[11][3] as u32,
-        ));
-        // Shadow slicing above relies on the original DAG numbering.
-        // Bump derivatives can triple the instruction count. The Metal
-        // array only needs space for values that are live together.
-        let live = registers::compact(&mut program);
-        if live > 384 {
-            return Err(format!("{} exceeds 384 live node registers", m["name"]));
-        }
-        max_regs = max_regs.max(live);
-        layouts.observe_surface(&mut program, spec.project);
-        code.extend(program.rows);
-        if pending {
-            let id = m["node_attr"].as_u64().ok_or("missing attribute id")?;
-            attributes.push((code.len() * 16, corners[i] * 16, dir.join(format!("attr{id}.rgba"))));
-            if code.len() + corners[i] >= 1 << 26 {
-                return Err("excessive program length".into());
+    let (offsets, max_regs, layouts, shadows, mut features, program_rows, uploaded) = if let Some(prior) = prepared {
+        atlas = prior.atlas;
+        (
+            prior.offsets,
+            prior.max_regs,
+            prior.layouts,
+            prior.shadows,
+            prior.features,
+            prior.rows,
+            Some(prior.buffer),
+        )
+    } else {
+        let mut offsets = Vec::new();
+        let mut max_regs = 0;
+        let mut layouts = Layouts::default();
+        let mut shadows = Shadows::default();
+        let mut features = features::Features {
+            project: spec.project,
+            // On Metal, pruning even unreachable branches can perturb
+            // contraction and rounding in long visibility/volume loops. Keep
+            // the original program for these paths and for the film AO pass.
+            preserve_program: extended_film && ao_pass,
+            ..Default::default()
+        };
+        // A fresh exporter may still be computing MikkTSpace and decoding
+        // image data. Only the immutable graph and indexed mesh counts are needed
+        // to specialize the pipeline. Never submit a ray before the final fence.
+        let mut corners = vec![0usize; spec.materials.len()];
+        for shape in &spec.assets {
+            let size = corners.get_mut(shape.mat).ok_or("bad shader index")?;
+            if shape.stride == 0 {
+                *size = 3 * shape.count as usize;
             }
-            code.resize(code.len() + corners[i], [0.; 4]);
         }
-        code.resize(code.len().next_multiple_of(256), [0.; 4]);
-        if code.len() >= 1 << 26 {
-            return Err("program offset".into());
+        for (i, m) in spec.materials.iter().enumerate() {
+            let pending = staged && m["node_attr"].is_u64();
+            let mut program = if pending {
+                Program::layout_instanced(dir, m, &mut atlas, corners[i])
+            } else {
+                Program::read_instanced(dir, m, &mut atlas)
+            }
+            .map_err(|e| material_error(m, &e))?;
+            features.observe(m);
+            features.preserve_program |= program.medium;
+            let n = code.len();
+            offsets.push((
+                n,
+                u32::from(program.medium) * 2
+                    + u32::from(program.transparent)
+                    + 128 * u32::from(program.queries)
+                    + shadows.add_surface(m, &mut program, spec.project)
+                    + 64 * u32::from(may_emit(m))
+                    + 32 * u32::from(
+                        m["node_graph"]["leaves"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|leaf| leaf[0] == 7),
+                    ),
+                program.rows[11][3] as u32,
+            ));
+            // Shadow slicing above relies on the original DAG numbering.
+            // Bump derivatives can triple the instruction count. The Metal
+            // array only needs space for values that are live together.
+            let live = registers::compact(&mut program);
+            if live > 384 {
+                return Err(format!("{} exceeds 384 live node registers", m["name"]));
+            }
+            max_regs = max_regs.max(live);
+            layouts.observe_surface(&mut program, spec.project);
+            code.extend(program.rows);
+            if pending {
+                let id = m["node_attr"].as_u64().ok_or("missing attribute id")?;
+                attributes.push((code.len() * 16, corners[i] * 16, dir.join(format!("attr{id}.rgba"))));
+                if code.len() + corners[i] >= 1 << 26 {
+                    return Err("excessive program length".into());
+                }
+                code.resize(code.len() + corners[i], [0.; 4]);
+            }
+            code.resize(code.len().next_multiple_of(256), [0.; 4]);
+            if code.len() >= 1 << 26 {
+                return Err("program offset".into());
+            }
         }
-    }
-    for &(i, _, _) in &offsets {
-        code[i + 7][2] = (code.len() - i) as f32;
-    }
+        for &(i, _, _) in &offsets {
+            code[i + 7][2] = (code.len() - i) as f32;
+        }
+        (offsets, max_regs, layouts, shadows, features, code.len(), None)
+    };
     let reference = crate::pathtracer::physics_reference();
     let unclamped = crate::pathtracer::physics_unclamped();
     let mut effective = [spec.camera[6], spec.camera[7], spec.camera[8]];
@@ -1511,7 +1535,19 @@ fn render_inner<'scope>(
         if let Some(bounds) = walk_bounds::build(&spec.assets, data, vertices) {
             // The high bit of the table address signals five extra floats
             // per placement. The program table itself is bounded below 2^31.
-            let slabs = walk_bounds::with_slabs(&spec.assets, data, vertices, &bounds);
+            // Profiling owns the two high instance bits. Otherwise the
+            // one-placement-per-owner slab proof also permits coarse
+            // filtering in hardware before the exact ownership check.
+            let slabs = if profile {
+                None
+            } else {
+                walk_bounds::with_slabs(&spec.assets, data, vertices, &bounds)
+            };
+            if slabs.is_some() {
+                for (index, inst) in descriptors.iter_mut().enumerate() {
+                    inst.mask = walk_bounds::visibility(inst.mask, index);
+                }
+            }
             walk_bounds = f32::from_bits(shading.len() as u32 | (u32::from(slabs.is_some()) << 31));
             shading.extend(slabs.unwrap_or(bounds));
         }
@@ -1576,6 +1612,18 @@ fn render_inner<'scope>(
     // Amortize project stage fences over a full initial camera band.
     // Dense builds retain their independent grid bound. Feedback,
     // per-stage accounting and retry limits can further reduce the band.
+    // Long serial walks and interpreted cutouts can keep one lane
+    // active well after its neighbours finish. Avoid repeatedly shrinking
+    // small surface grids down to the cost of that single path.
+    let long_serial = spec.project
+        && !wave
+        && !dense_scene
+        && !profile
+        && !shadows.scattering
+        && !features.portals
+        && !features.queries
+        && c.strands < 1 << 16
+        && (shadows.fallback || features.legacy_walk);
     let row_limit = if spec.project {
         let paths = bands::project_paths(wave, shadows.fallback, dense_scene);
         // Serial traversal has no stage fence. A strip crossing a dense
@@ -1585,6 +1633,8 @@ fn render_inner<'scope>(
             paths.min(2048)
         } else if !wave && c.strands >= 1 << 16 {
             paths.min(4096)
+        } else if long_serial {
+            crate::metal_budget::SERIAL_PATHS as u32
         } else {
             paths
         };
@@ -2000,35 +2050,40 @@ fn render_inner<'scope>(
         }
     }
     let wait_ms = waiting.elapsed().as_secs_f64() * 1e3;
-    let bytes = (code.len() + atlas.stream_rows()) * 16;
-    let mut program_buffer = d
-        .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
-        .ok_or("program and atlas")?;
-    let target = region(&mut program_buffer, 0, (bytes / 16) as u32, 16)?;
-    let (instructions, textures) = target.split_at_mut(code.len() * 16);
-    // Bounded, disjoint ranges. The driver cannot consume this buffer until
-    // both the graph copy and all checked texture reads have completed.
-    let atlas_start = Instant::now();
-    let (copied, loaded) = rayon::join(
-        || -> Result<()> {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    code.as_ptr().cast::<u8>(),
-                    instructions.as_mut_ptr(),
-                    instructions.len(),
-                );
-            }
-            for (offset, len, path) in attributes {
-                let span = instructions.get_mut(offset..offset + len).ok_or("attribute span")?;
-                Atlas::read_span(&path, span, false)?;
-            }
-            Ok(())
-        },
-        || atlas.read_into(textures),
-    );
-    copied?;
-    loaded?;
-    let texture_ms = atlas_start.elapsed().as_secs_f64() * 1e3;
+    let (program_buffer, texture_ms) = if let Some(buffer) = uploaded {
+        (buffer, 0.0)
+    } else {
+        let bytes = (code.len() + atlas.stream_rows()) * 16;
+        let mut program_buffer = d
+            .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
+            .ok_or("program and atlas")?;
+        let target = region(&mut program_buffer, 0, (bytes / 16) as u32, 16)?;
+        let (instructions, textures) = target.split_at_mut(code.len() * 16);
+        // Bounded, disjoint ranges. The driver cannot consume this buffer until
+        // both the graph copy and all checked texture reads have completed.
+        let atlas_start = Instant::now();
+        let (copied, loaded) = rayon::join(
+            || -> Result<()> {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        code.as_ptr().cast::<u8>(),
+                        instructions.as_mut_ptr(),
+                        instructions.len(),
+                    );
+                }
+                for (offset, len, path) in attributes {
+                    let span = instructions.get_mut(offset..offset + len).ok_or("attribute span")?;
+                    Atlas::read_span(&path, span, false)?;
+                }
+                Ok(())
+            },
+            || atlas.read_into(textures),
+        );
+        copied?;
+        loaded?;
+        let texture_ms = atlas_start.elapsed().as_secs_f64() * 1e3;
+        (program_buffer, texture_ms)
+    };
     // Read each hardware-sampled image straight into its own texture, texels
     // unchanged (RGBA8 bytes or RGBA32 floats), through a bounded staging
     // buffer. Its handle goes into the table at the start of the atlas.
@@ -2165,7 +2220,7 @@ fn render_inner<'scope>(
                 .contents()
                 .as_ptr()
                 .cast::<u8>()
-                .add(code.len() * 16)
+                .add(program_rows * 16)
                 .cast::<u64>()
         };
         for (k, texture) in node_textures.iter().enumerate() {
@@ -2178,7 +2233,7 @@ fn render_inner<'scope>(
         peak = peak.max(d.currentAllocatedSize());
     }
     let texture_upload_ms = upload_start.elapsed().as_secs_f64() * 1e3;
-    drop(atlas);
+    let retained_atlas = retain.then_some(atlas);
     drop(code);
     let (mut pipes, mut cache, pipeline_ms) = compile.join().map_err(|_| "Metal pipeline worker panicked")??;
     if let (Some((text, entries)), Some(film)) = (pipeline_key, exposure.as_deref_mut()) {
@@ -2481,6 +2536,9 @@ fn render_inner<'scope>(
             )
         };
         let mut visibility = crate::metal_budget::Bands::new(h, w * group, false, false, true);
+        if long_serial {
+            camera.allow_serial_tail();
+        }
         camera.check_row()?;
         if deferred {
             visibility.check_row()?;
@@ -3466,9 +3524,22 @@ fn render_inner<'scope>(
         report["frame_updates"] = Value::Array(frame_updates);
     }
     report["cycles_directional"] = json!(!reference);
+    report["shutter_programs_reused"] = json!(programs_reused);
     report["shared_film"] = json!(mapped.is_some());
     if let Some(film) = exposure {
         if shared {
+            if let Some(atlas) = retained_atlas {
+                film.programs = Some(exposure::Prepared {
+                    offsets,
+                    max_regs,
+                    layouts,
+                    shadows,
+                    features,
+                    rows: program_rows,
+                    atlas,
+                    buffer: program_buffer,
+                });
+            }
             film.capture = Some((dir.to_owned(), spec));
             film.step += 1;
         }
