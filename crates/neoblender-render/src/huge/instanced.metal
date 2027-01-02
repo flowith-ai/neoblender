@@ -419,6 +419,16 @@ inline float4 transparency(device const float4 *g,device const float4 *leaf,thre
     trans=max(trans,0.f);
     return float4(trans,avg3(trans));
 }
+#if defined(NB_PORTALS) && defined(NB_PROJECT_CAPTURE)
+inline ray portal_exit(device const float4 *port,thread const float4 *regs,
+                       float3 p,float3 ng,float3 incoming){
+    float3 origin=regs[uint(port[1].z)].xyz;
+    float3 dir=regs[uint(port[1].w)].xyz;
+    dir=is_zero(dir)?incoming:safe_normalize(dir);
+    if(dot(origin-p,origin-p)<=1.e-9f)origin=surface_offset(origin,ng,dir);
+    return ray(origin,dir,0.f,INFINITY);
+}
+#endif
 // SHADOW_GRAPH
 #if NB_QUERY && NB_DEFER && defined(NB_MASKED_LIGHT_PDF) && defined(NB_RAY_SHADOWS)
 #define NB_PAIR_VISIBILITY 1
@@ -3232,6 +3242,37 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
             if(!sid && sum.emit.w==1.e10f)sum.emit.w=dot(delta,cam[1].xyz);
         }
 #endif
+#if defined(NB_PORTALS) && defined(NB_PROJECT_CAPTURE)
+        // An isolated white portal has no surface, emission or guide
+        // contribution. Check actual weights at this hit, including
+        // camera-only switches. Mixed, tinted and indirect paths keep
+        // the full closure selection below.
+        if(camera && all(tr==float4(1.f))){
+            uint count=uint(g[11].y), selected=count;
+            for(uint j=0;j<count;++j){
+                device const float4 *port=leaf+j*8u;
+                if(regs[uint(port[1].x)].x==0.f)continue;
+                if(selected!=count || uint(port[0].x)!=16u){
+                    selected=count;
+                    break;
+                }
+                selected=j;
+            }
+            if(selected<count){
+                // Reserve the same roulette draw. The camera draw uses
+                // a copy of the sampler and cannot reject unit mass.
+                random_f(seed);
+                r=portal_exit(leaf+selected*8u,regs,p,ng,r.direction);
+                info.portals++;
+                if(++info.transparent>uint(cam[7].x))break;
+#ifdef NB_CAMERA_DEPTH
+                if(provisionalDepth)sum.emit.w=1.e10f;
+#endif
+                medium=across;glow=acrossGlow;
+                continue;
+            }
+        }
+#endif
         float3 wi=q.wi,base=0,profile=0;
         float rough=0,ior=1;
         uint scatter_lobe=MAX_LOBES;
@@ -3349,11 +3390,7 @@ kernel void trace_instanced(SceneAS as [[buffer(0)]],constant Batch &batch [[buf
                     float3 color=regs[uint(port[1].x)].x*max(regs[uint(port[1].y)].xyz,0.f);
                     float mass=avg3(color);
                     if(pick<mass){
-                        float3 origin=regs[uint(port[1].z)].xyz;
-                        float3 dir=regs[uint(port[1].w)].xyz;
-                        dir=is_zero(dir)?r.direction:safe_normalize(dir);
-                        if(dot(origin-p,origin-p)<=1.e-9f)origin=surface_offset(origin,ng,dir);
-                        r=ray(origin,dir,0.f,INFINITY);
+                        r=portal_exit(port,regs,p,ng,r.direction);
                         tp*=color*((tr.w+cl.sw_sum)/mass);
                         info.portals++;
                         moved=true;
