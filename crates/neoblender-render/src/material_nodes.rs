@@ -332,7 +332,7 @@ impl Program {
         Self::read_impl(root, desc, atlas, false, None)
     }
 
-    #[cfg(any(test, feature = "huge-scenes"))]
+    #[cfg(any(test, feature = "huge-scenes", feature = "cuda"))]
     pub(crate) fn read_instanced(root: &Path, desc: &Value, atlas: &mut Atlas) -> Result<Self, String> {
         Self::read_impl(root, desc, atlas, true, None)
     }

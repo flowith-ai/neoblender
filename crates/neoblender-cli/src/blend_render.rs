@@ -3,8 +3,14 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", feature = "cuda", test))]
 mod diagnostics;
+#[cfg(all(windows, feature = "cuda"))]
+mod interrupt;
+#[cfg(target_os = "macos")]
+mod interrupt_macos;
+#[cfg(target_os = "macos")]
+use interrupt_macos as interrupt;
 
 pub(crate) fn is_blend(name: &str) -> bool {
     extension(Path::new(name), "blend")
@@ -13,9 +19,6 @@ pub(crate) fn is_blend(name: &str) -> bool {
 fn extension(path: &Path, expected: &str) -> bool {
     path.extension().is_some_and(|v| v.eq_ignore_ascii_case(expected))
 }
-
-#[cfg(target_os = "macos")]
-mod interrupt;
 
 fn options(args: &[String]) -> Result<(PathBuf, Value), String> {
     let mut output = None;
@@ -82,22 +85,35 @@ pub(crate) fn run(input: &Path, args: &[String]) -> Result<(), String> {
             output.display()
         ));
     }
-    job["blend"] = json!(input.canonicalize().map_err(|e| e.to_string())?);
+    job["blend"] = json!(project_path(input).map_err(|e| e.to_string())?);
+    #[cfg(all(windows, feature = "cuda"))]
+    let _interrupt = interrupt::watch();
     render(&output, job)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn render(_: &Path, _: Value) -> Result<(), String> {
-    Err("rendering .blend projects currently requires macOS with Metal ray tracing and Blender 5.3".into())
+// A verbatim Windows path (\\?\...) bypasses Blender's relative asset resolution.
+fn project_path(path: &Path) -> std::io::Result<PathBuf> {
+    if cfg!(windows) {
+        std::path::absolute(path)
+    } else {
+        path.canonicalize()
+    }
 }
 
-#[cfg(target_os = "macos")]
-use metal::render;
+#[cfg(not(any(target_os = "macos", feature = "cuda")))]
+fn render(_: &Path, _: Value) -> Result<(), String> {
+    Err("rendering .blend projects currently requires Blender 5.3 and a Metal or CUDA/OptiX build".into())
+}
 
-#[cfg(target_os = "macos")]
-mod metal {
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+use project::render;
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+mod project {
     use super::*;
-    use std::{env, fs, os::unix::fs::DirBuilderExt, process::Command};
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    use std::{env, fs, process::Command};
 
     // Installed binaries must also work outside the checkout. Embed only
     // the reader and conversion modules, never a benchmark or a reference.
@@ -150,11 +166,14 @@ mod metal {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             fs::create_dir_all(parent)?;
-            let parent = parent.canonicalize()?;
+            let parent = project_path(parent)?;
             // Exclusive creation even if a previous invocation was interrupted.
             for n in 0..128 {
                 let dir = parent.join(format!(".neoblender-{}-{n}", std::process::id()));
-                match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                let builder = &mut fs::DirBuilder::new();
+                #[cfg(unix)]
+                builder.mode(0o700);
+                match builder.create(&dir) {
                     Ok(()) => {
                         #[cfg(target_os = "macos")]
                         interrupt::created(&dir)?;
@@ -182,6 +201,10 @@ mod metal {
             let exe = env::var_os("NEOBLENDER_BLENDER")
                 .or_else(|| env::var_os("HYPERBLEND_BLENDER"))
                 .unwrap_or_else(|| {
+                    #[cfg(windows)]
+                    let app = PathBuf::from(env::var_os("ProgramFiles").unwrap_or_default())
+                        .join("Blender Foundation/Blender 5.3/blender.exe");
+                    #[cfg(not(windows))]
                     let app = Path::new("/Applications/Blender.app/Contents/MacOS/Blender");
                     if app.is_file() {
                         app.into()
@@ -189,7 +212,18 @@ mod metal {
                         "blender".into()
                     }
                 });
-            let mut cmd = Command::new(exe);
+            let mut cmd = Command::new(&exe);
+            // On Windows even an exception handler inherited from Blender can
+            // pin its working directory after the writer exits. All project
+            // paths are absolute. Use the executable's directory when known,
+            // never the untrusted input file's directory.
+            #[cfg(windows)]
+            let cwd = Path::new(&exe)
+                .parent()
+                .filter(|dir| dir.is_absolute())
+                .unwrap_or(&self.0);
+            #[cfg(not(windows))]
+            let cwd = &self.0;
             cmd.args([
                 "-b",
                 "--factory-startup",
@@ -204,12 +238,14 @@ mod metal {
             .arg("--")
             .arg(job.to_string())
             .env("NB_PACK_IMAGES", "1")
-            .current_dir(&self.0);
+            .current_dir(cwd);
             cmd
         }
 
         fn blender(&self, script: &str, job: &Value) -> Result<(), String> {
             let mut cmd = self.command(script, job);
+            #[cfg(windows)]
+            interrupt::check()?;
             use std::process::Stdio;
             cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let result = self
@@ -278,6 +314,8 @@ mod metal {
 
         fn await_reader(&mut self, ready: &Path) -> Result<(), String> {
             while !ready.try_exists().map_err(|e| e.to_string())? {
+                #[cfg(windows)]
+                interrupt::check()?;
                 if self
                     .1
                     .as_mut()
@@ -361,8 +399,22 @@ mod metal {
                 // and draining both logs before removing the scratch folder.
                 let _ = child.wait_with_output();
             }
-            if let Err(e) = fs::remove_dir_all(&self.0) {
-                eprintln!("could not remove scratch directory {}: {e}", self.0.display());
+            // On Windows a child can finish with its working directory
+            // still held open briefly (notably after a Python exception).
+            let mut attempts = 0;
+            loop {
+                match fs::remove_dir_all(&self.0) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 145)) && attempts < 7 => {
+                        std::thread::sleep(std::time::Duration::from_millis(10 << attempts));
+                        attempts += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("could not remove scratch directory {}: {e}", self.0.display());
+                        break;
+                    }
+                }
             }
         }
     }
@@ -487,6 +539,7 @@ mod metal {
         job: &mut Value,
         motion: &mut Option<String>,
     ) -> Result<(Scratch, Value, Vec<String>), String> {
+        #[cfg(target_os = "macos")]
         use neoblender_render::huge::instanced;
         let start = std::time::Instant::now();
         let (mut scratch, mut details) = capture(output, job, motion, None)?;
@@ -497,12 +550,25 @@ mod metal {
         let samples = job["samples"].as_u64().unwrap() as u32;
         let seed = job["seed"].as_u64().unwrap() as u32;
         let mut warnings = Vec::new();
-        let native_error = |e: String| format!("NeoBlender Metal render failed: {e}");
-        if let Some(steps) = details["shutter"].as_array().cloned() {
+        let native_error = |e: String| format!("NeoBlender project render failed: {e}");
+        let shutter = details["shutter"].as_array().cloned();
+        if let Some(steps) = &shutter {
             *motion = details["camera"].as_str().map(str::to_owned);
-            let mut film = instanced::Exposure::default();
             let capture_info = details["shutter_cache"].clone();
             let shared = capture_info["captures"] == 1;
+            #[cfg(target_os = "macos")]
+            let mut film = instanced::Exposure::default();
+            #[cfg(not(target_os = "macos"))]
+            let mut film = neoblender_render::optix_project::Exposure::new(
+                shared,
+                job["strict"] == true,
+                #[cfg(windows)]
+                Some(interrupt::cancelled),
+                #[cfg(not(windows))]
+                None,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let mut strata = Vec::new();
             if shared {
                 scratch.preload(job, &details);
             }
@@ -540,6 +606,18 @@ mod metal {
                 let n = step["samples"].as_u64().ok_or("invalid shutter plan")? as u32;
                 let stream = seed.wrapping_add((i as u32).wrapping_mul(0x9e37_79b9));
                 let report = film.sample(&scratch.0, n, stream).map_err(native_error)?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    warnings.extend(
+                        report["warnings"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                    strata.push(report["optix"].clone());
+                }
                 times.add(&report);
                 record(&mut details, &report, &mut warnings)?;
                 details["shared_filter"] = report["shared_filter"].clone();
@@ -551,13 +629,52 @@ mod metal {
                 drop(worker);
                 times.capture += start.elapsed().as_secs_f64() * 1000.;
             }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut seconds = std::collections::BTreeMap::<&str, f64>::new();
+                for step in &strata {
+                    for (key, value) in step["seconds"].as_object().ok_or("missing OptiX timing")? {
+                        *seconds.entry(key.as_str()).or_default() += value.as_f64().ok_or("invalid OptiX timing")?;
+                    }
+                }
+                details["optix"] =
+                    json!({"device": strata.first().map(|v| &v["device"]), "seconds":seconds, "steps":strata});
+            }
             if !capture_info.is_null() {
                 details["shutter_cache"] = capture_info;
             }
             if let Some(denoiser) = film.finish(&scratch.0, samples).map_err(native_error)? {
                 details["denoiser"] = json!(denoiser);
             }
-        } else {
+        }
+        if shutter.is_none() {
+            #[cfg(not(target_os = "macos"))]
+            scratch.preload(job, &details);
+            #[cfg(not(target_os = "macos"))]
+            let report = neoblender_render::optix_project::render_interruptible(
+                &scratch.0,
+                samples,
+                seed,
+                job["strict"] == true,
+                #[cfg(windows)]
+                Some(interrupt::cancelled),
+                #[cfg(not(windows))]
+                None,
+            )
+            .map_err(native_error)?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                warnings.extend(
+                    report["warnings"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned),
+                );
+                details["optix"] = report["optix"].clone();
+            }
+            #[cfg(target_os = "macos")]
             let report = instanced::render(&scratch.0, samples, seed, 1, "combined").map_err(native_error)?;
             times.add(&report);
             record(&mut details, &report, &mut warnings)?;
@@ -577,6 +694,8 @@ mod metal {
         Ok(match trace(output, job, &mut motion) {
             Ok(result) => result,
             Err(error) => {
+                #[cfg(windows)]
+                interrupt::check()?;
                 if job["strict"] == true {
                     return Err(error);
                 }
@@ -629,6 +748,8 @@ mod metal {
             }
         }
         let start = std::time::Instant::now();
+        #[cfg(windows)]
+        interrupt::check()?;
         let result = scratch.finish(&job).or_else(|error| {
             if details["retained_writer"] != true {
                 return Err(error);
@@ -668,11 +789,17 @@ mod metal {
         }
         // Publish atomically on the same filesystem without overwriting a
         // concurrent writer, an existing symlink, or the input via an alias.
+        #[cfg(windows)]
+        interrupt::check()?;
         fs::hard_link(scratch.0.join("result.png"), output)
             .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
         details["samples"] = job["samples"].clone();
         details["seed"] = job["seed"].clone();
-        details["engine"] = json!("neoblender-metal");
+        details["engine"] = json!(if cfg!(target_os = "macos") {
+            "neoblender-metal"
+        } else {
+            "neoblender-optix"
+        });
         crate::artifact(output, "png", details);
         if !crate::json_mode() {
             println!("Wrote {}", output.display());

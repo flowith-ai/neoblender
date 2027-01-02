@@ -327,6 +327,10 @@ fn build_cuda() {
         "nb_wf.cu",
         "nb_device.h",
         "nb_host.cpp",
+        "nb_project.h",
+        "nb_project_host.h",
+        "nb_project.cu",
+        "nb_project_shader.h",
         "nb_host.h",
         "nb_shared.h",
         "nb_math.h",
@@ -417,6 +421,7 @@ fn build_cuda() {
     // parallel.
     std::thread::scope(|sc| {
         sc.spawn(|| nvcc_ptx("src/cuda/nb_pt.cu", out_dir.join("nb_pt.ptx"), Vec::new()));
+        sc.spawn(|| nvcc_ptx("src/cuda/nb_project.cu", out_dir.join("nb_project.ptx"), Vec::new()));
         // OptiX compiles each module at run time (disk-cached), so the wavefront trace programs, the ideal-specular
         // guides and the diagnostic megakernel are separate modules, each compiled only when used.
         sc.spawn(|| {

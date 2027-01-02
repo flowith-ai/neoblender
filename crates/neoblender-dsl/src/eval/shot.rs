@@ -2,13 +2,29 @@
 //! (`neoblender_kernel::shot`). The call creates the shot's camera, world, look and grade at once; its lights and
 //! backdrop are placeholders posed from the finished scene at the end of every script, like `light_rig`.
 use super::{unknown_with_hint, EvalArgs, ManagedLight, SceneSession, Value};
-use neoblender_ir::{AutoFrameSpec, Camera, Grade, Light, LightKind, ProceduralTex, SceneObject, Transform, TriMesh};
+use neoblender_ir::{
+    AutoFrameSpec, Camera, Grade, Light, LightKind, Mat4, Material, ProceduralTex, Quat, RayVisibility, SceneObject,
+    Transform, TriMesh, Vec3,
+};
 use neoblender_kernel::shot::{self, Backdrop, ShotFraming, ShotSpec};
 
 const ARGS: &[&str] = &[
     "preset", "subject", "angle", "lens", "fill", "backdrop", "color", "key", "side", "dof", "fstop", "cam", "id",
     "look", "bloom", "exposure", "view", "aspect", "copies", "colors", "balance", "fan",
 ];
+
+// Azimuth, width, height and diffuse reflectance of the bounce and flags.
+// Positions and dimensions follow the same camera basis and radii as lights.
+fn cards(spec: &ShotSpec) -> impl Iterator<Item = (String, f64, f64, f64, f32)> + '_ {
+    [
+        ("bounce", -72., 1.65, 4.2, 0.98),
+        ("flag", 69., 2.2, 3.4, 0.008),
+        ("cutter", -14., 1.4, 1.3, 0.018),
+    ]
+    .into_iter()
+    .filter(|_| spec.preset.name == "white_studio")
+    .map(|(role, az, w, h, albedo)| (format!("{}_{role}", spec.id), az, w, h, albedo))
+}
 
 impl SceneSession {
     /// `shot("hero_dark", subject=phone, angle=, lens=, fill=, backdrop=, color=, key=, side=, dof=, fstop=, cam=,
@@ -262,8 +278,34 @@ impl SceneSession {
                 energy: 0.0,
             });
         }
+        let mut panels = Vec::new();
         if backdrop != Backdrop::None {
-            let bid = spec.backdrop_id();
+            // Let polished side walls see the cards below the horizon instead
+            // of reflecting the entire white floor into the camera.
+            if spec.preset.name == "white_studio" {
+                self.scene.ray_visibility.insert(
+                    spec.backdrop_id(),
+                    RayVisibility {
+                        glossy: false,
+                        ..Default::default()
+                    },
+                );
+            }
+            panels.push(spec.backdrop_id());
+        }
+        for (id, ..) in cards(&spec) {
+            if self.scene.objects.contains_key(&id)
+                || self.scene.materials.contains_key(&id)
+                || self.scene.meshes.contains_key(&format!("mesh_{id}"))
+            {
+                return Err(format!("shot: '{id}' is in use. Choose another shot id."));
+            }
+            self.scene
+                .ray_visibility
+                .insert(id.clone(), RayVisibility::from_bits(RayVisibility::GLOSSY));
+            panels.push(id);
+        }
+        for bid in panels {
             let mesh_key = format!("mesh_{bid}");
             self.put_mesh(mesh_key.clone(), TriMesh::new(Vec::new(), Vec::new()));
             self.put_object(SceneObject {
@@ -490,20 +532,33 @@ impl SceneSession {
 
     /// Removes the shot `id` (lights, backdrop object, its camera stays) and shows the floors it hid.
     fn drop_shot(&mut self, id: &str) {
-        let mut gone: Vec<(Vec<String>, String, Vec<String>)> = Vec::new();
+        let mut gone = Vec::new();
         self.managed_lights.retain(|m| match m {
             ManagedLight::Shot { spec, hidden, .. } if spec.id == id => {
-                gone.push((spec.light_ids(), spec.backdrop_id(), hidden.clone()));
+                let mut panels: Vec<_> = cards(spec).map(|c| c.0).collect();
+                if spec.backdrop != Backdrop::None {
+                    panels.push(spec.backdrop_id());
+                }
+                gone.push((spec.light_ids(), panels, hidden.clone()));
                 false
             }
             _ => true,
         });
         self.drop_copies(id);
-        for (lights, backdrop, hidden) in gone {
+        for (lights, panels, hidden) in gone {
             self.scene.lights.retain(|l| !lights.contains(&l.id));
-            if let Some(o) = self.take_object(&backdrop) {
-                self.remove_mesh(&o.mesh_id);
-                self.scene.materials.remove(&o.material_id);
+            for id in panels {
+                if self
+                    .scene
+                    .objects
+                    .get(&id)
+                    .is_some_and(|o| o.collection == "shot" && o.tags.iter().any(|tag| tag == "backdrop"))
+                {
+                    let o = self.take_object(&id).unwrap();
+                    self.remove_mesh(&o.mesh_id);
+                    self.scene.materials.remove(&o.material_id);
+                    self.scene.ray_visibility.remove(&id);
+                }
             }
             for h in hidden {
                 if let Some(o) = self.scene.objects.get_mut(&h) {
@@ -604,6 +659,35 @@ impl SceneSession {
         for light in r.lights {
             if let Some(slot) = self.scene.lights.iter_mut().rev().find(|l| l.id == light.id) {
                 *slot = light;
+            }
+        }
+        if spec.preset.name == "white_studio" {
+            let bounds = shot::subject_box(&self.scene, ev, &spec.subject)?;
+            let center = bounds.center();
+            let radius = (bounds.diagonal() * 0.5).max(1e-6);
+            let cam = neoblender_kernel::camera_at(&self.scene, ev, Some(&spec.camera)).ok_or("missing shot camera")?;
+            let (front, right) = neoblender_kernel::camera_side_frame(
+                center,
+                Vec3::from_array(cam.position),
+                Vec3::from_array(cam.up_at(ev.frame)),
+            );
+            for (id, az, w, h, albedo) in cards(spec) {
+                let Some(panel) = self.scene.objects.get(&id).filter(|o| o.collection == "shot") else {
+                    continue;
+                };
+                let dir = neoblender_kernel::rig_direction(front, right, if spec.key_right { az } else { -az }, 0.);
+                let pose = Mat4::from_trs(
+                    center + dir * (2.1 * radius),
+                    Quat::from_axis_angle(Vec3::Z, dir.y.atan2(dir.x)),
+                    Vec3::new(1., 1., 1.),
+                );
+                let mesh = neoblender_kernel::make_box(0.01 * radius, w * radius, h * radius).transformed(&pose);
+                let mut mat = Material::preset("matte_white");
+                mat.name = id.clone();
+                mat.base_color = [albedo; 3];
+                mat.ior = 1.;
+                self.put_mesh(panel.mesh_id.clone(), mesh);
+                self.scene.materials.insert(id, mat);
             }
         }
         let mut hidden = Vec::new();

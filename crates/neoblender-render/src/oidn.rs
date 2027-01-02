@@ -29,10 +29,18 @@ pub(crate) mod commands {
         fn nb_oidn_window_end(handle: *mut c_void);
     }
 
+    // Verifying guides selects a different filter. Allow the benchmark
+    // build to observe the default still path without changing that choice.
+    pub(super) fn watching() -> bool {
+        ["OIDN_VERIFY_GUIDES", "OIDN_OBSERVE_COMMANDS"]
+            .iter()
+            .any(|key| neoblender_ir::envvar::var(key).as_deref() == Ok("1"))
+    }
+
     pub(crate) fn install(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            if neoblender_ir::envvar::var("OIDN_VERIFY_GUIDES").as_deref() == Ok("1") {
+            if watching() {
                 // SAFETY: the buffer is live for class lookup. No object pointer is retained.
                 unsafe { nb_oidn_watch_buffer(std::ptr::from_ref(cb).cast()) }
             }
@@ -264,6 +272,8 @@ fn api() -> Option<&'static Api> {
 }
 
 fn new_device(api: &'static Api, ty: i32, kind: &'static str) -> Option<Mutex<Device>> {
+    #[cfg(target_os = "macos")]
+    let _worker = (kind != "cpu").then(crate::metal_work::worker).transpose().ok()?;
     let dev = unsafe { (api.oidnNewDevice)(ty) };
     finish_device(api, dev, kind)
 }
@@ -273,8 +283,7 @@ fn finish_device(api: &'static Api, dev: Handle, kind: &'static str) -> Option<M
         return None;
     }
     unsafe { (api.oidnCommitDevice)(dev) };
-    let mut msg: *const c_char = std::ptr::null();
-    if unsafe { (api.oidnGetDeviceError)(dev, &mut msg) } != 0 {
+    if !unsafe { setup_ok(api, dev, kind) } {
         return None;
     }
     Some(Mutex::new(Device {
@@ -333,11 +342,9 @@ pub fn device_kind() -> Option<&'static str> {
 // GPU assist for long-running processes
 // ---------------------------------------------------------------------------------------------
 //
-// OIDN's Metal device denoises 640x480 in ~23 ms (CPU: ~75 ms, bound by the matrix unit, not by
-// cores), but compiling its kernels for an image size costs 0.15-2.4 s per size and process. A one-shot
-// CLI run can never win that back, so it stays on the CPU. A persistent process (MCP / HTTP server)
-// enables the assist: a new size is denoised on the CPU while a background thread builds and warms the
-// Metal plan; once that is ready, renders at that size use the GPU.
+// Persistent workers can denoise on the primary device while a new
+// Metal plan warms up. The two-view Mac still path selects its device
+// separately so a fresh CLI run, MCP and Studio make the same choice.
 
 static GPU_ASSIST: AtomicBool = AtomicBool::new(false);
 
@@ -349,9 +356,18 @@ pub fn enable_gpu_assist() {
     }
 }
 
-/// Back to the one-shot default: every render denoises on OIDN's primary device again.
+/// Disable the persistent worker's background assist for subsequent renders.
 pub fn disable_gpu_assist() {
     GPU_ASSIST.store(false, Ordering::Relaxed);
+}
+
+// Check both devices before bypassing the built-in Metal network. OIDN
+// needs a primary device even for a plan that prefers its Metal backend.
+#[cfg(target_os = "macos")]
+pub(crate) fn resident_metal_available(explicit: bool) -> bool {
+    (explicit || GPU_ASSIST.load(Ordering::Relaxed))
+        && device().is_some()
+        && gpu_device().is_some_and(|d| !explicit || d.lock().is_ok_and(|d| d.api.oidnSetFilterFloat.is_some()))
 }
 
 fn gpu_device() -> Option<&'static Mutex<Device>> {
@@ -366,6 +382,7 @@ fn gpu_device() -> Option<&'static Mutex<Device>> {
         #[cfg(target_os = "macos")]
         if neoblender_ir::envvar::var_os("OIDN_OWN_QUEUE").is_none() {
             if let (Some(f), Some(q)) = (api.oidnNewMetalDevice, crate::metal_pt::queue_ptr()) {
+                let _worker = crate::metal_work::worker().ok()?;
                 let dev = unsafe { f(&q, 1) };
                 if let Some(d) = finish_device(api, dev, "metal") {
                     return Some(d);
@@ -574,6 +591,10 @@ static BUILDING: Mutex<Vec<Key>> = Mutex::new(Vec::new());
 
 /// Build + warm a Metal plan for `key` on a background thread (at most one per key).
 fn spawn_gpu_build(key: Key) {
+    #[cfg(target_os = "macos")]
+    let Ok(worker) = crate::metal_work::worker() else {
+        return;
+    };
     {
         let Ok(mut b) = BUILDING.lock() else { return };
         if b.contains(&key) {
@@ -582,6 +603,8 @@ fn spawn_gpu_build(key: Key) {
         b.push(key);
     }
     std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let _worker = worker;
         if let Some(gd) = gpu_device() {
             if let Ok(mut d) = gd.lock() {
                 if !d.plans.iter().any(|plan| plan.key == key) {
@@ -733,7 +756,7 @@ impl Plan {
             if b.is_null() {
                 // The first allocation can fail before there is a plan to
                 // release. Consume its setup error on this same thread.
-                let _ = check_device(api, dev);
+                let _ = setup_ok(api, dev, kind);
                 return None;
             }
             Some(b)
@@ -762,7 +785,14 @@ impl Plan {
                 if level != 0 {
                     (api.oidnSetFilterInt)(f, c_quality.as_ptr(), level);
                 }
-                if let Some(mb) = cpu_filter_budget_mb(kind, key) {
+                let budget = if kind == "metal" && meter_still {
+                    // OIDN can otherwise hold several GiB per network
+                    // at UHD. Let it tile the RT networks internally.
+                    Some(if w * h > 2_097_152 { 384 } else { 768 })
+                } else {
+                    cpu_filter_budget_mb(kind, key)
+                };
+                if let Some(mb) = budget {
                     (api.oidnSetFilterInt)(f, c"maxMemoryMB".as_ptr(), mb);
                 }
             };
@@ -810,7 +840,7 @@ impl Plan {
         })();
         // Drain the setup error even if allocation returned a null handle.
         // Otherwise it can be mistaken for a later execution failure.
-        if check_device(api, dev).is_err() || ok.is_none() {
+        if !setup_ok(api, dev, kind) || ok.is_none() {
             plan.release(api);
             return None;
         }
@@ -822,6 +852,17 @@ impl Plan {
 enum PlanError {
     Unavailable,
     Device(String),
+}
+
+unsafe fn setup_ok(api: &Api, dev: Handle, _kind: &str) -> bool {
+    let status = check_device(api, dev);
+    #[cfg(target_os = "macos")]
+    if _kind == "metal" {
+        if let Err(PlanError::Device(message)) = &status {
+            crate::metal_work::setup_error(message);
+        }
+    }
+    status.is_ok()
 }
 
 unsafe fn check_device(api: &Api, dev: Handle) -> Result<(), PlanError> {
@@ -894,9 +935,13 @@ impl Drop for StillPlan {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn prepare_glass_plan(w: usize, h: usize) -> StillPlan {
+    let Ok(worker) = crate::metal_work::worker() else {
+        return StillPlan(None);
+    };
     let job = std::thread::Builder::new()
         .name("oidn-still-plan".into())
         .spawn(move || {
+            let _worker = worker;
             let start = std::time::Instant::now();
             let key: Key = (w, h, 6, Guides::BalancedPrefilter, true, true, None);
             if device().is_none() {
@@ -1091,6 +1136,7 @@ enum Execution {
     Fresh,
     Retain,
     MeterStill,
+    StillView { scale: u32, reverse: bool },
 }
 
 unsafe fn execute_plan(
@@ -1102,16 +1148,39 @@ unsafe fn execute_plan(
     normal: Option<&[[f32; 3]]>,
     execution: Execution,
 ) -> Result<Vec<[f32; 3]>, PlanError> {
+    // OIDN submits its own Metal buffers. Hold an admission through its
+    // synchronous execution (or explicit async fence), including readback.
+    #[cfg(target_os = "macos")]
+    let metal = if d.kind == "cpu" {
+        None
+    } else {
+        Some((
+            crate::metal_work::worker().map_err(PlanError::Device)?,
+            crate::metal_work::Epoch::current(),
+        ))
+    };
     // Scope includes filter setup, transfers, both guide prefilters and colour.
     // Count one physical command window for the entire film, across all tiles.
     #[cfg(all(target_os = "macos", feature = "bench-oidn-commands"))]
-    let _commands = (d.kind == "metal" && neoblender_ir::envvar::var("OIDN_VERIFY_GUIDES").as_deref() == Ok("1"))
-        .then(commands::Window::begin);
+    let _commands = (d.kind == "metal" && commands::watching()).then(commands::Window::begin);
     let api = d.api;
     let dev = d.dev;
     let dbg = neoblender_ir::envvar::var("OIDN_DEBUG").is_ok();
     let t0 = std::time::Instant::now();
-    let meter_still = execution == Execution::MeterStill;
+    let meter_still = matches!(execution, Execution::MeterStill | Execution::StillView { .. });
+    if matches!(execution, Execution::StillView { .. }) {
+        // Leave one metered Metal plan resident when the user changes
+        // film or region dimensions. Both orientations share it.
+        let mut i = 0;
+        while i < d.plans.len() {
+            let p = &d.plans[i];
+            if p.meter_still && p.key != key {
+                d.plans.remove(i).release(api);
+            } else {
+                i += 1;
+            }
+        }
+    }
     if let Some(i) = d
         .plans
         .iter()
@@ -1170,7 +1239,21 @@ unsafe fn execute_plan(
             execution == Execution::Warm,
         )
     } else {
-        execute_full(api, dev, d.kind, plan, color, albedo, normal, reuse, edit, dbg)
+        execute_full(
+            api, dev, d.kind, plan, color, albedo, normal, reuse, edit, dbg, execution,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let out = if let Some((mut worker, epoch)) = metal {
+        if let Err(PlanError::Device(message)) = &out {
+            worker.device_error(message);
+        }
+        out.and_then(|pixels| {
+            epoch.check().map_err(PlanError::Device)?;
+            crate::metal_work::checked_rgb(pixels).map_err(PlanError::Device)
+        })
+    } else {
+        out
     };
     // Discard the entire plan, including the guide snapshot, on failure.
     if out.is_err() {
@@ -1262,6 +1345,7 @@ unsafe fn execute_full(
     reuse: bool,
     edit: bool,
     dbg: bool,
+    execution: Execution,
 ) -> Result<Vec<[f32; 3]>, PlanError> {
     let key = plan.key;
     let t = std::time::Instant::now();
@@ -1269,16 +1353,29 @@ unsafe fn execute_full(
         // Use exactly the scale recorded for region edits. The library's
         // own reduction can round differently, enough to change an 8-bit
         // channel. Keep changing exposures out of the plan cache key.
-        let scale = crate::denoiser::oidn_autoexposure(key.0, key.1, color);
+        let scale = match execution {
+            Execution::StillView { scale, .. } => f32::from_bits(scale),
+            _ => crate::denoiser::oidn_autoexposure(key.0, key.1, color),
+        };
         let f = *plan.filters.last().ok_or(PlanError::Unavailable)?;
         (api.oidnSetFilterFloat.ok_or(PlanError::Unavailable)?)(f, c"inputScale".as_ptr(), scale);
         (api.oidnCommitFilter)(f);
         check_device(api, dev)?;
     }
-    let write = |b: Handle, v: &[[f32; 3]]| {
-        let (p, len) = as_bytes(v);
-        (api.oidnWriteBuffer)(b, 0, len, p);
-        check_device(api, dev)
+    // Upload the reverse view in bounded slices. At UHD this avoids
+    // allocating three more full RGB planes on the host (~285 MiB).
+    let mut scratch = Vec::new();
+    let mut write = |b: Handle, v: &[[f32; 3]]| {
+        let put = |offset, data: &[[f32; 3]]| {
+            let (p, len) = as_bytes(data);
+            (api.oidnWriteBuffer)(b, offset, len, p);
+            check_device(api, dev)
+        };
+        if matches!(execution, Execution::StillView { reverse: true, .. }) {
+            reverse_upload(v, &mut scratch, put)
+        } else {
+            put(0, v)
+        }
     };
     if let Some(bands) = plan.bands {
         // Only CPU BalancedPrefilter plans use bands. These plans never
@@ -1502,6 +1599,52 @@ fn warn_filter_error(error: String) -> Result<(), std::convert::Infallible> {
     Ok(())
 }
 
+fn reverse_upload<E>(
+    pixels: &[[f32; 3]],
+    scratch: &mut Vec<[f32; 3]>,
+    mut write: impl FnMut(usize, &[[f32; 3]]) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut offset = 0;
+    for block in pixels.rchunks(1 << 18) {
+        scratch.clear();
+        scratch.extend(block.iter().rev().copied());
+        write(offset, scratch)?;
+        offset += std::mem::size_of_val(block);
+    }
+    Ok(())
+}
+
+#[test]
+fn reverse_upload_rotates_across_partial_blocks_and_preserves_normal_basis() {
+    let input: Vec<_> = (0..(1 << 18) + 7).map(|i| [i as f32, -1., 0.5]).collect();
+    let mut output = Vec::new();
+    let mut scratch = Vec::new();
+    reverse_upload(&input, &mut scratch, |offset, block| {
+        assert_eq!(offset, output.len() * 12);
+        assert!(block.len() <= 1 << 18);
+        output.extend_from_slice(block);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert!(output.iter().eq(input.iter().rev()));
+}
+
+fn average_rotated(pixels: &mut [[f32; 3]], rotated: &[[f32; 3]]) {
+    debug_assert_eq!(pixels.len(), rotated.len());
+    for (p, q) in pixels.iter_mut().zip(rotated.iter().rev()) {
+        for c in 0..3 {
+            p[c] = 0.5 * (p[c] + q[c]);
+        }
+    }
+}
+
+#[test]
+fn rotated_still_keeps_hdr_and_odd_center() {
+    let mut pixels = [[1., 0., 0.], [2., 4., 8.], [8., 3., 7.]];
+    average_rotated(&mut pixels, &[[4., 3., 1.], [2., 2., 4.], [0., 2., 0.]]);
+    assert_eq!(pixels, [[0.5, 1., 0.], [2., 3., 6.], [6., 3., 4.]]);
+}
+
 /// Select the high-quality clean-guide network for difficult specular stills, without changing process environment.
 #[allow(clippy::too_many_arguments)]
 pub fn denoise_on_profile(
@@ -1588,6 +1731,7 @@ pub(crate) fn denoise_scaled<E>(
             | OidnDevice::PreferMetalCleanGuides
             | OidnDevice::PreferMetalPlane
             | OidnDevice::PreferMetalBalancedGuides
+            | OidnDevice::PreferMetalSymmetric
             | OidnDevice::PreferMetalPacked
             | OidnDevice::PreferMetalAlbedo
     ) && neoblender_ir::envvar::var_os("OIDN_DEVICE").is_none()
@@ -1598,7 +1742,9 @@ pub(crate) fn denoise_scaled<E>(
                 if quality && albedo.is_some() && normal.is_some() {
                     gpu_key.3 = match policy {
                         OidnDevice::PreferMetalCleanGuides | OidnDevice::PreferMetalPlane => Guides::Clean,
-                        OidnDevice::PreferMetalBalancedGuides => Guides::BalancedPrefilter,
+                        OidnDevice::PreferMetalBalancedGuides | OidnDevice::PreferMetalSymmetric => {
+                            Guides::BalancedPrefilter
+                        }
                         _ => key.3,
                     };
                 }
@@ -1676,7 +1822,29 @@ pub(crate) fn denoise_scaled<E>(
                         }
                     }
                 }
-                if let Some(out) = unsafe {
+                if policy == OidnDevice::PreferMetalSymmetric && gpu_key.3 == Guides::BalancedPrefilter {
+                    // Keep the frame meter fixed across crops and both
+                    // orientations. The second network sees shadows one
+                    // stop brighter. inputScale changes its noise model,
+                    // not the units of the linear HDR output.
+                    let scale = input_scale.unwrap_or_else(|| crate::denoiser::oidn_autoexposure(w, h, color));
+                    gpu_key.6 = None;
+                    let mut view = |reverse: bool| {
+                        let exposure = if reverse { scale * 2.0 } else { scale };
+                        let execution = Execution::StillView {
+                            scale: exposure.to_bits(),
+                            reverse,
+                        };
+                        let result = unsafe { execute_plan(&mut g, false, gpu_key, color, albedo, normal, execution) };
+                        checked_plan(g.kind, result, &on_error)
+                    };
+                    if let Some(mut out) = view(false)? {
+                        if let Some(second) = view(true)? {
+                            average_rotated(&mut out, &second);
+                            return Ok(Some((out, "metal")));
+                        }
+                    }
+                } else if let Some(out) = unsafe {
                     run(
                         &mut g,
                         policy == OidnDevice::Edit,

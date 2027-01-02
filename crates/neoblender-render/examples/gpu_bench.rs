@@ -4,6 +4,7 @@
 //   still: cargo run --release -p neoblender-render --features cuda --example gpu_bench -- still <scene.nb> <W> <H> <spp,spp,...> <runs> <out_dir>
 //          Renders the first timeline frame `runs` times per sample count (first run = cold for this size), writes
 //          <out_dir>/<stem>_<spp>spp.png and prints one JSON line per sample count.
+//          Append --with-png to include PNG writes or --seed N for independent quality checks.
 //   anim:  cargo run --release -p neoblender-render --features cuda --example gpu_bench -- anim <scene.nb> <W> <H> <spp> <out_dir> [every]
 //          Renders the whole timeline through the incremental animation renderer (scene resident on the GPU,
 //          acceleration-structure refits, temporal stability), writes every `every`-th frame as PNG and prints JSON.
@@ -11,6 +12,8 @@
 // Env: DENOISE=0 disables the denoiser; BENCH_DEVICE=cpu|gpu (default gpu); SEED (default 42);
 // BENCH_REQUIRE_GPU=1 requires GPU stills and an uninterrupted resident animation session.
 // BENCH_PNG_TIMING=1 also measures each still through PNG output.
+// BENCH_ANIM_PNG_TIMING=1 writes every frame inline (every=1). total_ms then includes
+// those writes, and warm_with_png_ms is the median frame through PNG after frame one.
 // HB_DEVICE / HB_DENOISER / HB_DEBUG / NB_ADAPTIVE as for the CLI.
 use std::path::Path;
 use std::time::Instant;
@@ -45,7 +48,7 @@ fn main() {
         eprintln!("BENCH_REQUIRE_GPU=1 requires BENCH_DEVICE=gpu");
         std::process::exit(1);
     }
-    let seed: u64 = std::env::var("SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(42);
+    let mut seed: u64 = std::env::var("SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(42);
     let stem = Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
     let t_eval = Instant::now();
     let src = std::fs::read_to_string(path).unwrap();
@@ -80,7 +83,23 @@ fn main() {
             };
             assert!(frame.is_finite(), "BENCH_FRAME must be finite");
             let ev = neoblender_kernel::evaluate_frame(scene, frame);
-            let time_png = std::env::var("BENCH_PNG_TIMING").as_deref() == Ok("1");
+            // Select the measurement boundary and holdout seed without
+            // injecting any environment variables into the renderer.
+            let mut time_png = std::env::var("BENCH_PNG_TIMING").as_deref() == Ok("1");
+            let mut flags = args[8..].iter();
+            while let Some(flag) = flags.next() {
+                match flag.as_str() {
+                    "--with-png" => time_png = true,
+                    "--seed" => {
+                        seed = flags
+                            .next()
+                            .expect("missing --seed value")
+                            .parse()
+                            .expect("invalid --seed")
+                    }
+                    _ => panic!("unknown still benchmark option {flag}"),
+                }
+            }
             for spp in spps {
                 let png = out.join(format!("{stem}_{spp}spp.png"));
                 let mut png_times = Vec::new();
@@ -161,7 +180,7 @@ fn main() {
                     "{}",
                     serde_json::json!({
                         "mode": "still", "scene": stem, "frame": frame, "glass_samples": opts.glass_samples, "w": w, "h": h, "spp": spp, "denoise": denoise,
-                        "device": st.device, "denoiser": st.denoiser, "first_ms": first,
+                        "device": st.device, "denoiser": st.denoiser, "optix_passes": st.optix_passes, "first_ms": first,
                         "first_trace_ms": first_trace, "first_denoise_ms": first_den,
                         "warm_with_png_ms": (!png_times.is_empty()).then(|| median(png_times)),
                         "warm_ms": median(times), "trace_ms": median(trace), "denoise_ms": median(den),
@@ -179,6 +198,8 @@ fn main() {
             // ONLY_EVERY=1: render just the frames that are written (references).
             let only = std::env::var("ONLY_EVERY").map(|v| v == "1").unwrap_or(false);
             assert!(every > 0, "frame interval must be positive");
+            let time_png = std::env::var("BENCH_ANIM_PNG_TIMING").as_deref() == Ok("1");
+            assert!(!time_png || every == 1, "animation PNG timing requires every=1");
             let nums: Vec<u32> = (s..=e).filter(|f| !only || (f - s) as usize % every == 0).collect();
             let frames: Vec<_> = nums
                 .iter()
@@ -193,6 +214,7 @@ fn main() {
                 std::process::exit(1);
             }
             let mut per = Vec::new();
+            let mut png_times = Vec::new();
             let mut imgs = Vec::new();
             let t1 = Instant::now();
             for (i, fr) in frames.iter().enumerate() {
@@ -203,7 +225,12 @@ fn main() {
                     std::process::exit(1);
                 }
                 per.push(t.elapsed().as_secs_f64() * 1e3);
-                if (nums[i] - s) as usize % every == 0 {
+                if time_png {
+                    img.save_png(&out.join(format!("{stem}_f{:03}.png", nums[i]))).unwrap();
+                    if i != 0 {
+                        png_times.push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                } else if (nums[i] - s) as usize % every == 0 {
                     imgs.push((nums[i], img));
                 }
             }
@@ -220,6 +247,7 @@ fn main() {
                     "cpu_frames": st.cpu_frames, "single_frame_gpu_frames": st.single_frame_gpu_frames,
                     "optix_frames": st.optix_frames, "denoiser": st.denoiser,
                     "total_ms": total_ms, "per_frame_median_ms": median(per.clone()),
+                    "warm_with_png_ms": (!png_times.is_empty()).then(|| median(png_times)),
                     "per_frame_first_ms": per.first().copied().unwrap_or(0.0),
                     "refits": st.refits, "builds": st.builds, "refit_gpu_ms": st.refit_gpu_ms,
                     "trace_gpu_ms": st.trace_gpu_ms, "denoise_gpu_ms": st.denoise_gpu_ms,

@@ -135,6 +135,7 @@ pub fn margin_for(denoiser: &str, adaptive_checks: u32) -> u32 {
         .unwrap_or(match denoiser {
             "none" => 0,
             "atrous" | "guided" => ATROUS_MARGIN,
+            "oidn-symmetric-metal" => UNET_PREFILTER_MARGIN + 4,
             "oidn-quality" | "oidn-quality-metal" | "oidn-still" => UNET_PREFILTER_MARGIN,
             _ => UNET_MARGIN,
         });
@@ -149,8 +150,20 @@ pub(crate) fn adaptive_checks(spp: u32, denoise: bool) -> u32 {
 
 /// The traced window: `region` grown by `margin`, edges inside the frame snapped outward to the 16-pixel grid.
 pub fn window_for(region: PixelRect, margin: u32, width: u32, height: u32) -> PixelRect {
+    aligned_window(region, margin, width, height, false)
+}
+
+// The reversed network pools from the opposite edge. Both offsets
+// from the frame must be multiples of 16, including on a 1080-row film.
+fn aligned_window(region: PixelRect, margin: u32, width: u32, height: u32, symmetric: bool) -> PixelRect {
     let lo = |v: u32| (v.saturating_sub(margin) / ALIGN) * ALIGN;
-    let hi = |v: u32, max: u32| v.saturating_add(margin).div_ceil(ALIGN).saturating_mul(ALIGN).min(max);
+    let hi = |v: u32, max: u32| {
+        if symmetric {
+            max - lo(max.saturating_sub(v))
+        } else {
+            v.saturating_add(margin).div_ceil(ALIGN).saturating_mul(ALIGN).min(max)
+        }
+    };
     let (x0, y0) = (lo(region.x).min(width), lo(region.y).min(height));
     let (x1, y1) = (
         hi(region.x.saturating_add(region.w), width),
@@ -215,6 +228,7 @@ fn settings(scene: &Scene, frame: &EvaluatedFrame, opts: &PathTraceOptions, back
     let (eye, target, up, cam) = resolve_camera(scene, frame, aspect, None);
     let denoise = opts.denoise && w >= 4 && h >= 4 && !crate::pathtracer::denoise_disabled_by_env();
     let spp = opts.samples.max(1);
+    let optix = opts.optix_still(scene);
     json!({
         "width": w,
         "height": h,
@@ -229,6 +243,9 @@ fn settings(scene: &Scene, frame: &EvaluatedFrame, opts: &PathTraceOptions, back
         "render_settings": (scene.cycles.is_none() && !scene.render_settings.is_default())
             .then_some(scene.render_settings),
         "denoise": denoise,
+        "optix_quality": opts.use_optix_quality(),
+        "optix_plan": optix,
+        "optix_adaptive": optix.adaptive(spp, denoise).map(|a| [a.threshold, a.min_samples as f32]),
         // A later process may have unset the flag when it opens this still.
         "guided_chroma": guided_chroma_requested().then_some(true),
         "view": format!("{:?}", opts.view),
@@ -330,6 +347,8 @@ pub fn remember_with_background(
     rec["device"] = json!(st.device);
     rec["denoiser"] = json!(st.denoiser);
     rec["denoise_scale"] = json!(st.denoise_scale);
+    rec["optix_passes"] = json!(st.optix_passes);
+    rec["optix_narrow_halo"] = json!(st.optix_narrow_halo);
     save_record(pixel_hash(img), &rec);
 }
 
@@ -363,6 +382,16 @@ fn same_value(a: Option<&Value>, b: Option<&Value>) -> bool {
 /// Differences between the last render's settings and this render's (empty when they agree).
 fn setting_mismatches(last: &Value, now: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    // Older records predate per-render sampler selection.
+    if last["device"] == "optix" {
+        if (last["optix_quality"] == true) != (now["optix_quality"] == true) {
+            out.push("OptiX sampler (--optix-quality or NB_OPTIX_QUALITY=0)".to_string());
+        } else if last["optix_quality"] == true
+            && (last["optix_plan"] != now["optix_plan"] || last["optix_adaptive"] != now["optix_adaptive"])
+        {
+            out.push("OptiX still sampling plan".to_string());
+        }
+    }
     if last["device"] == "cpu"
         && (now["has_bump"] == true || last["has_bump"] == true)
         && last["bump_revision"] != now["bump_revision"]
@@ -626,7 +655,23 @@ pub fn render_over_with_background(
         .as_ref()
         .map_or(0, |l| crate::look::region_margin(l, w, h));
     let border = background.border(scene, denoise).saturating_add(look);
-    let checks = adaptive_checks(opts.samples.max(1), denoise);
+    let symmetric = denoiser == "oidn-symmetric-metal";
+    let spp = opts.samples.max(1);
+    let mut checks = adaptive_checks(spp, denoise);
+    #[cfg(target_os = "macos")]
+    if symmetric {
+        // Allow for the earlier opaque convergence checks, including
+        // schedules that have no checks at this cap on the legacy path.
+        let early = crate::metal_pt::quality_adaptive(spp, None);
+        checks = checks.max(early.map_or(0, |a| a.checks_before(opts.samples)));
+    }
+    // Without a record, cover either backend. A crop must include the
+    // neighbourhood of every extra OptiX convergence check.
+    if record.as_ref().is_none_or(|r| r["device"] == "optix") {
+        if let Some(a) = opts.optix_still(scene).adaptive(spp, denoise) {
+            checks = checks.max(a.checks_before(spp));
+        }
+    }
     let defocus = if !now["defocus_revision"].is_null() && matches!(denoiser.as_str(), "atrous" | "guided") {
         crate::pathtracer::defocus::SUPPORT
     } else {
@@ -635,9 +680,20 @@ pub fn render_over_with_background(
     let margin = margin_for(&denoiser, checks)
         .saturating_add(defocus)
         .saturating_add(border);
-    let window = window_for(region, margin, w, h);
+    let mut window = aligned_window(region, margin, w, h, symmetric);
+    // The second network invocation starts at the opposite corner. Align
+    // its pooling grid too, even when a film side is not a multiple of 16.
+    if record.as_ref().is_some_and(|r| r["optix_passes"] == 2) {
+        window.w += (w - window.x - window.w) % ALIGN;
+        window.h += (h - window.y - window.h) % ALIGN;
+    }
     let ropts = PathTraceOptions {
         window: Some(window),
+        optix_narrow_halo: record.as_ref().and_then(|r| r["optix_narrow_halo"].as_bool()),
+        optix_passes: record
+            .as_ref()
+            .and_then(|r| r["optix_passes"].as_u64())
+            .and_then(|p| u32::try_from(p).ok()),
         denoise_scale: record
             .as_ref()
             .and_then(|r| r["denoise_scale"].as_f64())
@@ -665,7 +721,9 @@ pub fn render_over_with_background(
                 stats.denoiser,
                 base_path.display()
             );
-            if stats.denoiser == "oidn-still"
+            if symmetric
+                || stats.denoiser == "oidn-symmetric-metal"
+                || stats.denoiser == "oidn-still"
                 || last_dn == "oidn-still"
                 || !(stats.denoiser.starts_with("oidn") && last_dn.starts_with("oidn"))
             {
@@ -702,6 +760,8 @@ pub fn render_over_with_background(
         r["device"] = json!(stats.device);
         r["denoiser"] = json!(stats.denoiser);
         r["denoise_scale"] = Value::Null;
+        r["optix_passes"] = json!(stats.optix_passes);
+        r["optix_narrow_halo"] = json!(stats.optix_narrow_halo);
         r
     });
     save_record(composite_hash, &rec);
@@ -765,6 +825,57 @@ pub fn revert(out: &Path) -> Result<PixelRect, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_same_optix_sampler_for_region() {
+        let legacy = json!({"device": "optix"});
+        let standard = json!({"device": "optix", "optix_quality": false});
+        let quality = json!({"device": "optix", "optix_quality": true});
+        assert!(setting_mismatches(&legacy, &standard).is_empty());
+        assert!(setting_mismatches(&quality, &quality).is_empty());
+        for (a, b) in [(&legacy, &quality), (&quality, &standard), (&standard, &quality)] {
+            assert_eq!(
+                setting_mismatches(a, b),
+                ["OptiX sampler (--optix-quality or NB_OPTIX_QUALITY=0)"]
+            );
+        }
+        assert!(setting_mismatches(&json!({"device": "cpu"}), &quality).is_empty());
+        let mut fresh = quality.clone();
+        fresh["optix_plan"] = json!("Uniform");
+        assert_eq!(setting_mismatches(&quality, &fresh), ["OptiX still sampling plan"]);
+        assert_eq!(setting_mismatches(&fresh, &quality), ["OptiX still sampling plan"]);
+        let mut other = fresh.clone();
+        other["optix_adaptive"] = json!([0.05, 8]);
+        assert_eq!(setting_mismatches(&fresh, &other), ["OptiX still sampling plan"]);
+    }
+
+    #[test]
+    fn optix_policy_uses_whole_film_and_not_seed_or_patch_size() {
+        use crate::pathtracer::OptixStill;
+        let mut scene = Scene::default();
+        scene.environment.preset = neoblender_ir::EnvPreset::Solid;
+        let mut opts = PathTraceOptions {
+            optix_quality: true,
+            width: 1920,
+            height: 1080,
+            samples: 16,
+            ..Default::default()
+        };
+        assert_eq!(opts.optix_still(&scene), OptixStill::Compact);
+        opts.width *= 2;
+        opts.height *= 2;
+        assert_eq!(opts.optix_still(&scene), OptixStill::Uniform);
+        scene.environment.hdri_path = Some("environment.exr".into());
+        assert_eq!(opts.optix_still(&scene), OptixStill::Ordered);
+        opts.window = Some(PixelRect {
+            x: 1,
+            y: 2,
+            w: 100,
+            h: 100,
+        });
+        opts.seed = u64::MAX;
+        assert_eq!(opts.optix_still(&scene), OptixStill::Ordered);
+    }
 
     fn img(w: u32, h: u32, seed: u8) -> ImageBuffer {
         let mut i = ImageBuffer::new(w, h, [0, 0, 0, 255]);
@@ -860,6 +971,26 @@ mod tests {
             "1.5,2,3,4",
         ] {
             assert!(parse_region(bad, 800, 600).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn symmetric_window_preserves_both_pooling_origins() {
+        for (w, h) in [(1920, 1080), (1937, 1085), (3840, 2160)] {
+            let rect = PixelRect {
+                x: 381,
+                y: 400,
+                w: 611,
+                h: 237,
+            };
+            let margin = margin_for("oidn-symmetric-metal", 3);
+            let win = aligned_window(rect, margin, w, h, true);
+            assert!(win.x + margin <= rect.x && win.y + margin <= rect.y);
+            assert!(win.x + win.w >= rect.x + rect.w + margin);
+            assert!(win.y + win.h >= rect.y + rect.h + margin);
+            for offset in [win.x, win.y, w - win.x - win.w, h - win.y - win.h] {
+                assert_eq!(offset % ALIGN, 0);
+            }
         }
     }
 

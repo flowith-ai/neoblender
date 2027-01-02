@@ -51,7 +51,7 @@ fn run_probe<T: Copy>(code: &str, cases: &[T], [width, height, depth]: [usize; 3
             },
         );
         enc.endEncoding();
-        cb.commit();
+        crate::metal_work::commit(&cb).unwrap();
         cb.waitUntilCompleted();
         assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
         // SAFETY: all writes are complete and visible in shared memory.

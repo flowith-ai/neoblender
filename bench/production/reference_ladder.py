@@ -2,7 +2,6 @@
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import math
@@ -190,6 +189,10 @@ def main():
     p.add_argument("names", nargs="+", choices=list(PLANS))
     p.add_argument("--batches", type=int, help="limit the number of new leases for a smoke test")
     args = p.parse_args()
+    if quiet is None:
+        p.error("guarded reference runs require macOS")
+    import fcntl
+
     root = args.folder.resolve()
     if ROOT not in root.parents:
         p.error("use a fresh subfolder of target/production")

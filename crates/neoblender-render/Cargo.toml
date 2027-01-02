@@ -26,8 +26,8 @@ neoblender-dsl = { path = "../neoblender-dsl" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "0.3", default-features = false, features = ["block2"], optional = true }
-libc = { version = "0.2", optional = true }
-block2 = { version = "0.6", optional = true }
+libc = "0.2"
+block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
@@ -43,7 +43,7 @@ bench-oidn-commands = ["bench-linear", "dep:cc"]
 huge-optical-probe = ["huge-scenes"]
 # Bundle the default still libraries on macOS. Unavailable tools fall back to runtime compilation.
 still-metallib = ["dep:dispatch2"]
-huge-scenes = ["dep:libc", "dep:block2", "dep:dispatch2"]
+huge-scenes = ["dep:dispatch2"]
 # Work counts for walk_bvh4. Never enabled for timing measurements.
 bench-traversal = []
 # NVIDIA backend: OptiX (RT cores) + CUDA path tracer and OptiX denoiser (`src/cuda_pt.rs`, `src/cuda/`).

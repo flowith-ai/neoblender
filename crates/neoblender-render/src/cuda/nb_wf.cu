@@ -194,7 +194,7 @@ extern "C" __global__ void wf_resolve() {
 // stopped (acc_h.w != 0) stay converged.
 extern "C" __global__ void nb_adapt_check(const float4 *__restrict__ acc_c, const float4 *__restrict__ acc_a,
                                           const float4 *__restrict__ acc_h, uint8_t *__restrict__ own, uint32_t npx,
-                                          float threshold) {
+                                          float threshold, unsigned tail) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= npx) return;
     float4 h = acc_h[i];
@@ -206,14 +206,19 @@ extern "C" __global__ void nb_adapt_check(const float4 *__restrict__ acc_c, cons
     float k = 1.0f / fmaxf(acc_a[i].w, 1.0f);
     float diff = fabsf(c.x - 2.0f * h.x) + fabsf(c.y - 2.0f * h.y) + fabsf(c.z - 2.0f * h.z);
     float intensity = fmaxf((c.x + c.y + c.z) * k, 0.0f);
-    own[i] = diff * k / (1e-4f + sqrtf(intensity)) < threshold ? 1u : 0u;
+    float error = diff * k / (1e-4f + sqrtf(intensity));
+    // At the last check, distinguish an isolated near miss from a
+    // high-energy path. Both continue sampling the pixel itself.
+    own[i] = error < threshold ? 1u : tail && error < 1.5f * threshold ? 2u : 0u;
 }
 
-// Adaptive sampling, step 2 (crate::adaptive::dilate): a pixel stops only when it and its 8 neighbours have
-// converged; the pixels that keep sampling are appended to `act` (count in *count).
+// Adaptive sampling, step 2 (crate::adaptive::dilate). The ordinary pass
+// keeps all eight neighbours of each unconverged pixel sampling. A short
+// denoised still can repeat this step with isolated near misses excluded
+// from dilation. Both passes read the same immutable convergence map.
 extern "C" __global__ void nb_adapt_dilate(const uint8_t *__restrict__ own, float4 *__restrict__ acc_h,
                                            uint32_t *__restrict__ act, uint32_t *__restrict__ count, uint32_t w,
-                                           uint32_t h) {
+                                           uint32_t h, unsigned narrow) {
     const uint32_t npx = w * h;
     const uint32_t stride = gridDim.x * blockDim.x;
     const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -222,16 +227,21 @@ extern "C" __global__ void nb_adapt_dilate(const uint8_t *__restrict__ own, floa
         bool live = false;
         if (i < npx) {
             uint32_t x = i % w, y = i / w;
-            bool c = true;
+            bool c = own[i] == 1u;
+            unsigned marginal = 0u;
             for (int dy = -1; dy <= 1; dy++) {
                 int yy = (int)y + dy;
                 if (yy < 0 || yy >= (int)h) continue;
                 for (int dx = -1; dx <= 1; dx++) {
                     int xx = (int)x + dx;
                     if (xx < 0 || xx >= (int)w) continue;
-                    c = c && own[(uint32_t)yy * w + (uint32_t)xx] != 0u;
+                    uint8_t state = own[(uint32_t)yy * w + (uint32_t)xx];
+                    c = c && state != 0u;
+                    marginal += state == 2u;
                 }
             }
+            // Keep the full halo for clusters and for every strong outlier.
+            c = c && marginal <= narrow;
             acc_h[i].w = c ? 1.0f : 0.0f;
             live = !c;
         }
@@ -494,4 +504,27 @@ extern "C" __global__ void nb_temporal_keep(const float *__restrict__ alb, const
     prev_alb[3 * i] = alb[3 * i]; prev_alb[3 * i + 1] = alb[3 * i + 1]; prev_alb[3 * i + 2] = alb[3 * i + 2];
     prev_nrm[3 * i] = n.x; prev_nrm[3 * i + 1] = n.y; prev_nrm[3 * i + 2] = n.z;
     prev_depth[i] = depth[i];
+}
+
+// A 180-degree rotation is an in-place permutation, including for odd
+// dimensions. Camera-space normals rotate with the image, not the scene.
+extern "C" __global__ void nb_rotate_guides(float4 *color, float4 *albedo, float4 *normal, uint32_t size) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size + 1) / 2) return;
+    uint32_t j = size - 1 - i;
+    float4 c = color[i], a = albedo[i], n = normal[i], m = normal[j];
+    color[i] = color[j]; color[j] = c;
+    albedo[i] = albedo[j]; albedo[j] = a;
+    normal[i] = make_float4(-m.x, -m.y, m.z, m.w);
+    normal[j] = make_float4(-n.x, -n.y, n.z, n.w);
+}
+
+// Undo the rotation and average in linear HDR, before any display transform.
+extern "C" __global__ void nb_average_rotated(const float4 *src, float *dst, uint32_t size) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    float4 v = src[size - 1 - i];
+    dst[3 * i] = (dst[3 * i] + v.x) * 0.5f;
+    dst[3 * i + 1] = (dst[3 * i + 1] + v.y) * 0.5f;
+    dst[3 * i + 2] = (dst[3 * i + 2] + v.z) * 0.5f;
 }

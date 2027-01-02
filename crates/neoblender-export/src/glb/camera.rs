@@ -1,7 +1,7 @@
 //! Camera channels use the same clip clock as node transforms. A linear
 //! change in millimetres gives a nonlinear change in vertical field of view.
 use super::{animation, view_pose};
-use neoblender_ir::{AnimTrack, Camera, CameraOptics, Easing, Keyframe, Scene, Timeline};
+use neoblender_ir::{AnimTrack, Camera, CameraOptics, Easing, Keyframe, Quat, Scene, Timeline, Vec3};
 use neoblender_kernel::{camera_at, FrameSampler};
 use serde_json::{json, Value};
 
@@ -56,9 +56,9 @@ impl<'a> Shot<'a> {
 
     /// Only automatic framing needs evaluated geometry. Zoom must leave
     /// the original lens in place while the kernel computes the distance.
-    pub fn pose(&self, scene: &Scene, frames: &mut FrameSampler<'_>, f: f64) -> ([f64; 3], [f64; 4]) {
+    fn eye_target(&self, scene: &Scene, frames: &mut FrameSampler<'_>, f: f64) -> ([f64; 3], [f64; 3]) {
         let c = self.camera;
-        let (p, t) = if self.auto {
+        if self.auto {
             let evaluated = camera_at(scene, frames.sample(f), Some(&c.id)).expect("camera belongs to the scene");
             (evaluated.position, evaluated.target)
         } else {
@@ -66,18 +66,64 @@ impl<'a> Shot<'a> {
                 self.position.and_then(|tr| tr.sample(f)).unwrap_or(c.position),
                 self.target.and_then(|tr| tr.sample(f)).unwrap_or(c.target),
             )
-        };
-        (p, view_pose(p, t, c.up_at(f)))
+        }
     }
 
-    pub fn pose_times(&self, clip: &animation::Plan<'_>, timeline: &Timeline) -> Result<Vec<(f32, f64)>, String> {
-        times(
+    pub fn pose(&self, scene: &Scene, frames: &mut FrameSampler<'_>, f: f64) -> ([f64; 3], [f64; 4]) {
+        let (p, t) = self.eye_target(scene, frames, f);
+        (p, view_pose(p, t, self.camera.up_at(f)))
+    }
+
+    fn has_roll(&self) -> bool {
+        !self.camera.up_keys.is_empty() || self.camera.up != [0., 0., 1.]
+    }
+
+    pub fn pose_times(
+        &self,
+        clip: &animation::Plan<'_>,
+        scene: &Scene,
+        frames: &mut FrameSampler<'_>,
+    ) -> Result<Vec<(f32, f64)>, String> {
+        let mut points = times(
             clip,
-            timeline,
+            &scene.timeline,
             [self.position, self.target].into_iter().flatten(),
             &self.camera.up_keys,
             false,
-        )
+        )?;
+        // Even world-up shots can roll abruptly when the renderer switches
+        // reference axes overhead. Test the closest approach to the Z axis
+        // between samples, without retiming ordinary unrolled camera paths.
+        let mut crosses_pole = || {
+            let mut previous = None;
+            points.iter().any(|&(_, f)| {
+                let (p, t) = self.eye_target(scene, frames, f);
+                let v = Vec3::from_array(p) - Vec3::from_array(t);
+                let a = previous.replace(v).unwrap_or(v);
+                let xy = Vec3::new(v.x - a.x, v.y - a.y, 0.);
+                let closest = a.lerp(v, (-a.dot(xy) / xy.length_sq().max(1e-30)).clamp(0., 1.));
+                closest.z * closest.z > 0.998001 * closest.length_sq()
+            })
+        };
+        if self.has_roll() || crosses_pole() {
+            // glTF SLERPs orientations. The IR interpolates eye, target and
+            // up separately. A symmetric roll can agree at the midpoint
+            // but disagree on both sides, so probe the quarters as well.
+            let mut rotation = |frame| {
+                let [x, y, z, w] = self.pose(scene, frames, frame).1;
+                Quat { x, y, z, w }
+            };
+            refine(clip, &mut points, |a, b| {
+                let (qa, qb) = (rotation(a), rotation(b));
+                [0.25, 0.5, 0.75].into_iter().any(|t| {
+                    let p = qa.slerp(qb, t);
+                    let q = rotation(a + (b - a) * t);
+                    // Absolute dot is cos(half the angular error), independent of sign.
+                    (p.x * q.x + p.y * q.y + p.z * q.z + p.w * q.w).abs() < 0.002_f64.to_radians().cos()
+                })
+            })?;
+        }
+        Ok(points)
     }
 
     /// Keep core glTF usable without KHR_animation_pointer and retain the
@@ -124,13 +170,27 @@ impl<'a> Shot<'a> {
             return Ok(None);
         }
         let step = keys.windows(2).all(|pair| matches!(pair[0].easing, Easing::Step));
-        let times = times(clip, timeline, [lens], &[], step)?;
+        let mut times = times(clip, timeline, [lens], &[], step)?;
         let mut camera = self.camera.clone();
-        let mut points = Vec::with_capacity(times.len());
-        for (time, frame) in times {
+        let focal = |frame| {
             let mut optics = CameraOptics::default();
             optics.sample_track(lens, frame);
-            camera.lens_mm = optics.lens_mm.unwrap_or(self.camera.lens_mm);
+            optics.lens_mm.unwrap_or(self.camera.lens_mm)
+        };
+        if self.has_roll() && !step {
+            // Keep a simultaneous zoom in sync at shutter samples. Linear
+            // interpolation of yfov is nonlinear in millimetres.
+            let half = camera.sensor_width_mm / (2. * aspect);
+            refine(clip, &mut times, |a, b| {
+                let (x, y) = ((half / focal(a)).atan(), (half / focal(b)).atan());
+                [0.25, 0.5, 0.75]
+                    .into_iter()
+                    .any(|t| (half / (x + (y - x) * t).tan() - focal(a + (b - a) * t)).abs() > 0.0001)
+            })?;
+        }
+        let mut points = Vec::with_capacity(times.len());
+        for (time, frame) in times {
+            camera.lens_mm = focal(frame);
             points.push((time, yfov(&camera, aspect)? as f32));
         }
         // Clipping may leave only a constant hold. Avoid allocating any
@@ -148,6 +208,33 @@ fn yfov(camera: &Camera, aspect: f64) -> Result<f64, String> {
         return Err(format!("invalid vertical field of view for camera '{}'", camera.id));
     }
     Ok(value)
+}
+
+/// Subdivide only where glTF interpolation diverges. Never split
+/// adjacent f32 times (in particular the two sides of a cut).
+fn refine(
+    clip: &animation::Plan<'_>,
+    points: &mut Vec<(f32, f64)>,
+    mut split: impl FnMut(f64, f64) -> bool,
+) -> Result<(), String> {
+    let mut pending = std::mem::take(points);
+    pending.reverse();
+    while let Some((t, f)) = pending.pop() {
+        if let Some(&(next, end)) = pending.last() {
+            let mid = (f + end) * 0.5;
+            let time = clip.seconds(mid)?;
+            if t < time && time < next && split(f, end) {
+                if points.len() + pending.len() + 1 >= animation::MAX_CAMERA_SAMPLES {
+                    return Err("too many GLB camera samples. Shorten the timeline or simplify the keys".into());
+                }
+                pending.push((time, mid));
+                pending.push((t, f));
+                continue;
+            }
+        }
+        points.push((t, f));
+    }
+    Ok(())
 }
 
 /// Keep exact integer frames, clipped ends, and subframe key boundaries.

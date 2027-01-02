@@ -22,6 +22,8 @@ mod cache_dir;
 pub use cache_dir::use_portable_math_cache;
 mod clock;
 mod contact_pair;
+#[cfg(any(feature = "cuda", test))]
+mod cuda_env;
 #[cfg(feature = "cuda")]
 mod cuda_pt;
 pub mod cycles_tex;
@@ -50,7 +52,11 @@ mod metal_post;
 mod metal_pt;
 #[cfg(target_os = "macos")]
 mod metal_still;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod metal_work;
 pub mod microfacet;
+mod recovery;
 pub mod sampler;
 mod schedule;
 pub use schedule::ScheduleStats;
@@ -58,8 +64,11 @@ pub mod tonemap;
 // No dlopen on wasm32: the stub always reports OIDN unavailable, so the A-Trous fallback is used.
 #[cfg(all(feature = "huge-scenes", target_os = "macos"))]
 pub mod huge;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(feature = "cuda", nb_cuda_built)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod material_nodes;
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub use cuda_pt::project as optix_project;
 #[cfg_attr(target_arch = "wasm32", path = "oidn_wasm.rs")]
 pub mod oidn;
 pub mod outline;
@@ -599,6 +608,78 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_fault_rejects_successful_still_movie_and_filter_readbacks() {
+        use crate::metal_work::{FAULT_ON_SUBMIT, RESET_ON_SUBMIT};
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        let scene = build_rich_test_scene();
+        let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+        let opts = PathTraceOptions {
+            width: 96,
+            height: 64,
+            samples: 8,
+            denoise: false,
+            device: RenderDevice::Gpu,
+            ..Default::default()
+        };
+
+        // All of the actual commands succeed. A fault from an overlapping
+        // producer must still prevent that operation from returning pixels.
+        let still = || render_pathtrace_gpu_only(&scene, &frame, &opts);
+        let reference = still().unwrap().0;
+        FAULT_ON_SUBMIT.set(true);
+        let error = still().err().expect("accepted stale still");
+        assert!(error.contains("discarding GPU output"), "{error}");
+        assert!(reference.rgba == still().unwrap().0.rgba);
+
+        // This time report a reset, including one through Auto (the
+        // default CLI, daemon and Studio film policy). Keep the same seed.
+        for (device, denoise) in [(RenderDevice::Gpu, false), (RenderDevice::Auto, true)] {
+            let opts = PathTraceOptions {
+                device,
+                denoise,
+                ..opts.clone()
+            };
+            let render = || FilmBackground::Scene.render(&scene, &frame, &opts).unwrap();
+            let expected = render().0;
+            RESET_ON_SUBMIT.set(true);
+            let (recovered, stats) = render();
+            assert!(!RESET_ON_SUBMIT.get());
+            assert_eq!(stats.device, "metal");
+            assert!(expected.rgba == recovered.rgba, "reset changed still pixels");
+        }
+
+        let plane = vec![[0.5; 3]; 96 * 64];
+        let filter = || denoise_metal_nn(96, 64, &plane, &plane, &plane);
+        FAULT_ON_SUBMIT.set(true);
+        let error = filter().unwrap_err();
+        assert!(error.contains("discarding GPU output"), "{error}");
+        filter().unwrap();
+
+        for deferred in [false, true] {
+            let mut video = AnimSequenceRenderer::new_for_video(
+                &scene,
+                &frame,
+                96,
+                64,
+                8,
+                true,
+                true,
+                false,
+                true,
+                RenderDevice::Gpu,
+            );
+            FAULT_ON_SUBMIT.set(true);
+            let rendered = video.try_gpu_frame(&scene, &frame, None, &[], 0, deferred);
+            let result = rendered.and_then(|pending| video.take_postprocess().finish_for_video(pending, true));
+            let error = result.err().expect("accepted stale movie frame");
+            assert!(error.contains("discarding GPU output"), "{error}");
+        }
+    }
+
     /// The Metal and NVIDIA kernels are ports of the CPU tracer with the same sampler, so they must give the same
     /// image up to float rounding (glass, alpha, emission, procedural bump, DoF all exercised).
     #[cfg(any(target_os = "macos", feature = "cuda"))]
@@ -645,6 +726,199 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn coated_scene() -> Scene {
+        let mut scene = build_rich_test_scene();
+        for mat in scene.materials.values_mut() {
+            *mat = Material::preset("car_paint");
+            mat.clearcoat = 1.;
+            mat.metallic = 0.;
+            mat.roughness = 0.38;
+        }
+        scene
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_cpu_coating_matches_explicit_transport_defaults() {
+        let mut scene = coated_scene();
+        let opts = PathTraceOptions {
+            width: 96,
+            height: 64,
+            samples: 16,
+            seed: 9,
+            device: crate::RenderDevice::Cpu,
+            denoise: false,
+            ..Default::default()
+        };
+        let draw = |s: &Scene| {
+            let frame = evaluate_static(s, 0., &BTreeMap::new());
+            let (img, stats) = render_pathtrace_with_stats(s, &frame, &opts);
+            assert_eq!(stats.device, "cpu");
+            img.rgba
+        };
+        let ordinary = draw(&scene);
+        scene.render_settings.clamp_indirect = Some(10.);
+        scene.render_settings.filter_glossy = Some(1.);
+        let explicit = draw(&scene);
+        let changed = ordinary.iter().zip(explicit).filter(|(a, b)| **a != *b).count();
+        assert_eq!(changed, 0, "pinning existing defaults changed the coat");
+    }
+
+    // Compare the same camera, pose and sequence before temporal filtering,
+    // denoising or video encoding can introduce their own image differences.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compare_coated_movie(device: RenderDevice) -> ImageBuffer {
+        let mut scene = coated_scene();
+        let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+        let opts = PathTraceOptions {
+            width: 96,
+            height: 64,
+            // Give the independent, undenoised CPU/Metal comparison
+            // enough samples to resolve the glossy secondary paths.
+            samples: 128,
+            seed: 42,
+            device,
+            denoise: false,
+            ..Default::default()
+        };
+        let (still, stats) = render_pathtrace_with_stats(&scene, &frame, &opts);
+        let make_renderer = |s: &Scene| {
+            AnimSequenceRenderer::new_for_video(
+                s,
+                &frame,
+                opts.width,
+                opts.height,
+                opts.samples,
+                false,
+                false,
+                false,
+                false,
+                device,
+            )
+        };
+        let mut renderer = make_renderer(&scene);
+        let movie = renderer.render_frame(&scene, &frame, None, &[], 0);
+        if device == RenderDevice::Gpu {
+            assert_eq!(stats.device, "metal");
+            assert!(renderer.stats.used_gpu);
+            assert_eq!(renderer.stats.cpu_frames, 0);
+        } else {
+            assert_eq!(stats.device, "cpu");
+            assert_eq!(renderer.stats.cpu_frames, 1);
+        }
+        let check = |movie: &ImageBuffer| {
+            assert_eq!(still.rgba.len(), movie.rgba.len());
+            let mut worst = 0.;
+            for y in (0..opts.height as usize).step_by(16) {
+                for x in (0..opts.width as usize).step_by(16) {
+                    let mut delta = 0i32;
+                    for j in y..y + 16 {
+                        for i in x..x + 16 {
+                            for c in 0..3 {
+                                let k = (j * opts.width as usize + i) * 4 + c;
+                                delta += i32::from(movie.rgba[k]) - i32::from(still.rgba[k]);
+                            }
+                        }
+                    }
+                    worst = f64::max(worst, f64::from(delta.abs()) / (16. * 16. * 3.));
+                }
+            }
+            assert!(
+                worst < 1.,
+                "{device:?} coated movie differs by {worst:.3} levels in a 16x16 patch"
+            );
+        };
+        check(&movie);
+
+        if device == RenderDevice::Gpu {
+            // A movie without a resident session falls back to one GPU
+            // exposure at a time. Exercise it without inducing a GPU error.
+            let pending = renderer.trace_exposure(&scene, &frame, std::iter::empty(), 0);
+            let crate::pathtracer::PendingAnimFrame::Ready(image) = pending else {
+                panic!("expected a synchronous movie frame");
+            };
+            assert_eq!(renderer.stats.single_frame_gpu_frames, 1);
+            check(&image);
+        } else {
+            // Distinct poses take the streamed shutter path. Pinning the
+            // existing defaults should not change any pixel there either.
+            let mut poses = [frame.clone(), frame.clone()];
+            poses[1].camera_pos[0] += 0.1;
+            let shutter = renderer.render_frame(&scene, &frame, None, &poses, 0);
+            scene.render_settings.clamp_indirect = Some(10.);
+            scene.render_settings.filter_glossy = Some(1.);
+            let pinned = make_renderer(&scene).render_frame(&scene, &frame, None, &poses, 0);
+            assert!(shutter.rgba == pinned.rgba, "CPU shutter changed the coating");
+        }
+        movie
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cpu_coated_movie_matches_still_at_same_time() {
+        compare_coated_movie(RenderDevice::Cpu);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_matches_cpu_and_still_for_coated_movie() {
+        if crate::gpu_device_name().is_none() {
+            eprintln!("no Metal device for coated movie test");
+            return;
+        }
+        let gpu = compare_coated_movie(RenderDevice::Gpu);
+        let cpu = compare_coated_movie(RenderDevice::Cpu);
+        let error = cpu
+            .rgba
+            .chunks_exact(4)
+            .zip(gpu.rgba.chunks_exact(4))
+            .flat_map(|(a, b)| (0..3).map(move |c| f64::from(a[c].abs_diff(b[c])).powi(2)))
+            .sum::<f64>();
+        let mse = error / (cpu.rgba.len() / 4 * 3) as f64;
+        let psnr = 10. * (255. * 255. / mse.max(1e-12)).log10();
+        eprintln!("Coated movie CPU and Metal: {psnr:.2} dB");
+        assert!(psnr > 38., "coated movie differs between devices: {psnr:.2} dB");
+    }
+
+    // Pinning the two existing defaults used to change the transport
+    // convention on raw Metal stills, even with an identical camera,
+    // mesh and sampling sequence. A coat makes this easy to detect.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_raw_still_matches_explicit_coating_defaults() {
+        if !crate::metal_pt::still_memory_available(512 * 512)
+            || neoblender_ir::envvar::var("METAL_QUALITY").as_deref() == Ok("0")
+        {
+            return;
+        }
+        let mut scene = coated_scene();
+        let opts = PathTraceOptions {
+            width: 512,
+            height: 512,
+            samples: 16,
+            seed: 9,
+            device: crate::RenderDevice::Gpu,
+            denoise: false,
+            ..Default::default()
+        };
+        let draw = |s: &Scene| {
+            let frame = evaluate_static(s, 0., &BTreeMap::new());
+            let (img, stats) = crate::render_pathtrace_gpu_only(s, &frame, &opts).unwrap();
+            assert_eq!(stats.device, "metal");
+            img.rgba
+        };
+        let raw = draw(&scene);
+        scene.render_settings.clamp_indirect = Some(10.);
+        scene.render_settings.filter_glossy = Some(1.);
+        let pinned = draw(&scene);
+        let error: u64 = raw.iter().zip(&pinned).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        assert!(
+            error * 100 < raw.len() as u64,
+            "coating changed by {error} levels in total"
+        );
+    }
+
     /// The part of `img` at `r` (region renders compare windows with crops of the full frame).
     fn crop_of(img: &ImageBuffer, r: PixelRect) -> Vec<u8> {
         region::crop(img, r).rgba
@@ -667,7 +941,6 @@ mod tests {
         if crate::gpu_device_name().is_some() {
             devices.push(crate::RenderDevice::Gpu);
         }
-        let mut windows = Vec::new();
         for device in devices {
             for adaptive in [false, true] {
                 let opts = PathTraceOptions {
@@ -701,20 +974,50 @@ mod tests {
                 crate::adaptive::TEST_THRESHOLD.with(|c| c.set(None));
                 assert_eq!((part.width, part.height), (traced.w, traced.h));
                 assert_eq!(st.device, sw.device);
+                if device == crate::RenderDevice::Gpu {
+                    assert_ne!(sw.device, "cpu", "GPU window fell back to CPU");
+                }
                 let inner = PixelRect { x: m, y: m, ..win };
                 assert!(
                     crop_of(&part, inner) == crop_of(&full, win),
                     "{} window (adaptive {adaptive}) differs from the full frame",
                     sw.device
                 );
-                if !adaptive {
-                    windows.push(part);
-                }
             }
         }
-        // A frame large enough to take several GPU wavefront passes: its window traces them in fewer, larger passes
-        // whose samples are still added pass by pass, so the pixels stay the same.
         if crate::gpu_device_name().is_some() {
+            // The 16-sample crops above must match their own full frames exactly.
+            // Comparing two backends also measures sampling noise. On M5 Max this
+            // small crop gave 33.5–34.1 dB at 16 spp and 43.8–44.3 dB at 128 spp
+            // across six seeds. Only trace the window for the higher-sample check.
+            let mut parity = PathTraceOptions {
+                width: 160,
+                height: 120,
+                samples: 128,
+                denoise: false,
+                seed: 9,
+                device: crate::RenderDevice::Cpu,
+                window: Some(win),
+                ..PathTraceOptions::default()
+            };
+            let (cpu, sc) = render_pathtrace_with_stats(&scene, &frame, &parity);
+            parity.device = crate::RenderDevice::Gpu;
+            let (gpu, sg) = render_pathtrace_with_stats(&scene, &frame, &parity);
+            assert_eq!(sc.device, "cpu");
+            assert_ne!(sg.device, "cpu", "window parity requires a GPU trace");
+            let mse = cpu
+                .rgba
+                .iter()
+                .zip(&gpu.rgba)
+                .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
+                .sum::<f64>()
+                / cpu.rgba.len() as f64;
+            let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-12)).log10();
+            eprintln!("GPU vs CPU window at {} spp: PSNR {psnr:.2} dB", parity.samples);
+            assert!(psnr > 38.0, "GPU window diverges from the CPU window: {psnr:.1} dB");
+
+            // A frame large enough to take several GPU wavefront passes: its window traces them in fewer, larger passes
+            // whose samples are still added pass by pass, so the pixels stay the same.
             let opts = PathTraceOptions {
                 width: 1280,
                 height: 960,
@@ -743,17 +1046,6 @@ mod tests {
                 crop_of(&full, win) == part.rgba,
                 "GPU window of a multi-pass frame differs"
             );
-        }
-        if let [cpu, gpu] = &windows[..] {
-            let mse = cpu
-                .rgba
-                .iter()
-                .zip(&gpu.rgba)
-                .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
-                .sum::<f64>()
-                / cpu.rgba.len() as f64;
-            let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-12)).log10();
-            assert!(psnr > 38.0, "GPU window diverges from the CPU window: {psnr:.1} dB");
         }
     }
 
@@ -1103,6 +1395,70 @@ mod tests {
                 // Odd width, sub-8-row commands and a partial last strip.
                 let banded = draw(83 * opts.samples * 3);
                 assert!(full == banded, "strip mismatch, glass={glass}, adaptive={adaptive}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_matches_cpu_interrupted_movie_keeps_verified_samples() {
+        use crate::metal_pt::movie::{CORRUPT, FAULTS, VISITS};
+        if crate::metal_pt::device_name().is_none() {
+            return;
+        }
+        for glass in [false, true] {
+            let mut scene = build_rich_test_scene();
+            if !glass {
+                for m in scene.materials.values_mut() {
+                    m.transmission = 0.;
+                    m.alpha = 1.;
+                }
+            }
+            let frame = evaluate_static(&scene, 0., &BTreeMap::new());
+            let mut r = crate::pathtracer::AnimSequenceRenderer::new_for_video(
+                &scene,
+                &frame,
+                83,
+                53,
+                7,
+                false,
+                false,
+                false,
+                false,
+                crate::RenderDevice::Gpu,
+            );
+            let poses = vec![frame.clone(); 7];
+            let mut draw = |faults: &[u32]| {
+                FAULTS.with(|f| *f.borrow_mut() = faults.iter().copied().rev().collect());
+                VISITS.with(|v| v.borrow_mut().clear());
+                let pending = r.try_gpu_frame(&scene, &frame, Some(&frame), &poses, 0, true).unwrap();
+                let crate::pathtracer::PendingAnimFrame::Gpu(gpu, _) = pending else {
+                    panic!("expected GPU")
+                };
+                let film = gpu.finish().unwrap();
+                FAULTS.with(|f| assert!(f.borrow().is_empty()));
+                if let Some(&first) = faults.first() {
+                    VISITS.with(|v| {
+                        let v = v.borrow();
+                        let i = first as usize;
+                        assert_eq!(v[i], (first, 0, 53));
+                        assert_eq!(v[i + 1].0, first);
+                        assert!(v[i + 1].2 < 53);
+                        assert!(v.windows(2).all(|p| p[1].0 >= p[0].0));
+                    });
+                }
+                film.hdr_color
+            };
+            let reference = draw(&[]);
+            for faults in [&[3][..], &[2, 2, 5], &[0, 4], &[6], &[1, 5]] {
+                assert!(draw(faults) == reference, "glass={glass} faults={faults:?}");
+            }
+            if !glass && neoblender_ir::envvar::var("WAVEFRONT").as_deref() != Ok("1") {
+                // A successful command with a corrupt independent ray must
+                // replay only its band, even after a preceding split.
+                CORRUPT.set(Some(5));
+                assert!(draw(&[2]) == reference);
+                assert_eq!(CORRUPT.get(), None);
             }
         }
     }

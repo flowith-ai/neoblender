@@ -191,14 +191,14 @@ impl CameraSequence {
         view: ViewTransform,
         exposure: f32,
     ) -> Result<(ImageBuffer, PathTraceStats), String> {
-        if self.opts.device != RenderDevice::Gpu {
+        if self.prepared.is_some() && self.opts.device != RenderDevice::Gpu {
             return Ok(self.render(frame, cameras, view, exposure));
         }
         self.scene.cameras = cameras;
         self.opts.view = view;
         self.opts.exposure = exposure;
         let pose = neoblender_kernel::evaluate_frame(&self.scene, frame);
-        render_pathtrace_gpu_only(&self.scene, &pose, &self.opts)
+        FilmBackground::Scene.render(&self.scene, &pose, &self.opts)
     }
 
     /// Replace the cameras, evaluate this frame and return the same result as
@@ -214,6 +214,9 @@ impl CameraSequence {
         self.opts.view = view;
         self.opts.exposure = exposure;
         let pose = neoblender_kernel::evaluate_frame(&self.scene, frame);
+        if self.prepared.is_none() {
+            return render_pathtrace_with_stats(&self.scene, &pose, &self.opts);
+        }
         let result = try_trace(
             &self.scene,
             &pose,
@@ -302,6 +305,9 @@ pub(super) fn render_poses<'f>(
         let index = ((2 * i as u64 + 1) * count as u64 / (2 * steps as u64)) as usize;
         let pose = take(index);
         let (ctx, rays, aperture, focus) = prepared.prepare(scene, pose, opts, true);
+        // Multi-pose exposures bypass try_trace. Resolve the same coating
+        // before tracing the pose, including when the BVH was rebuilt.
+        resolve_native_coat(ctx);
         pinhole &= aperture == 0.;
         prepare_cpu_tables(ctx);
         transmissive |= ctx.mats.iter().any(|m| m.m.transmission > 1e-4);

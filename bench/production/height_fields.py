@@ -4,6 +4,7 @@ Only data from the material images enters the snapshot. The mesh metric and
 ray differential belong to the renderer. Unknown graphs keep the chart path.
 """
 
+import json
 import math
 from typing import NamedTuple
 
@@ -437,3 +438,23 @@ def finish(out, table):
             second.unlink()
         Image.fromarray(data).save(out / f"map{i}.png", compress_level=1)
         path.unlink()
+
+
+def finish_capture(base, side, count):
+    """Split Blender atlases, then restore native textures and packed scalar fields."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image
+
+    def split(i):
+        with Image.open(base / f"tiles{i}.tga") as atlas:
+            assert atlas.width == atlas.height == 384 * side
+            for k in range(min(side * side, count - i * side * side)):
+                x, y = k % side * 384, (side - 1 - k // side) * 384
+                atlas.crop((x, y, x + 384, y + 384)).save(
+                    base / f"map{i * side * side + k}.png", compress_level=1
+                )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(split, range((count + side * side - 1) // (side * side))))
+    finish(base, json.loads((base / "scene.json").read_text())["materials"])

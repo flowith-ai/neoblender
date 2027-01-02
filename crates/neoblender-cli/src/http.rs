@@ -228,6 +228,25 @@ pub fn run_http_server(port: u16) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a ray-tracing Metal device and Metal OIDN"]
+    fn studio_pathtrace_uses_the_default_metal_still_filter() {
+        let mut session = EditorSession::new();
+        let src = r#"body=sphere(.65,32,16) | mat("gold")
+cam("front",pos=(.3,-3.7,.2),target=(0,0,0),lens=42)"#;
+        post(&mut session, "/eval", &json!({"code":src})).unwrap();
+        let args = json!({"mode":"pathtrace","width":800,"height":600});
+        let result = post(&mut session, "/render", &args).unwrap();
+        let frame = session.evaluate_frame(session.scene.timeline.start_frame as f64);
+        let (film, opts) = requests::render_options(&session.scene, &args, "pathtrace", (800, 600)).unwrap();
+        let (img, stats) = film.render(&session.scene, &frame, &opts).unwrap();
+        assert_eq!(stats.device, "metal");
+        assert_eq!(stats.denoiser, "oidn-symmetric-metal");
+        assert_eq!(result.1, "image/png");
+        assert!(result.2 == img.encode_png());
+    }
+
     #[test]
     fn pathtrace_uses_the_requested_film_budget_device_and_display() {
         use neoblender_render::{FilmBackground, PathTraceOptions, RenderDevice, ViewTransform};

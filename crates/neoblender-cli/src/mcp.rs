@@ -263,11 +263,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "nb_render",
-            "description": "Render views or video. Relight edits a capture.",
+            "description": "Start animation with preview (MP4, timed sheet, ranked checks, peak depths). Relight edits a capture.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["quad", "iso", "cam", "front", "right", "left", "back", "top", "filmstrip", "pathtrace", "shots", "relight", "cycles", "eevee", "mp4", "svg"] },
+                    "mode": { "type": "string", "enum": ["quad", "iso", "cam", "front", "right", "left", "back", "top", "filmstrip", "preview", "pathtrace", "shots", "relight", "cycles", "eevee", "mp4", "svg"] },
+                    "accurate": { "type": "boolean" },
+                    "subject": { "type": "string" },
+                    "allow_contact": { "type": "array", "items": { "type": "string" }, "description": "A:B pairs" },
                     "gains": { "type": "object", "description": "Per-group nonnegative gain or [r,g,b] (default 1, 0 off)" },
                     "aliases": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map light IDs to 8 groups max, plus world and emissive" },
                     "device": { "type": "string", "enum": ["auto", "cpu", "gpu"] },
@@ -283,7 +286,7 @@ pub fn tool_schemas() -> Value {
                     "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "Fixed sample pattern for pathtrace or relight (explicit GPU for pathtrace only, auto uses CPU)" },
                     "glass_samples": { "type": "integer", "minimum": 1, "description": "Total CPU samples on directly visible glass in pathtrace or relight, at least samples" },
                     "frame": { "type": "number" },
-                    "denoise": { "type": "boolean" },
+                    "denoise": { "type": "boolean", "description": "Defaults on. Supported Mac Metal pathtrace stills use two OIDN passes automatically. Keep the same settings for region edits." },
                     "transparent": { "type": "boolean", "description": "CPU pathtrace RGBA, including region edits" },
                     "contact_shadow": {
                         "type": "object", "description": "Ambient contact under a transparent still. World XY plane.",
@@ -461,6 +464,11 @@ fn dispatch_tool(
                                 let (info, prepared) =
                                     crate::export_native(&session.scene, p, pose.as_ref(), bake_materials, 4. / 3.)?;
                                 text.push_str(&format!("EXPORT[{}]: {}\n", p_str, info));
+                                if ext == "glb" {
+                                    for note in crate::glb_notes(&prepared, &Default::default()) {
+                                        text.push_str(&format!("WARN[GLB]: {note}\n"));
+                                    }
+                                }
                                 // .glb / .obj / .stl / .3mf read back: lines only when the file differs from the scene.
                                 if let Some(rb) =
                                     crate::readback::read_back_from(&prepared, &session.scene, p, pose.as_ref())
@@ -665,6 +673,9 @@ fn dispatch_tool(
                 .map(|v| v.as_str().ok_or("mode must be a string"))
                 .transpose()?
                 .unwrap_or("quad");
+            if mode == "preview" {
+                return crate::preview::mcp(&session.scene, args);
+            }
             let studio_samples = crate::requests::studio_samples(
                 args,
                 args.get("studio_samples").is_none() || preview_view(mode).is_ok(),
@@ -742,6 +753,9 @@ fn dispatch_tool(
                     let mut content = vec![
                         json!({"type":"text","text":format!("Blender {} render ({}x{}, {} spp, {:.1}ms, device={}) -> {}", mode, w, h, samples, st.render_ms, st.device, tmp_path)}),
                     ];
+                    for note in &st.warnings {
+                        content.push(json!({"type":"text","text":format!("WARN[Blender]: {note}")}));
+                    }
                     if out_path.is_none() {
                         if let Ok(bytes) = std::fs::read(&tmp_path) {
                             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);

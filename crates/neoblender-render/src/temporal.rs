@@ -4,7 +4,8 @@
 use rayon::prelude::*;
 
 /// Resolved pinhole camera basis for a single animation frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CameraFrame {
     pub eye: [f32; 3],
     pub fwd: [f32; 3],
@@ -78,6 +79,69 @@ pub struct TemporalFilter {
     prev_normal: Vec<[f32; 3]>,
     prev_depth: Vec<f32>,
     prev_cam: Option<CameraFrame>,
+}
+
+// A restart must reproject from the same camera and lens, even at a cut.
+// The checkpoint is local to this executable and contains exact float bits.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct HistoryHeader {
+    pub camera: CameraFrame,
+    lens: [f32; 2],
+    metal: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl LensHistory {
+    pub(crate) fn save(&self, out: &mut Vec<u8>, camera: CameraFrame, metal: bool) {
+        out.extend(bytemuck::bytes_of(&HistoryHeader {
+            camera,
+            lens: self.0.unwrap_or_default(),
+            metal: metal as u32,
+        }));
+    }
+
+    pub(crate) fn load(&mut self, data: &mut &[u8], pixels: usize, metal: bool) -> Result<CameraFrame, String> {
+        let size = std::mem::size_of::<HistoryHeader>();
+        if data.len() != size + 40 * pixels {
+            return Err("invalid movie history size".into());
+        }
+        let (head, rest) = data.split_at(size);
+        let header: HistoryHeader = bytemuck::pod_read_unaligned(head);
+        if header.metal != metal as u32 {
+            return Err("movie postprocessor changed".into());
+        }
+        self.0 = Some(header.lens);
+        *data = rest;
+        Ok(header.camera)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl TemporalFilter {
+    pub(crate) fn save(&self, lens: &LensHistory, out: &mut Vec<u8>) {
+        if let Some(camera) = self.prev_cam {
+            lens.save(out, camera, false);
+            for plane in [&self.prev_hdr, &self.prev_albedo, &self.prev_normal] {
+                out.extend_from_slice(bytemuck::cast_slice(plane));
+            }
+            out.extend_from_slice(bytemuck::cast_slice(&self.prev_depth));
+        }
+    }
+
+    pub(crate) fn restore(&mut self, lens: &mut LensHistory, mut data: &[u8]) -> Result<(), String> {
+        let pixels = self.w * self.h;
+        self.prev_cam = Some(lens.load(&mut data, pixels, false)?);
+        for plane in [&mut self.prev_hdr, &mut self.prev_albedo, &mut self.prev_normal] {
+            plane.resize(pixels, [0.; 3]);
+            bytemuck::cast_slice_mut(plane).copy_from_slice(&data[..12 * pixels]);
+            data = &data[12 * pixels..];
+        }
+        self.prev_depth.resize(pixels, 0.);
+        bytemuck::cast_slice_mut(&mut self.prev_depth).copy_from_slice(data);
+        Ok(())
+    }
 }
 
 /// A lateral camera translation can reproject the unchanged axis a few ULPs

@@ -47,8 +47,7 @@ impl FilmBackground {
         opts: &PathTraceOptions,
     ) -> Result<(ImageBuffer, PathTraceStats), String> {
         match self {
-            Self::Scene if opts.device == RenderDevice::Gpu => render_pathtrace_gpu_only(scene, frame, opts),
-            Self::Scene => Ok(render_pathtrace_with_stats(scene, frame, opts)),
+            Self::Scene => render_still(scene, frame, opts, opts.device == RenderDevice::Gpu),
             Self::Transparent | Self::Contact(_) => transparent(scene, frame, opts, self.contact_shadow()),
         }
     }

@@ -151,7 +151,7 @@ impl State {
                 );
             }
             enc.endEncoding();
-            cb.commit();
+            crate::metal_work::commit(&cb)?;
             commands.push(cb);
             self.applied = true;
         }

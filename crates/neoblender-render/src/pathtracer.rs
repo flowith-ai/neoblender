@@ -47,6 +47,8 @@ mod bump;
 mod cpu_panels;
 mod cpu_samples;
 mod cpu_shutter;
+#[cfg(not(target_family = "wasm"))]
+pub mod playblast;
 pub use cpu_shutter::CameraSequence;
 mod cpu_temporal;
 pub(crate) mod defocus;
@@ -156,6 +158,12 @@ pub struct PathTraceOptions {
     pub glass_samples: u32,
     /// Total bounce limit (Cycles "Total", default 12).
     pub max_bounces: u32,
+    /// Force OptiX still quality even with NB_OPTIX_QUALITY=0.
+    pub optix_quality: bool,
+    /// For region edits, preserve the full frame's OptiX denoiser decision.
+    pub optix_passes: Option<u32>,
+    /// Region edits reuse the full film's convergence neighbourhood.
+    pub optix_narrow_halo: Option<bool>,
     pub denoise: bool,
     pub seed: u64,
     pub view: ViewTransform,
@@ -167,7 +175,7 @@ pub struct PathTraceOptions {
     /// margin for the denoiser and pass the full frame's [`Self::denoise_scale`]; post effects that spread light
     /// over the frame (bloom) are not applied to a window.
     pub window: Option<PixelRect>,
-    /// Denoiser input scale (the autoexposure of OIDN and of the Metal UNet) to use instead of measuring it on
+    /// Denoiser input scale (OIDN or Metal UNet autoexposure, or OptiX HDR intensity) to use instead of measuring it on
     /// the traced pixels. A window must denoise with its full frame's value ([`PathTraceStats::denoise_scale`]).
     pub denoise_scale: Option<f32>,
 }
@@ -225,6 +233,27 @@ impl Window {
     pub(crate) fn film_npx(&self) -> usize {
         self.film_w as usize * self.film_h as usize
     }
+
+    fn pad_plane(self, data: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        debug_assert_eq!(data.len(), self.w as usize * self.h as usize);
+        let mut plane = vec![[0.; 3]; self.film_npx()];
+        for (row, src) in data.chunks_exact(self.w as usize).enumerate() {
+            let i = (row + self.y as usize) * self.film_w as usize + self.x as usize;
+            plane[i..i + src.len()].copy_from_slice(src);
+        }
+        plane
+    }
+
+    fn extract_plane(self, mut data: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+        debug_assert_eq!(data.len(), self.film_npx());
+        let w = self.w as usize;
+        for row in 0..self.h as usize {
+            let i = (row + self.y as usize) * self.film_w as usize + self.x as usize;
+            data.copy_within(i..i + w, row * w);
+        }
+        data.truncate(w * self.h as usize);
+        data
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -276,7 +305,120 @@ pub fn quality_samples(name: &str) -> Option<u32> {
 /// Samples of `--quality final`.
 pub const FINAL_SPP: u32 = 128;
 
+/// Resolve once from full-film parameters, including for a cropped trace.
+/// This decision is recorded with the image so old and new films cannot mix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum OptixStill {
+    Legacy,
+    Compact,
+    Uniform,
+    Refractive,
+    Ordered,
+}
+
+impl OptixStill {
+    pub(crate) fn auto_tail(spp: u32, denoise: bool) -> bool {
+        denoise
+            && spp <= 5 * crate::adaptive::STEP
+            && neoblender_ir::envvar::var_os("ADAPTIVE").is_none()
+            && !neoblender_ir::envvar::var("ADAPTIVE_MIN").is_ok_and(|v| v.trim() != "0")
+    }
+
+    pub(crate) fn adaptive(self, spp: u32, denoise: bool) -> Option<crate::adaptive::Adaptive> {
+        use crate::adaptive::Adaptive;
+        if !denoise || matches!(self, Self::Legacy | Self::Compact) {
+            return Adaptive::for_still(spp, denoise);
+        }
+        if self == Self::Uniform {
+            return Adaptive::for_still_with_min(spp, denoise, 8);
+        }
+        // Mapped worlds can have rare, bright texels. Keep the usual
+        // convergence rule for long jobs and explicit sampling settings.
+        if !Self::auto_tail(spp, denoise) {
+            return Adaptive::for_still(spp, denoise);
+        }
+        #[cfg(test)]
+        if crate::adaptive::TEST_THRESHOLD.get().is_some() {
+            return Adaptive::for_still(spp, denoise);
+        }
+        Self::tail(spp)
+    }
+
+    // Check once after at least three whole intervals and 3/4 of the budget.
+    // first_check rounds min+2 up to the next multiple of STEP. A first
+    // check at or beyond the cap never launches a kernel or waits on the host.
+    fn tail(spp: u32) -> Option<crate::adaptive::Adaptive> {
+        let first = (spp - spp / 4).max(3 * crate::adaptive::STEP);
+        let mut a = crate::adaptive::Adaptive::new(spp, crate::adaptive::DEFAULT_THRESHOLD, first - 2)?;
+        // The remaining samples contribute at most 1/4 to the final mean.
+        // Use that weight on the observed half/full discrepancy. This is a
+        // stopping heuristic, not a bound on unseen high-energy paths.
+        a.threshold *= 4.;
+        Some(a)
+    }
+}
+
+#[test]
+fn optix_tail_checks_only_the_last_quarter() {
+    // The automatic short-budget path never changes the sample cap.
+    for spp in 1..=5 * crate::adaptive::STEP {
+        let tail = OptixStill::tail(spp);
+        let expected = match spp {
+            49..=64 => Some(48),
+            65..=80 => Some(64),
+            _ => None,
+        };
+        assert_eq!(tail.map(|a| a.first_check()), expected);
+        if let Some(a) = tail {
+            assert_eq!(a.checks_before(spp), 1);
+            assert!(4 * (spp - a.first_check()) <= spp);
+        }
+    }
+}
+
 impl PathTraceOptions {
+    /// Effective policy when tracing a still on NVIDIA. Other devices and
+    /// animation sessions decide independently.
+    pub fn use_optix_quality(&self) -> bool {
+        // Raw comparisons rely on matching the CPU sample stream. Keep it
+        // unless the caller explicitly requests the OptiX proposals.
+        self.optix_quality
+            || (cfg!(feature = "cuda")
+                && match neoblender_ir::envvar::var("OPTIX_QUALITY").as_deref() {
+                    Ok("0") => false,
+                    Ok("1") => true,
+                    _ => self.denoise && self.width >= 4 && self.height >= 4 && !denoise_disabled_by_env(),
+                })
+    }
+
+    pub(crate) fn optix_still(&self, scene: &Scene) -> OptixStill {
+        if !self.use_optix_quality() {
+            return OptixStill::Legacy;
+        }
+        // For small preview budgets the map build and second filter cost
+        // more than they save. Count full-film paths, never pixels in a crop.
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        if self.samples < 32 && pixels.saturating_mul(u64::from(self.samples)) < (64 << 20) {
+            OptixStill::Compact
+        } else if scene.environment.strength == 0.
+            || (scene.environment.preset == neoblender_ir::EnvPreset::Solid && scene.environment.hdri_path.is_none())
+        {
+            // A disabled map has no bright texel to discover either.
+            OptixStill::Uniform
+        } else if self.denoise
+            && scene
+                .objects
+                .values()
+                .any(|o| o.visible && scene.materials.get(&o.material_id).is_some_and(|m| m.transmission > 0.))
+        {
+            // Refraction scrambles directional strata. Use the cheaper
+            // alias proposal but retain the two denoiser orientations.
+            OptixStill::Refractive
+        } else {
+            OptixStill::Ordered
+        }
+    }
+
     pub(crate) fn trace_device(&self) -> Result<RenderDevice, String> {
         if self.glass_samples > self.samples.max(1) && self.device != RenderDevice::Gpu {
             Ok(RenderDevice::Cpu)
@@ -319,6 +461,9 @@ impl Default for PathTraceOptions {
             samples: PREVIEW_SPP,
             glass_samples: 0,
             max_bounces: 12,
+            optix_quality: false,
+            optix_passes: None,
+            optix_narrow_halo: None,
             denoise: true,
             seed: 42,
             view: ViewTransform::AgX,
@@ -332,13 +477,16 @@ impl Default for PathTraceOptions {
 
 #[derive(Debug, Clone, Default)]
 pub struct PathTraceStats {
+    /// Number of OptiX denoiser orientations used for this frame (zero for other filters).
+    pub optix_passes: u32,
+    /// Whether isolated near-threshold pixels kept just their own final samples.
+    pub optix_narrow_halo: bool,
     pub trace_ms: f64,
     pub denoise_ms: f64,
     pub denoiser: &'static str,
     /// "metal", "optix" (NVIDIA, `--features cuda`) or "cpu"
     pub device: &'static str,
-    /// Input scale the denoiser ran with (OIDN / Metal UNet autoexposure, or the one passed in
-    /// [`PathTraceOptions::denoise_scale`]); `None` for A-Trous, OptiX or no denoiser.
+    /// Input scale the denoiser ran with, including OptiX HDR intensity on quality stills.
     pub denoise_scale: Option<f32>,
 }
 
@@ -347,7 +495,8 @@ pub struct PathTraceStats {
 const MAX_TRANSPARENT: u32 = 8;
 const COAT_IOR: f32 = 1.5;
 const WEIGHT_CUTOFF: f32 = 1e-5;
-/// Above this sample count a GPU-traced frame keeps OIDN on the CPU even when its Metal device is ready.
+/// Upper bound for opportunistic OIDN assist. Dedicated Metal plans (including
+/// persistent Cycles stills) select their device separately.
 const GPU_DENOISE_MAX_SPP: u32 = 16;
 /// The Metal UNet runs OIDN's "fast" network, which `oidn::quality_for` uses up to this sample count; above
 /// it the default stays OIDN's "high" network.
@@ -664,6 +813,30 @@ struct Hit {
     u: f32,
     v: f32,
     tri: u32,
+}
+
+/// Height of the smooth convex patch above its triangle at a grazing light hit.
+/// Each vertex tangent plane overestimates the height. For quadratic curvature
+/// their barycentric average gives twice the displacement. As in the OptiX
+/// tracer, reject creases, concave patches and shading changes from bump alone.
+fn convex_shadow_lift(tri: &PackedTri, h: &Hit, dir: [f32; 3]) -> f32 {
+    let [a, b, c] = [tri.n0, tri.n1, tri.n2];
+    if dot(tri.geo_n, a) < 0.9 || dot(tri.geo_n, b) < 0.9 || dot(tri.geo_n, c) < 0.9 {
+        return 0.;
+    }
+    let (u, v) = (h.u, h.v);
+    let w = 1. - u - v;
+    if dot(add(scale(a, w), add(scale(b, u), scale(c, v))), dir) <= 0. {
+        return 0.;
+    }
+    let dp = add(scale(tri.e1, u), scale(tri.e2, v));
+    let ha = dot(neg(dp), a);
+    let hb = dot(sub(tri.e1, dp), b);
+    let hc = dot(sub(tri.e2, dp), c);
+    if ha < 0. || hb < 0. || hc < 0. {
+        return 0.;
+    }
+    0.5 * (w * ha + u * hb + v * hc)
 }
 
 #[inline]
@@ -2823,7 +2996,10 @@ fn lobe_ray(kind: LobeKind, geo_trans: bool) -> u32 {
 
 /// `eval_closure` without the lobes whose ray type is in `hidden` (a light those rays do not see).
 fn eval_closure_masked(c: &Closure, wi: [f32; 3], wo: [f32; 3], hidden: u32) -> ([f32; 3], f32) {
-    let geo_trans = dot(c.ng, wo) < 0.0;
+    eval_visible_side(c, wi, wo, hidden, dot(c.ng, wo) < 0.0)
+}
+
+fn eval_visible_side(c: &Closure, wi: [f32; 3], wo: [f32; 3], hidden: u32, geo_trans: bool) -> ([f32; 3], f32) {
     let mut f = [0.0f32; 3];
     let mut pdf = 0.0f32;
     let mut layers = ExitLayers::default();
@@ -4333,6 +4509,91 @@ cam("hero",pos=(0,-4,0),target=(0,0,0),lens=45)
     }
 
     #[test]
+    fn convex_shadow_requires_consistent_tangent_planes() {
+        let mut tri = PackedTri {
+            v0: [0.; 3],
+            e1: [2., 0., 0.],
+            e2: [1., 2., 0.],
+            n0: normalize([-0.1, -0.1, 1.]),
+            n1: normalize([0.1, -0.1, 1.]),
+            n2: normalize([0., 0.1, 1.]),
+            geo_n: [0., 0., 1.],
+            uv0: [0.; 2],
+            uv1: [0.; 2],
+            uv2: [0.; 2],
+            extra_uv: [[0.; 2]; 3],
+            mat_idx: 0,
+            obj_idx: 0,
+        };
+        let h = Hit {
+            t: 1.,
+            u: 0.6,
+            v: 0.25,
+            tri: 0,
+        };
+        let light = normalize([1., 0., -0.01]);
+        assert!(convex_shadow_lift(&tri, &h, light) > 0.);
+        assert_eq!(convex_shadow_lift(&tri, &h, normalize([-1., 0., -0.01])), 0.);
+        tri.n0 = tri.n1;
+        assert_eq!(convex_shadow_lift(&tri, &h, light), 0.);
+        tri.n0 = neg(tri.geo_n);
+        assert_eq!(convex_shadow_lift(&tri, &h, light), 0.);
+        tri.n0 = tri.geo_n;
+        tri.n1 = tri.geo_n;
+        tri.n2 = tri.geo_n;
+        assert_eq!(convex_shadow_lift(&tri, &h, light), 0.);
+    }
+
+    #[test]
+    fn cpu_spot_shadow_is_stable_under_sphere_refinement() {
+        // No denoiser or fog. Stay inside the silhouette and test both
+        // directions so a change that simply brightens the edge also fails.
+        let render = |segments: u32| {
+            let code = format!(
+                r#"
+                    env("dark_studio", strength=0)
+                    ball = sphere(1,segs={segments},rings={}) | mat("ceramic",color=#a8abbd,roughness=0.7)
+                    light_spot("shaft",pos=(-3,0.7,4),target=(0,0,0),spot=42,energy=3200)
+                    cam("test",pos=(0,-5,0),target=(0,0,0),lens=48)
+                "#,
+                segments / 2
+            );
+            let mut session = neoblender_dsl::SceneSession::new();
+            session.eval_script(&code, true).unwrap();
+            let frame = neoblender_kernel::evaluate_frame(&session.scene, 0.);
+            let opts = PathTraceOptions {
+                width: 384,
+                height: 384,
+                samples: 16,
+                seed: 42,
+                denoise: false,
+                device: RenderDevice::Cpu,
+                ..Default::default()
+            };
+            render_pathtrace(&session.scene, &frame, &opts).rgba
+        };
+        let (coarse, fine) = (render(48), render(192));
+        let (mut lit, mut dark, mut missing, mut leaked) = (0, 0, 0, 0);
+        for y in -75..=75 {
+            for x in -75..=75 {
+                if x * x + y * y >= 75 * 75 {
+                    continue;
+                }
+                let green = 4 * ((y + 192) * 384 + x + 192) as usize + 1;
+                if fine[green] >= 28 {
+                    lit += 1;
+                    missing += usize::from(coarse[green] <= 5);
+                } else if fine[green] <= 5 {
+                    dark += 1;
+                    leaked += usize::from(coarse[green] >= 28);
+                }
+            }
+        }
+        assert!(lit > 1000 && missing < 10, "lost {missing} of {lit} lit pixels");
+        assert!(dark > 1000 && leaked < 10, "lit {leaked} of {dark} dark pixels");
+    }
+
+    #[test]
     fn opaque_shadow_shortcut_preserves_endpoints_and_skips() {
         let tri = |z| PackedTri {
             v0: [-1., -1., z],
@@ -5333,7 +5594,23 @@ fn trace_recorded<const SPLIT: bool>(
         };
         if let Some(ls) = light {
             if ls.pdf > 0.0 && !is_zero(ls.le) {
-                let (f, bpdf) = if ls.hidden == 0 {
+                // Only a light with no competing BSDF sample may use the
+                // curved surface here. Preserve the geometric side for MIS,
+                // transmission, contacts and back faces.
+                let lift = if !ls.mis
+                    && !backfacing
+                    && contact_flag == 0.
+                    && mi.m.transmission <= WEIGHT_CUTOFF
+                    && dot(ng, ls.dir) < 0.
+                    && dot(n, ls.dir) > 0.
+                {
+                    convex_shadow_lift(tri, &h, ls.dir)
+                } else {
+                    0.
+                };
+                let (f, bpdf) = if lift > 0. {
+                    eval_visible_side(&cl, wi, ls.dir, ls.hidden, false)
+                } else if ls.hidden == 0 {
                     eval_closure(&cl, wi, ls.dir)
                 } else {
                     eval_closure_masked(&cl, wi, ls.dir, ls.hidden)
@@ -5344,8 +5621,9 @@ fn trace_recorded<const SPLIT: bool>(
                     } else {
                         f32::INFINITY
                     };
-                    // Start at `p` (un-offset): `bvh4::transmittance` skips `h.tri` and uses tmin=-1e-6 for
-                    // transparent surfaces (catching coplanar glass resting on opaque geometry) and tmin=1e-5 for opaque.
+                    // Start only the corrected shadow ray on the convex patch.
+                    // Keep p for transport and for the normal contact tests in
+                    // bvh4::transmittance, including coplanar glass.
                     let tr_med = if has_vol {
                         volume::transmit(medium, sigma_t, p, ls.dir, ls.dist)
                     } else {
@@ -5355,7 +5633,7 @@ fn trace_recorded<const SPLIT: bool>(
                         let vis = shadow(
                             trace.bvh,
                             trace.shadow,
-                            p,
+                            if lift > 0. { add(p, scale(ng, lift)) } else { p },
                             ls.dir,
                             tmax,
                             h.tri,
@@ -5503,13 +5781,51 @@ pub fn render_pathtrace_with_stats(
     frame: &EvaluatedFrame,
     opts: &PathTraceOptions,
 ) -> (ImageBuffer, PathTraceStats) {
-    let result = render_pathtrace_traced(scene, frame, opts);
-    apply_still_look(scene, opts, result)
+    // Keep the legacy, infallible Rust API's CPU contract. File writers
+    // use FilmBackground::render so they can report an exhausted retry.
+    render_still(scene, frame, opts, false).unwrap_or_else(|error| {
+        eprintln!("nb: {error} Falling back to CPU.");
+        let cpu = PathTraceOptions {
+            device: RenderDevice::Cpu,
+            ..opts.clone()
+        };
+        let result = try_trace(scene, frame, &cpu, false, None, None).expect("CPU fallback always enabled");
+        apply_still_look(scene, opts, result)
+    })
 }
 
 /// Like render_pathtrace_with_stats, but fail before a CPU trace when no
 /// GPU can complete the job. Useful for benchmarks and long references.
 pub fn render_pathtrace_gpu_only(
+    scene: &Scene,
+    frame: &EvaluatedFrame,
+    opts: &PathTraceOptions,
+) -> Result<(ImageBuffer, PathTraceStats), String> {
+    render_still(scene, frame, opts, true)
+}
+
+fn render_still(
+    scene: &Scene,
+    frame: &EvaluatedFrame,
+    opts: &PathTraceOptions,
+    require_gpu: bool,
+) -> Result<(ImageBuffer, PathTraceStats), String> {
+    let metal = opts.trace_device() != Ok(RenderDevice::Cpu);
+    crate::recovery::run(metal, "still rendering", false, |attempt| {
+        let result = if require_gpu {
+            gpu_still_once(scene, frame, opts)?
+        } else {
+            let result = try_trace(scene, frame, opts, attempt.retrying, None, None)?;
+            apply_still_look(scene, opts, result)
+        };
+        // Include guide filtering, post and optional readbacks, even if a
+        // permissive filter policy produced a usable-looking result.
+        attempt.check()?;
+        Ok(result)
+    })
+}
+
+fn gpu_still_once(
     scene: &Scene,
     frame: &EvaluatedFrame,
     opts: &PathTraceOptions,
@@ -5710,6 +6026,27 @@ fn project_camera(
     (post_rays, aperture, focus)
 }
 
+fn has_partial_coverage(ctx: &Ctx<'_>) -> bool {
+    ctx.mats
+        .iter()
+        .any(|m| m.transparency > 0.0 || m.maps.as_ref().is_some_and(|mp| mp.has_alpha()))
+}
+
+// Transport is film-wide, including secondary rays. Keep the same coat
+// convention for native stills and movies across denoisers and memory budgets.
+// Preserve author settings under alpha traversal and in reference modes.
+fn resolve_native_coat(ctx: &mut Ctx<'_>) {
+    if !cfg!(target_arch = "wasm32")
+        && ctx.transport.directional == 0
+        && !crate::renderer_core_enabled()
+        && !physics_reference()
+        && ctx.mats.iter().any(|m| m.m.clearcoat > WEIGHT_CUTOFF)
+        && !has_partial_coverage(ctx)
+    {
+        ctx.transport.directional = 1;
+    }
+}
+
 fn prepare_still(
     scene: &Scene,
     frame: &EvaluatedFrame,
@@ -5718,7 +6055,12 @@ fn prepare_still(
     sample_emission_maps: bool,
     lap: impl Fn(&str, Instant),
 ) -> (Ctx<'static>, crate::haze::CameraRays, f32, f32) {
-    prepare_still_with_motion(scene, frame, opts, want_cpu_bvh, sample_emission_maps, lap, None)
+    // Includes both LightMix capture paths, whose unmodified group sum
+    // must reproduce an ordinary still.
+    let (mut ctx, rays, aperture, focus) =
+        prepare_still_with_motion(scene, frame, opts, want_cpu_bvh, sample_emission_maps, lap, None);
+    resolve_native_coat(&mut ctx);
+    (ctx, rays, aperture, focus)
 }
 
 fn prepare_still_with_motion(
@@ -5840,16 +6182,6 @@ fn prepare_still_with_motion(
     (ctx, post_rays, aperture, focus)
 }
 
-/// The path-traced picture before `look(...)` (applied by [`render_pathtrace_with_stats`] for stills and by the
-/// video writer per frame).
-fn render_pathtrace_traced(
-    scene: &Scene,
-    frame: &EvaluatedFrame,
-    opts: &PathTraceOptions,
-) -> (ImageBuffer, PathTraceStats) {
-    try_trace(scene, frame, opts, false, None, None).expect("CPU fallback always enabled")
-}
-
 enum FilmPass<'a> {
     Movie,
     // Only the multi-part Metal caustic pass accumulates independent films.
@@ -5904,13 +6236,17 @@ fn try_trace(
             device == RenderDevice::Cpu,
         )
     } else {
-        let (built, rays, aperture, focus) = prepare_still(
+        // This entry also serves movie samples and other GPU backends.
+        // Apply the native coating convention inside the relevant render
+        // branch, including a CPU fallback after a failed GPU submission.
+        let (built, rays, aperture, focus) = prepare_still_with_motion(
             scene,
             frame,
             opts,
             device == RenderDevice::Cpu || !gpu_backend_available(),
             device == RenderDevice::Cpu,
             lap,
+            None,
         );
         fresh = built;
         (&mut fresh, rays, aperture, focus)
@@ -5940,7 +6276,50 @@ fn try_trace(
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut pre_denoised: Option<PreDenoised> = None;
     #[cfg(target_os = "macos")]
+    let (resident_still, quality_still, directional_still) = {
+        let eligible = device != RenderDevice::Cpu
+            && pass.is_none()
+            && !crate::renderer_core_enabled()
+            && !physics_reference()
+            && [
+                "DENOISER",
+                "OIDN_DEVICE",
+                "OIDN_QUALITY",
+                "OIDN_PREFILTER",
+                "OIDN_VERIFY_GUIDES",
+                "STILL_EXACT_GUIDES",
+            ]
+            .iter()
+            .all(|key| neoblender_ir::envvar::var_os(key).is_none());
+        let cycles = scene.cycles.is_some() || source().is_some();
+        // Raw beauty must not need an OIDN device just to match the
+        // denoised beauty's coating and specular attenuation. Keep the
+        // profile decision independent of the shared coating rule.
+        let profile = eligible
+            && neoblender_ir::envvar::var("METAL_QUALITY").as_deref() != Ok("0")
+            && resident_metal_still(true, cycles, spp, win.film_npx(), true, || {
+                crate::metal_pt::still_memory_available(win.film_npx())
+            });
+        let quality = profile && denoise_frame && crate::oidn::resident_metal_available(true);
+        let resident = quality
+            || (eligible
+                && denoise
+                && resident_metal_still(true, cycles, spp, win.film_npx(), false, || {
+                    crate::oidn::resident_metal_available(false)
+                }));
+        (resident, quality, quality || (profile && !denoise_frame))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let resident_still = false;
+    #[cfg(not(target_os = "macos"))]
+    let quality_still = false;
+    #[cfg(target_os = "macos")]
+    let partial_coverage = directional_still && has_partial_coverage(ctx);
+    #[cfg(not(target_os = "macos"))]
+    let partial_coverage = false;
+    #[cfg(target_os = "macos")]
     if device != RenderDevice::Cpu && !crate::metal_pt::disabled() {
+        let epoch = crate::metal_work::Epoch::current();
         let cam = crate::metal_pt::Camera {
             eye: eye_f,
             fwd: fwd_f,
@@ -5951,7 +6330,8 @@ fn try_trace(
             aperture,
             focus,
         };
-        let nn = denoise && pick_denoiser(true, spp, win.film_npx(), transmissive) == Denoiser::MetalNn;
+        let nn =
+            denoise && !resident_still && pick_denoiser(true, spp, win.film_npx(), transmissive) == Denoiser::MetalNn;
         // Limit overlap to the same full-frame, balanced quality plan
         // that denoise_scaled will request. Never reuse prior frame guides.
         let early_plan = (denoise
@@ -5972,8 +6352,30 @@ fn try_trace(
                 neoblender_ir::envvar::var("CORE_LOW_AUX").as_deref() == Ok("1"),
             ) == OidnDevice::PreferMetalBalancedGuides)
             .then(|| crate::oidn::prepare_glass_plan(w as usize, h as usize));
-        let outputs = crate::metal_pt::StillOutputs::new(denoise, nn);
-        match crate::metal_pt::render(
+        let outputs = if quality_still {
+            crate::metal_pt::StillOutputs::Quality
+        } else {
+            crate::metal_pt::StillOutputs::new(denoise, nn)
+        };
+        // Earlier checks pay off on opaque wavefronts. Keep the original
+        // budget for glass, authored thresholds and explicit minimums.
+        let metal_adaptive = if quality_still && !transmissive {
+            crate::metal_pt::quality_adaptive(spp, adaptive)
+        } else {
+            adaptive
+        };
+        // Match Cycles on ordinary surfaces. With alpha traversal retain
+        // the scene's shading convention: changing the reciprocal model
+        // behind partial coverage can shift reflection energy. Keep the
+        // sampler and filter improvements in either case.
+        let original_directional = ctx.transport.directional;
+        if directional_still && !partial_coverage {
+            ctx.transport.directional = 1;
+        } else if !matches!(pass, Some(FilmPass::Mean(_))) {
+            // Includes movies using the one-frame Metal fallback.
+            resolve_native_coat(ctx);
+        }
+        let traced = crate::metal_pt::render(
             ctx,
             &cam,
             win,
@@ -5981,10 +6383,12 @@ fn try_trace(
             seed,
             outputs,
             opts.denoise_scale,
-            adaptive,
+            metal_adaptive,
             None,
             None,
-        ) {
+        );
+        ctx.transport.directional = original_directional;
+        match traced {
             Ok(g) => {
                 pre_denoised = g.denoised.map(|v| PreDenoised {
                     hdr: v,
@@ -5999,7 +6403,7 @@ fn try_trace(
                 gpu_out = Some((g.color, g.albedo, g.normal));
             }
             Err(e) => {
-                if require_gpu {
+                if require_gpu || (pass.is_none() && epoch.reset()) {
                     return Err(e);
                 }
                 if device == RenderDevice::Gpu || neoblender_ir::envvar::var_os("DEBUG").is_some() {
@@ -6018,6 +6422,10 @@ fn try_trace(
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut cuda_denoiser: &'static str = "optix";
     #[cfg(feature = "cuda")]
+    let mut optix_passes = 0;
+    #[cfg(feature = "cuda")]
+    let mut optix_narrow_halo = false;
+    #[cfg(feature = "cuda")]
     if gpu_out.is_none() && device != RenderDevice::Cpu {
         let cam = crate::cuda_pt::Camera {
             eye: eye_f,
@@ -6030,6 +6438,12 @@ fn try_trace(
             focus,
         };
         let gpu_denoise = denoise && cuda_gpu_denoise();
+        // Includes the movie fallback that traces one frame at a time.
+        let plan = if pass.is_none() {
+            opts.optix_still(scene)
+        } else {
+            OptixStill::Legacy
+        };
         match crate::cuda_pt::render(
             ctx,
             &cam,
@@ -6041,9 +6455,17 @@ fn try_trace(
             // run.
             ((!denoise || gpu_denoise) && scene.environment.bloom.is_none() && !post_wanted)
                 .then_some((opts.view, opts.exposure)),
-            adaptive,
+            if plan == OptixStill::Legacy {
+                adaptive
+            } else {
+                plan.adaptive(spp, denoise_frame)
+            },
+            plan,
+            opts,
         ) {
             Ok(g) => {
+                optix_passes = g.optix_passes;
+                optix_narrow_halo = g.narrow_halo;
                 if let Some(rgba) = g.rgba {
                     // Denoised and display-transformed on the GPU: nothing left for the CPU.
                     let img = ImageBuffer {
@@ -6059,7 +6481,9 @@ fn try_trace(
                             denoise_ms: g.denoise_ms,
                             denoiser: if gpu_denoise { g.denoiser } else { "none" },
                             device: "optix",
-                            denoise_scale: None,
+                            optix_passes,
+                            optix_narrow_halo,
+                            denoise_scale: g.optix_intensity,
                         },
                     ));
                 }
@@ -6069,7 +6493,7 @@ fn try_trace(
                 pre_denoised = g.denoised.map(|v| PreDenoised {
                     hdr: v,
                     ms: g.denoise_ms,
-                    scale: None,
+                    scale: g.optix_intensity,
                 });
                 gpu_out = Some((g.color, g.albedo, g.normal));
                 used_device = "optix";
@@ -6102,6 +6526,10 @@ fn try_trace(
         Some(g) => g,
         None if require_gpu => return Err("GPU tracing failed".into()),
         None => {
+            if accumulator.is_none() {
+                // Includes the temporal CPU observation and a movie after GPU fallback.
+                resolve_native_coat(ctx);
+            }
             // If GPU fallback occurred after skipping CPU BVH, build the CPU BVH and rebuild mesh light indices.
             if ctx.cpu_bvh.get().is_none() {
                 let bvh = Bvh::build_still(std::mem::take(&mut ctx.tris));
@@ -6179,6 +6607,10 @@ fn try_trace(
             shutter: Vec::new(),
             output: if single_frame && used_device == "cpu" {
                 Output::CpuStill
+            } else if quality_still && used_device == "metal" {
+                Output::MetalQualityStill { partial_coverage }
+            } else if resident_still && used_device == "metal" {
+                Output::MetalCyclesStill
             } else {
                 Output::for_film(movie, used_device, aperture == 0.)
             },
@@ -6187,6 +6619,11 @@ fn try_trace(
     )?;
     if used_device == "optix" && st.denoiser == "optix" {
         st.denoiser = cuda_denoiser;
+        #[cfg(feature = "cuda")]
+        {
+            st.optix_passes = optix_passes;
+            st.optix_narrow_halo = optix_narrow_halo;
+        }
     }
     Ok((img, st))
 }
@@ -7300,7 +7737,11 @@ pub fn prewarm_gpu_for_still(denoise: bool, samples: u32, pixels: usize) {
     }
     #[cfg(target_os = "macos")]
     if RenderDevice::Auto.resolve() != RenderDevice::Cpu && !crate::metal_pt::disabled() {
+        let Ok(worker) = crate::metal_work::worker() else {
+            return;
+        };
         std::thread::spawn(move || {
+            let _worker = worker;
             let _ = crate::metal_pt::device_name();
             if denoise && !denoise_disabled_by_env() && pick_denoiser(true, samples, pixels, false) == Denoiser::MetalNn
             {
@@ -7440,6 +7881,10 @@ enum Output {
     // Only standalone CPU renders. A temporal observation or a thin-lens
     // movie can otherwise look exactly like a still to the output filter.
     CpuStill,
+    MetalCyclesStill,
+    MetalQualityStill {
+        partial_coverage: bool,
+    },
     PinholeMovie,
     // Sparse temporal observations share the still colour network.
     TemporalKey,
@@ -7451,7 +7896,10 @@ enum Output {
 
 impl Output {
     fn is_still(self) -> bool {
-        matches!(self, Self::Still | Self::CpuStill)
+        matches!(
+            self,
+            Self::Still | Self::CpuStill | Self::MetalCyclesStill | Self::MetalQualityStill { .. }
+        )
     }
 
     // Prefiltering both guides protects thin reflections at modest sample
@@ -7496,6 +7944,9 @@ impl Output {
     }
 
     fn filter(self, metal: bool, spp: u32, pixels: usize, transmissive: bool) -> Denoiser {
+        if matches!(self, Self::MetalCyclesStill | Self::MetalQualityStill { .. }) {
+            return Denoiser::OidnQuality;
+        }
         if matches!(self, Self::Interactive | Self::Quality)
             && metal
             && ["DENOISER", "OIDN_DEVICE", "OIDN_QUALITY", "OIDN_PREFILTER"]
@@ -7521,6 +7972,7 @@ pub(crate) enum OidnDevice {
     PreferMetalCleanGuides,
     PreferMetalPlane,
     PreferMetalBalancedGuides,
+    PreferMetalSymmetric,
     // Only compress quiet margins. Use the accurate network for both
     // auxiliary images on a packed frame and on a full-frame fallback.
     PreferMetalPacked,
@@ -7528,6 +7980,78 @@ pub(crate) enum OidnDevice {
     // Keep the normal input, skip its RT prefilter, and prefilter albedo.
     PreferMetalAlbedo,
     Edit,
+}
+
+// Decide for the full film, including on region requests. Fall back to
+// the existing persistent Cycles policy outside the default still range.
+#[cfg(any(target_os = "macos", test))]
+fn resident_metal_still(
+    single: bool,
+    cycles: bool,
+    spp: u32,
+    pixels: usize,
+    quality: bool,
+    automatic: impl FnOnce() -> bool,
+) -> bool {
+    single
+        && if quality {
+            spp >= 12 && (262_144..=4096 * 2160).contains(&pixels)
+        } else {
+            cycles && spp >= 64 && (1_048_576..=2_097_152).contains(&pixels)
+        }
+        && automatic()
+}
+
+#[test]
+fn metered_region_keeps_the_film_origin_and_row_stride() {
+    let data: Vec<_> = (0..35).map(|i| [i as f32, 0., 1.]).collect();
+    for (x, y) in [(0, 0), (3, 2), (6, 8)] {
+        let win = Window {
+            x,
+            y,
+            w: 7,
+            h: 5,
+            film_w: 13,
+            film_h: 13,
+        };
+        let plane = win.pad_plane(&data);
+        assert_eq!(plane.iter().filter(|p| p[2] != 0.).count(), data.len());
+        for j in 0..5 {
+            let i = ((y + j) * 13 + x) as usize;
+            assert_eq!(plane[i..i + 7], data[(j as usize) * 7..(j as usize + 1) * 7]);
+        }
+        assert_eq!(win.extract_plane(plane), data);
+    }
+}
+
+#[test]
+fn resident_oidn_keeps_preview_and_explicit_overrides() {
+    let pixels = 1920 * 1080;
+    assert!(resident_metal_still(true, true, 64, pixels, false, || true));
+    assert!(!resident_metal_still(false, true, 128, pixels, false, || true));
+    assert!(!resident_metal_still(true, false, 128, pixels, false, || true));
+    assert!(!resident_metal_still(true, true, 128, pixels, false, || false));
+    assert!(!resident_metal_still(true, true, 32, pixels, false, || true));
+    assert!(!resident_metal_still(true, true, 128, 800 * 600, false, || true));
+    assert!(!resident_metal_still(true, true, 128, 3840 * 2160, false, || true));
+    assert!(resident_metal_still(true, false, 32, 3840 * 2160, true, || true));
+    assert!(resident_metal_still(true, false, 12, 800 * 600, true, || true));
+    assert!(!resident_metal_still(true, false, 11, pixels, true, || true));
+    assert!(!resident_metal_still(true, false, 64, 4096 * 2160 + 1, true, || true));
+    for partial_coverage in [false, true] {
+        let output = Output::MetalQualityStill { partial_coverage };
+        assert!(output.is_still());
+        assert!(output.filter(true, 32, pixels, false) == Denoiser::OidnQuality);
+    }
+    assert!(!resident_metal_still(false, true, 32, pixels, true, || true));
+    assert!(!resident_metal_still(true, false, 32, pixels, true, || false));
+    for glass in [false, true] {
+        assert!(Output::MetalCyclesStill.is_still());
+        assert_eq!(
+            Output::MetalCyclesStill.filter(true, 64, pixels, glass),
+            Denoiser::OidnQuality
+        );
+    }
 }
 
 #[test]
@@ -8017,10 +8541,13 @@ fn finish_hdr<E>(
             }
         }
         if out.is_none() && !matches!(choice, Denoiser::Atrous | Denoiser::Guided) {
-            // OIDN on Metal saves ~50 ms per 640x480 frame, but measured on Apple M6 it also slows the next
-            // GPU trace (up to 1.5x, GPU clock governor), so it only pays off for preview sample counts. A
-            // fixed per-request rule (not a timing threshold, which flip-flops between devices).
-            let policy = if !matches!(output, Output::Still | Output::TemporalKey) && device == "metal" {
+            // OIDN on Metal can slow the next trace on an M6. Use a fixed policy per
+            // request and keep the existing preview threshold outside dedicated plans.
+            let policy = if matches!(output, Output::MetalQualityStill { .. }) {
+                OidnDevice::PreferMetalSymmetric
+            } else if output == Output::MetalCyclesStill {
+                OidnDevice::PreferMetalBalancedGuides
+            } else if !matches!(output, Output::Still | Output::TemporalKey) && device == "metal" {
                 OidnDevice::Edit
             } else if device == "metal" && choice == Denoiser::OidnQuality && crate::renderer_core_enabled() {
                 // The temporal queue has already sampled the primary
@@ -8070,12 +8597,29 @@ fn finish_hdr<E>(
             } else {
                 OidnDevice::Primary
             };
+            // OIDN chooses its Metal convolution and internal tile layout by
+            // image size. Reuse the full-frame shape for a metered patch.
+            // Only the requested region plus its halo has traced inputs.
+            let pad = policy == OidnDevice::PreferMetalSymmetric
+                && win.film_npx() != color.len()
+                && opts.denoise_scale.is_some();
+            let padded = pad.then(|| (win.pad_plane(&color), win.pad_plane(&albedo), win.pad_plane(&normal)));
+            let (fw, fh, rgb, a, n) = match &padded {
+                Some((rgb, a, n)) => (
+                    win.film_w as usize,
+                    win.film_h as usize,
+                    rgb.as_slice(),
+                    a.as_slice(),
+                    n.as_slice(),
+                ),
+                None => (wu, h as usize, color.as_ref(), albedo.as_ref(), normal.as_ref()),
+            };
             if let Some((v, on)) = crate::oidn::denoise_scaled(
-                wu,
-                h as usize,
-                &color,
-                Some(&albedo),
-                Some(&normal),
+                fw,
+                fh,
+                rgb,
+                Some(a),
+                Some(n),
                 spp,
                 policy,
                 choice == Denoiser::OidnQuality,
@@ -8087,7 +8631,11 @@ fn finish_hdr<E>(
                     preserve_oidn
                 },
             )? {
-                denoiser = if on.starts_with("oidn-packed-")
+                drop(padded);
+                let v = if pad { win.extract_plane(v) } else { v };
+                denoiser = if policy == OidnDevice::PreferMetalSymmetric && on == "metal" {
+                    "oidn-symmetric-metal"
+                } else if on.starts_with("oidn-packed-")
                     || matches!(on, "oidn-full-joint-metal" | "oidn-balanced" | "oidn-still")
                 {
                     on
@@ -8108,6 +8656,27 @@ fn finish_hdr<E>(
                 #[cfg(target_os = "macos")]
                 let v = {
                     let mut v = v;
+                    // The two local stencils use the same region halo.
+                    // Lighting residuals are weighted by colour variance
+                    // and agreement with the albedo guide.
+                    apply_residual(
+                        policy == OidnDevice::PreferMetalSymmetric && on == "metal",
+                        || {
+                            // A partially covered pixel can mix unrelated
+                            // materials. Keep the uniform-guide test there.
+                            if matches!(
+                                output,
+                                Output::MetalQualityStill {
+                                    partial_coverage: false
+                                }
+                            ) {
+                                crate::metal_pt::smooth_still(w, h, &mut v, &albedo, &normal, transmissive)
+                            } else {
+                                crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal)
+                            }
+                        },
+                        on_filter_error,
+                    )?;
                     if apply_residual(
                         policy == OidnDevice::PreferMetalPlane && on == "metal",
                         || crate::metal_pt::smooth_plane(w, h, &mut v, &albedo, &normal),
@@ -8262,6 +8831,8 @@ fn finish_hdr<E>(
         final_hdr,
         PathTraceStats {
             trace_ms,
+            optix_passes: 0,
+            optix_narrow_halo: false,
             denoise_ms,
             denoiser,
             device,
@@ -8686,6 +9257,10 @@ pub struct AnimRenderStats {
     /// Wall time for bidirectional reconstruction including sparse tracing.
     pub reproject_host_ms: f64,
     pub frames_rendered: usize,
+    /// Complete frames recovered without tracing them again.
+    pub resumed_frames: usize,
+    /// Timeline frame numbers delivered by CPU after GPU errors.
+    pub fallback_frames: Vec<u32>,
     pub total_tris: usize,
     pub total_moved_tris: usize,
     /// Host update call, including waiting to reuse a geometry slot.
@@ -9266,7 +9841,7 @@ impl AnimSequenceRenderer {
             let radius = scene_radius_from_tris(&inc.tris);
             let lights = build_lights(scene, &inc.tris, radius, &mats, &env);
             let _ = tables();
-            let ctx = Ctx {
+            let mut ctx = Ctx {
                 tris: inc.tris.clone(),
                 cpu_bvh: OnceLock::new(),
                 bvh4: OnceLock::new(),
@@ -9275,9 +9850,15 @@ impl AnimSequenceRenderer {
                 obj_inv: inc.obj_inv.clone(),
                 obj_tex: object_texspaces(scene, &inc.obj_ids),
                 env,
+                // Match the CPU shutter and still integrators. An empty
+                // scene here changes both bounce limits and the glossy
+                // response, even when the only light is the world.
+                transport: Transport {
+                    flat_lights: u32::from(lights.flat_lights),
+                    ..Transport::resolve(scene)
+                },
                 lights,
-                transport: Transport::resolve(&Scene::default()),
-                max_bounce: 12,
+                max_bounce: Transport::depth(scene, 12),
                 delta_glass: false,
                 stratify_glass: false,
                 sharp_caustics: false,
@@ -9319,6 +9900,8 @@ impl AnimSequenceRenderer {
                 fog_anisotropy: scene.environment.fog_anisotropy.clamp(-0.95, 0.95),
                 _p: std::marker::PhantomData,
             };
+            // Both in-flight slots copy transport when the session is built.
+            resolve_native_coat(&mut ctx);
             let gpu = match crate::metal_pt::GpuAnimSession::new(&ctx, inc.had_opaque_ties) {
                 Ok(gpu) => Some(gpu),
                 Err(e) => {
@@ -9611,6 +10194,68 @@ impl AnimSequenceRenderer {
         }
     }
 
+    pub(crate) fn save_movie_history(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        out.clear();
+        #[cfg(target_os = "macos")]
+        if let Some(post) = &self.postprocess {
+            if let Some(metal) = self.zero_copy_post.as_ref().or(post.metal_post.as_ref()) {
+                metal.save(out);
+            } else if let Some(tf) = &post.temporal {
+                tf.save(&post.lens, out);
+            }
+            if let Some(gpu) = &self.gpu {
+                gpu.save_radiance(out)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_movie_history(
+        &mut self,
+        data: &[u8],
+        _scene: &Scene,
+        _prior: Option<&EvaluatedFrame>,
+    ) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(post) = &mut self.postprocess {
+            let width = self.width;
+            let height = self.height;
+            let display_size =
+                std::mem::size_of::<crate::temporal::HistoryHeader>() + 40 * width as usize * height as usize;
+            let (data, raw) = data
+                .split_at_checked(display_size)
+                .ok_or("incomplete display history")?;
+            if !raw.is_empty() {
+                let gpu = self.gpu.as_mut().ok_or("no GPU to restore movie radiance")?;
+                let frame = _prior.ok_or("missing previous movie pose")?;
+                let upd = self.inc.update_for_refit(_scene, frame)?;
+                gpu.update_dirty(_scene, &self.inc.tris, &self.inc.obj_inv, &upd.dirty_ranges)?;
+                let (c, aperture, focus) = resolve_gpu_camera(_scene, frame, width as f64 / height as f64);
+                let cam = crate::metal_pt::Camera {
+                    eye: c.eye,
+                    fwd: c.fwd,
+                    right: c.right,
+                    up: c.up,
+                    half_w: c.half_w,
+                    half_h: c.half_h,
+                    aperture,
+                    focus,
+                };
+                gpu.restore_radiance(&cam, width, height, raw)?;
+            }
+            if let Some(metal) = self.zero_copy_post.as_mut().or(post.metal_post.as_mut()) {
+                return metal.restore(data);
+            }
+            if let Some(tf) = &mut post.temporal {
+                return tf.restore(&mut post.lens, data);
+            }
+        }
+        Err("movie history cannot be restored on the selected device".into())
+    }
+
     pub(crate) fn take_postprocess(&mut self) -> AnimPostprocess {
         self.postprocess.take().expect("postprocess already detached")
     }
@@ -9643,6 +10288,9 @@ impl AnimSequenceRenderer {
         frame_index: usize,
         require_gpu: bool,
     ) -> Result<PendingAnimFrame, String> {
+        // Strict and pipelined video can bypass render_frame. A one-step
+        // exposure still carries a midpoint refit and a start camera.
+        let frame = single_exposure_pose(frame, shutter_subframes, self.samples);
         #[cfg(any(target_os = "macos", feature = "cuda"))]
         let (w, h) = (self.width, self.height);
         #[cfg(any(target_os = "macos", feature = "cuda"))]
