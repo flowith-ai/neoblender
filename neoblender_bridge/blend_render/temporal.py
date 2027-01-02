@@ -272,11 +272,9 @@ def bindings(dg, capture, reader):
                 not moving or len(slots) == len(indices),
                 f"{o.name}: ambiguous material slots",
             )
-            # A procedural instance can reuse a static source mesh. Its
-            # transform and random ID are still checked at every stratum.
-            check(
-                not instance.is_instance or not moving, f"{o.name}: deforming instance"
-            )
+            # Evaluated curves appear as mesh instances, including a
+            # single converted object with an animated bevel or taper.
+            # Check shared data at every sample, not just the first one.
             for slot in o.material_slots:
                 mat = reader.project.material_slot(slot.material)
                 if mat.name_full in checked:
@@ -297,6 +295,15 @@ def bindings(dg, capture, reader):
     sentinel = int(bool(reader.project.post.get("empty_geometry")))
     check(count + sentinel == capture["stats"]["placements"], "non-mesh geometry")
     return records, active
+
+
+def first_source(sources, key, source, label):
+    """A mesh shared at capture must still have one shape at this time."""
+    if key in sources:
+        check(sources[key] == source, f"{label}: shared geometry split")
+        return False
+    sources[key] = source
+    return True
 
 
 def sample(dg, capture, reader, records, active, base, step):
@@ -340,6 +347,7 @@ def sample(dg, capture, reader, records, active, base, step):
     project.ranges.clear()
     placements = []
     shapes = {}
+    sources = {}
     animated_materials = {}
     index = 0
     project.initial_domain = None
@@ -386,7 +394,8 @@ def sample(dg, capture, reader, records, active, base, step):
                     project.place_domain(i, len(placements) + offset, obj, transform)
         matrix = np.array(transform, dtype=np.float32)[:3].T
         placements.extend([matrix] * len(ids))
-        if partition:
+        # Pointers belong only to the current frame_set result.
+        if partition and first_source(sources, ids[0], obj.data.as_pointer(), label):
             for i, corners in deformed(obj, capture, ids, partition, reader.data):
                 start = capture["assets"][i]["base"]
                 if not np.array_equal(

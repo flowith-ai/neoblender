@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace as Stub
 
 import numpy as np
-from temporal import Recapture, deformed, identity, mirror_volume_action
+from temporal import Recapture, deformed, first_source, identity, mirror_volume_action
 
 
 class TemporalTests(unittest.TestCase):
@@ -83,6 +83,14 @@ class TemporalTests(unittest.TestCase):
         for slot, order in [(0, [3, 4, 5]), (1, [0, 1, 2, 6, 7, 8])]:
             np.testing.assert_array_equal(result[slot][:, 0], order)
             np.testing.assert_array_equal(result[slot][:, 6], order)
+
+    def test_reuse_shared_deformation_only_within_one_evaluation(self):
+        samples = {}
+        self.assertTrue(first_source(samples, 7, 10, "Curve"))
+        self.assertFalse(first_source(samples, 7, 10, "Curve"))
+        with self.assertRaisesRegex(Recapture, "Curve: shared geometry split"):
+            first_source(samples, 7, 11, "Curve")
+        self.assertTrue(first_source({}, 7, 11, "Curve"))
 
     def test_short_uv_layer_requires_fresh_capture(self):
         self.obj.data.uv_layers = Stub(get=lambda _: Stub(data={"uv": []}))
