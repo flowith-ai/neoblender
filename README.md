@@ -11,6 +11,10 @@ Models, images and animations for AI agents and pipelines. One Rust CLI with MCP
     <source media="(max-width: 640px)" srcset="docs/benchmarks/2027-01-01-optix-default/speed-en-mobile.svg">
     <img src="docs/benchmarks/2027-01-01-optix-default/speed-en.svg" width="100%" alt="NVIDIA RTX 5090 Laptop GPU at matched quality vs Cycles. Peak speedup of 15.38× on 4K glass. Geometric means over matches were 5.82× at 1080p (8 of 9 scenes) and 7.66× at 4K (4 of 5).">
   </picture></a><br>
+  <a href="docs/benchmarks/2027-01-02-m5-max/RESULTS.md"><picture>
+    <source media="(max-width: 640px)" srcset="docs/benchmarks/2027-01-02-m5-max/speed-en-mobile.svg">
+    <img src="docs/benchmarks/2027-01-02-m5-max/speed-en.svg" width="100%" alt="Top three matched-quality results on Apple M5 Max vs Cycles. 1.79× 1080p Relay, 1.75× 4K Robot arm, 1.72× 1080p Flange.">
+  </picture></a><br>
   <a href="#benchmarks"><picture>
     <source media="(max-width: 640px)" srcset="docs/benchmarks/2026-12-28/speed-en-mobile.svg">
     <img src="docs/benchmarks/2026-12-28/speed-en.svg" width="100%" alt="Six supported bpy jobs ran at 21.7–26.7× Blender’s speed with fresh processes. At a 128 spp cap three CPU renders ran at 1.58–1.81× Cycles speed with 50.6–51.4% lower peak RSS.">
@@ -19,6 +23,7 @@ Models, images and animations for AI agents and pipelines. One Rust CLI with MCP
 
 <p align="center"><sub><a href="docs/images/readme/scenes/solstice.nb">Solstice</a> · rendered in NeoBlender at 1600 × 640, 96 spp · no external assets<br>
 <a href="https://github.com/flowith-ai/neoblender/blob/bcdea236cee982b4d0d4eae5840824eae44728a0/docs/benchmarks/2027-01-01-optix-64/RESULTS.md">All NVIDIA results</a> · Geometric means cover all matches. Only the original turntable missed at both resolutions.<br>
+<a href="docs/benchmarks/2027-01-02-m5-max/RESULTS.md">All 13 Mac results and methodology</a> · The chart shows the top three after five quality checks and seven timing pairs per scene.<br>
 <a href="docs/benchmarks/2026-12-28/README.md">M4 Pro tests</a> · GLB export, CPU rendering and peak memory vs Blender 5.3.0. <a href="https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en">Drag to compare three CPU renders</a>.</sub></p>
 
 ## Why NeoBlender
@@ -27,6 +32,7 @@ Models, images and animations for AI agents and pipelines. One Rust CLI with MCP
 - **Exporting a set of models?** Six supported Python scripts produced six GLBs in **58 ms** with one command. Blender took **385 ms** for the same scripts in an open session. [See individual and batch timings](#script-to-glb).
 - **Rendering on a CPU?** The camera below took **18.25 s and 526 MiB** on four threads. Cycles took **28.88 s and 1,082 MiB**. [Zoom into the lens reflections](https://gl5fzbtrkuaa4lhr-pg.agentspace.page/#en/amber/128/cycles/6/1).
 - **Rendering on NVIDIA?** At matched quality on an RTX 5090 Laptop GPU, the [4K glass scene](https://github.com/flowith-ai/neoblender/blob/bcdea236cee982b4d0d4eae5840824eae44728a0/docs/benchmarks/2027-01-01-optix-64/RESULTS.md) took **0.38 seconds** in NeoBlender and **5.89 seconds** in Cycles.
+- **Rendering on a Mac?** Up to **1.79× the speed of Cycles** at matched quality. On Apple M5 Max, [1080p Relay](docs/benchmarks/2027-01-02-m5-max/RESULTS.md) took **0.73 s** in NeoBlender and **1.31 s** in Cycles. These are the warm render times, including PNG output, for the pair with the median speedup across seven runs.
 - **Rendering in a browser?** Four workers brought Relay from 20.44 s to **5.61 s** in Chrome. Creating the pool took another 1.49 s. [Measure your device](https://mpwvuvxihur3fdwn-pg.agentspace.page/#en/relay/800/12/4).
 - **Handing work to an artist?** Export an editable `.blend` through Blender. Keep using Blender for interactive modeling, simulation and complex node graphs.
 
