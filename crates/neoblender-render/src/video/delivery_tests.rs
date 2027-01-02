@@ -176,7 +176,7 @@ fn gpu_matches_cpu_movie_restart_and_isolated_fallback() {
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_device_loss_rewinds_history_even_when_fallback_is_allowed() {
-    reset_at_frame_four(false);
+    reset_at_frame_four(None);
 }
 
 #[cfg(target_os = "macos")]
@@ -190,15 +190,17 @@ fn metal_movie_oidn_reset_replays_with_the_same_filter() {
     {
         return;
     }
-    reset_at_frame_four(true);
+    reset_at_frame_four(Some(32));
+    reset_at_frame_four(Some(64));
 }
 
 #[cfg(target_os = "macos")]
-fn reset_at_frame_four(oidn: bool) {
+fn reset_at_frame_four(oidn_samples: Option<u32>) {
+    let oidn = oidn_samples.is_some();
     if crate::metal_pt::device_name().is_none() || Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
-    let (w, h, samples) = if oidn { (512, 512, 32) } else { (96, 64, 8) };
+    let (w, h, samples) = oidn_samples.map_or((96, 64, 8), |samples| (512, 512, samples));
     let resets = if oidn { &FILTER_RESETS } else { &RESETS };
     let mut session = neoblender_dsl::SceneSession::new();
     session
@@ -248,7 +250,7 @@ fn reset_at_frame_four(oidn: bool) {
     let clean = render().unwrap();
     assert_eq!(clean.cpu_frames, 0);
     if oidn {
-        assert_eq!(clean.denoiser, "oidn-balanced-metal");
+        assert_eq!(clean.denoiser, crate::pathtracer::movie_filter_name(samples));
     }
     let expected = pixels();
     fs::remove_file(&path).unwrap();

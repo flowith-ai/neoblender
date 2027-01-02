@@ -861,16 +861,20 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn can_test_movie_oidn(side: usize) -> bool {
+        crate::gpu_device_name().is_some()
+            && neoblender_ir::envvar::var("METAL_VIDEO_OIDN").as_deref() != Ok("0")
+            && neoblender_ir::envvar::var("METAL_QUALITY").as_deref() != Ok("0")
+            && neoblender_ir::envvar::var_os("DENOISER").is_none()
+            && crate::metal_pt::still_memory_available(side * side)
+            && crate::oidn::resident_metal_available(true)
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn metal_movie_filters_both_frames_with_fresh_guides() {
         let side = 512;
-        if crate::gpu_device_name().is_none()
-            || neoblender_ir::envvar::var("METAL_VIDEO_OIDN").as_deref() == Ok("0")
-            || neoblender_ir::envvar::var("METAL_QUALITY").as_deref() == Ok("0")
-            || neoblender_ir::envvar::var_os("DENOISER").is_some()
-            || !crate::metal_pt::still_memory_available(side * side)
-            || !crate::oidn::resident_metal_available(true)
-        {
+        if !can_test_movie_oidn(side) {
             return;
         }
         let scene = coated_scene();
@@ -900,6 +904,49 @@ mod tests {
         assert_eq!(movie.stats.frames_rendered, 2);
         assert_eq!(movie.stats.denoiser, "oidn-balanced-metal");
         assert!(a.rgba != b.rgba, "moving the camera must produce a fresh frame");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_movie_restores_a_pose_without_a_previous_highlight() {
+        let side = 512;
+        if !can_test_movie_oidn(side) {
+            return;
+        }
+        // A still camera cannot reproject the motion of this glossy sphere.
+        let scene = coated_scene();
+        let a = evaluate_static(&scene, 0., &BTreeMap::new());
+        let mut moved = scene.clone();
+        moved.objects.get_mut("glass_sphere").unwrap().transform.translation[0] += 0.2;
+        let b = evaluate_static(&moved, 1., &BTreeMap::new());
+        let mut movie = crate::pathtracer::AnimSequenceRenderer::new_for_video(
+            &scene,
+            &a,
+            side as u32,
+            side as u32,
+            64,
+            true,
+            true,
+            true,
+            true,
+            RenderDevice::Gpu,
+        );
+        let first = movie.render_frame(&scene, &a, None, &[], 0);
+        let middle = movie.render_frame(&scene, &b, None, &[], 1);
+        let last = movie.render_frame(&scene, &a, None, &[], 2);
+        assert_eq!(movie.stats.cpu_frames, 0);
+        assert!(first.rgba != middle.rgba);
+        // Allow variation at the 8-bit quantization boundary.
+        let delta: u64 = first
+            .rgba
+            .iter()
+            .zip(last.rgba)
+            .map(|(a, b)| u64::from(a.abs_diff(b)))
+            .sum();
+        assert!(
+            delta < (side * side / 32) as u64,
+            "return pose changed by {delta} code values"
+        );
     }
 
     #[cfg(target_os = "macos")]

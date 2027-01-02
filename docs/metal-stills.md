@@ -31,13 +31,15 @@ The previous sampling and denoising path remains available with `NB_METAL_QUALIT
 
 ## Animation and transparent surfaces
 
-For a normal denoised, path-traced Metal movie with temporal stability enabled, 32 to 1,048,576 samples and 262,144 to 8,388,608 pixels, the renderer can reuse the Metal OIDN device and film sampler. The movie uses one balanced colour pass on fresh, noisy albedo and normal guides. The JSON denoiser is `oidn-balanced-metal`. Stills keep their two orientations and auxiliary prefilters. This can change the grain and highlights of existing shots.
+For a normal denoised, path-traced Metal movie with temporal stability enabled, 32 to 1,048,576 samples and 262,144 to 8,388,608 pixels, the renderer can reuse the Metal OIDN device and film sampler. At 32–63 samples the renderer uses one balanced colour pass followed by temporal blending. JSON reports `oidn-balanced-metal`. At 64 samples and above it prefilters the current albedo and normal guides and denoises the frame in two orientations. JSON reports `oidn-symmetric-metal`. The second pass costs time, but displaying the current result directly keeps old highlights off moving surfaces.
 
 The default Metal movie filter reuses sample locations across frames, with fresh rays and guides at every frame. An explicit seed still wins. Above 2,097,152 pixels the admission check reserves three times the per-pixel budget to cover film, history and encoding. The UHD network uses a 384 MiB working memory target. This target does not cover the entire process.
 
 Set `NB_METAL_VIDEO_OIDN=0` to keep the previous video path. Explicit denoisers, special animation modes and the CPU retain their own paths. If the new path is off or unavailable, the default keeps the previous animation network up to its 4,665,600-pixel limit. Larger images keep Metal tracing and pass the HDR and guides to the existing output filter, which can denoise on CPU. For an A/B comparison, render the full shot with the same frame range and exposure each time.
 
 The first large trace strip in a resident movie starts in smaller, aligned pieces. Subsequent strips use the regular budget. After a GPU reset, recovery discards the interrupted output and the preceding frame. A resident movie must recover with the same Metal filter. If it cannot, rendering stops before publishing the movie.
+
+Fixed-rate full-frame movies without shutter substeps can trace up to 16 samples over a shorter strip. Large transmissive stills can group up to 32 when the large queue fits an aligned workgroup. Both keep the original accumulation order, queue capacity and per-command path limits.
 
 Stills with alpha traversal, including the default glass presets, now use the larger queue when memory permits. Set `NB_METAL_ALPHA_QUEUE=0` to disable it. Unset the variable or set it to `1` to restore automatic selection. A large tiled render can hold up to 1,048,576 paths in place of 262,144. Strips reuse storage. The renderer checks memory and system pressure again after scene upload. Sample order, the initial transmission grant and the command time limit are unchanged.
 

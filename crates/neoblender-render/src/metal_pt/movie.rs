@@ -25,12 +25,11 @@ const PATHS: usize = 1 << 20;
 // sample. Process several planes of a shorter strip in the same space.
 // Each plane still resolves separately and in increasing Sobol order.
 pub(super) fn strip_batch(width: usize, height: usize, samples: u32) -> u32 {
-    const PLANES: u32 = 8;
-    if width.saturating_mul(height) >= PATHS && width <= PATHS / (8 * PLANES as usize) {
-        samples.min(PLANES)
-    } else {
-        1
+    if width.saturating_mul(height) < PATHS || width > PATHS / (8 * 8) {
+        return 1;
     }
+    // Even a reduced strip must hold an aligned 8-row workgroup.
+    samples.min(if width <= PATHS / (8 * 16) { 16 } else { 8 })
 }
 
 #[test]
@@ -38,9 +37,9 @@ fn grouped_movie_strips_fit_the_original_queue_and_cover_short_tails() {
     assert_eq!(strip_batch(1280, 720, 64), 1);
     assert_eq!(strip_batch(PATHS / 64 + 1, 96, 64), 1);
     for (width, height) in [(1920, 1080), (3840, 2160), (1971, 1081), (16384, 64)] {
-        for samples in [1, 3, 8, 65, 71] {
+        for samples in [1, 3, 8, 16, 31, 65, 71] {
             let step = strip_batch(width, height, samples);
-            assert_eq!(step, samples.min(8));
+            assert_eq!(step, samples.min(if width <= 8192 { 16 } else { 8 }));
             let mut film = Film::default();
             film.start(height);
             for start in (0..samples).step_by(step as usize) {
