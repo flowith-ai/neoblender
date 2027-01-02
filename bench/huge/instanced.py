@@ -476,7 +476,8 @@ def mesh_object(o, mesh):
     ids = []
     if project:
         lo, hi = texture_bounds(mesh, lo, hi)
-    sphere_tangents = None
+    sphere_tangents = curvature = uv_data = None
+    last_uv = None
     for group_index, (slot, loops) in enumerate(slots):
         if project and not 0 <= slot < len(o.material_slots) and slot != 0:
             # Evaluated meshes with missing library overrides can have stale
@@ -516,19 +517,28 @@ def mesh_object(o, mesh):
             tex = active_uv
             if graph["uv_name"]:
                 tex = batch.array(uv.data, "uv", 2) if uv else None
+        elif uv:
+            # Slots share the same loop array. Retain at most one UV map
+            # within this mesh, never a view across a depsgraph update.
+            if not project or uv.name != last_uv:
+                uv_data = data(uv.data, "uv", 2)
+                last_uv = uv.name
+            tex = uv_data[idx]
         else:
-            tex = data(uv.data, "uv", 2)[idx] if uv else np.zeros((n, 2), np.float32)
+            tex = np.zeros((n, 2), np.float32)
         if project and tex is not None:
             tex = project.finite_attribute(tex, m, uv.name if uv else "UV")
         attr = graph["attribute"]
         if attr == "__POINTINESS__":
-            v = pointiness(
-                p,
-                data(mesh.vertices, "normal", 3),
-                data(mesh.edges, "vertices", 2, np.int32),
-            )
+            if curvature is None:
+                curvature = pointiness(
+                    p,
+                    data(mesh.vertices, "normal", 3),
+                    data(mesh.edges, "vertices", 2, np.int32),
+                    project=bool(project),
+                )
             values = np.ones((n, 4), np.float32)
-            values[:, :3] = v[cn[idx], None]
+            values[:, :3] = curvature[cn[idx], None]
         elif attr:
             values = channel(mesh, "attr", attr, cn, idx, m)
         elif project and "MikkTSpace" in graph["needs"] and not graph["uv_name"] and not uv:
