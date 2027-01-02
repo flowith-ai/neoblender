@@ -31,6 +31,15 @@ def image(name, values, color=False):
         rgba = np.ones((h, w, 4), dtype=np.float32)
         rgba[..., :3] = values
         values = rgba
+    if info.get("render_window") and not info["crop_to_border"]:
+        # Blender keeps the full canvas but clears pixels outside the
+        # region on every pass, before any compositor effects.
+        left, top, width, height = info["render_window"]
+        bottom = h - top - height
+        masked = np.zeros_like(values)
+        region = np.s_[bottom : bottom + height, left : left + width]
+        masked[region] = values[region]
+        values = masked
     result = bpy.data.images.new(f"NeoBlender {name}", width=w, height=h, alpha=True, float_buffer=True)
     if not color:
         result.colorspace_settings.name = "Non-Color"

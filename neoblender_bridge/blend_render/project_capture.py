@@ -157,13 +157,14 @@ def configure(req):
             )
     if r.use_sequencer and scene.sequence_editor and scene.sequence_editor.strips:
         notes.add(f"{scene.name}: rendering the camera, skipping the video sequencer")
-    if r.use_border and (
-        r.border_min_x,
-        r.border_min_y,
-        r.border_max_x,
-        r.border_max_y,
-    ) != (0, 0, 1, 1):
-        notes.add(f"{current_object}: rendering the full camera frame, skipping the render border")
+    if r.use_border:
+        from fallback_camera import render_window
+
+        w, h = dimensions(r, req.get("height"))
+        window = render_window(r, w, h)
+        if window != (0, 0, w, h):
+            post["render_window"] = window
+            post["crop_to_border"] = bool(r.use_crop_to_border)
     # A custom RenderEngine callback can run once for every enabled
     # layer even with render(layer=...). Keep only the selected one live.
     for other in scene.view_layers:
@@ -635,6 +636,11 @@ def finish(scene, dg, out):
         summary["stats"] = dict(summary["stats"], placements=0, triangles=0, corners=0)
     summary["camera"] = dg.scene_eval.camera.name_full
     summary.update(post)
+    if post.get("crop_to_border"):
+        # The native film is local to the window. Camera rays, texture
+        # differentials and random numbers still use full-frame coordinates.
+        scene["border"] = post["render_window"]
+        summary["width"], summary["height"] = scene["border"][2:]
     import fragments
 
     if fragments.pending:
