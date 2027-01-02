@@ -193,7 +193,18 @@ mod project {
                         "blender".into()
                     }
                 });
-            let mut cmd = Command::new(exe);
+            let mut cmd = Command::new(&exe);
+            // On Windows even an exception handler inherited from Blender can
+            // pin its working directory after the writer exits. All project
+            // paths are absolute. Use the executable's directory when known,
+            // never the untrusted input file's directory.
+            #[cfg(windows)]
+            let cwd = Path::new(&exe)
+                .parent()
+                .filter(|dir| dir.is_absolute())
+                .unwrap_or(&self.0);
+            #[cfg(not(windows))]
+            let cwd = &self.0;
             cmd.args([
                 "-b",
                 "--factory-startup",
@@ -208,7 +219,7 @@ mod project {
             .arg("--")
             .arg(job.to_string())
             .env("NB_PACK_IMAGES", "1")
-            .current_dir(&self.0);
+            .current_dir(cwd);
             cmd
         }
 
