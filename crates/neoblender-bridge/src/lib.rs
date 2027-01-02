@@ -2086,7 +2086,7 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
             return;
         };
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
-        let tmp_dir = PathBuf::from("/tmp").join(format!("nb_oneshot_test_{}_{}", std::process::id(), ts));
+        let tmp_dir = env::temp_dir().join(format!("nb_oneshot_test_{}_{}", std::process::id(), ts));
         fs::create_dir_all(&tmp_dir).unwrap();
         let sock_path = tmp_dir.join("never.sock");
         let bridge = bridge.with_socket_path(sock_path.clone());
@@ -2110,7 +2110,13 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
     #[test]
     fn full_blender_daemon_integration() {
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
-        let tmp_dir = PathBuf::from("/tmp").join(format!("nb_bridge_test_{}_{}", std::process::id(), ts));
+        // Unix sockets need a short path. Windows uses one process per request.
+        let root = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            env::temp_dir()
+        };
+        let tmp_dir = root.join(format!("nb_bridge_test_{}_{}", std::process::id(), ts));
         fs::create_dir_all(&tmp_dir).unwrap();
         let sock_path = tmp_dir.join("test_daemon.sock");
 
@@ -2157,12 +2163,18 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
             "Expected Blender 5.2+, got {}",
             info1.blender_version
         );
-        assert_eq!(info1.pid, info2.pid, "Daemon PID should stay persistent!");
-        assert!(
-            warm_ping_ms < 100.0,
-            "Warm ping took {:.2}ms (expected <100ms)",
-            warm_ping_ms
-        );
+        if cfg!(windows) {
+            assert!(bridge.is_oneshot());
+            assert_eq!(info1.bridge_mode.as_deref(), Some("oneshot"));
+            assert_eq!(info2.bridge_mode.as_deref(), Some("oneshot"));
+            assert!(!sock_path.exists());
+        } else {
+            assert_eq!(info1.pid, info2.pid, "Daemon PID should stay persistent!");
+            assert!(
+                warm_ping_ms < 100.0,
+                "Warm ping took {warm_ping_ms:.2}ms (expected <100ms)"
+            );
+        }
 
         // 2. Compile rich scene to .blend (cold compile + warm compile timing)
         let scene = make_rich_test_scene();
@@ -2187,11 +2199,16 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
         assert_eq!(stats2.mesh_objects, 6, "Expected 6 mesh objects");
         assert_eq!(stats2.rigs, 1, "Expected 1 armature rig");
         assert!(stats2.actions >= 3, "Expected >=3 animation actions");
-        assert!(
-            warm_compile_roundtrip_ms < 250.0,
-            "Warm compile_to_blend took {:.2}ms (expected fast persistent worker)",
-            warm_compile_roundtrip_ms
-        );
+        if cfg!(windows) {
+            assert_eq!(stats1.mesh_objects, stats2.mesh_objects);
+            assert!(!sock_path.exists());
+        } else {
+            assert!(
+                warm_compile_roundtrip_ms < 250.0,
+                "Warm compile_to_blend took {:.2}ms (expected fast persistent worker)",
+                warm_compile_roundtrip_ms
+            );
+        }
 
         // 3. Inspect .blend + export .glb proxy
         let glb_path = tmp_dir.join("rich_scene.glb");
@@ -2319,10 +2336,12 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
             .inspect_blend(&blend_path, None)
             .expect("reload main blend failed");
 
+        // A one-shot worker cannot see the scene loaded by a previous RPC.
+        let input = bridge.is_oneshot().then_some(&scene);
         // 4. Render still via Cycles (Metal GPU on Apple Silicon)
         let cycles_png = tmp_dir.join("render_cycles.png");
         let r_cycles = bridge
-            .render_still(None, &cycles_png, BlenderEngine::Cycles, 320, 240, 12, 12)
+            .render_still(input, &cycles_png, BlenderEngine::Cycles, 320, 240, 12, 12)
             .expect("Cycles render_still failed");
         let c_bytes = fs::read(&cycles_png).expect("Cycles PNG missing");
         println!(
@@ -2337,7 +2356,7 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
         // 5. Render still via EEVEE
         let eevee_png = tmp_dir.join("render_eevee.png");
         let r_eevee = bridge
-            .render_still(None, &eevee_png, BlenderEngine::Eevee, 320, 240, 12, 12)
+            .render_still(input, &eevee_png, BlenderEngine::Eevee, 320, 240, 12, 12)
             .expect("EEVEE render_still failed");
         let e_bytes = fs::read(&eevee_png).expect("EEVEE PNG missing");
         println!(
@@ -2353,7 +2372,7 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
         // 6. Render still via Workbench
         let wb_png = tmp_dir.join("render_wb.png");
         let r_wb = bridge
-            .render_still(None, &wb_png, BlenderEngine::Workbench, 256, 192, 4, 0)
+            .render_still(input, &wb_png, BlenderEngine::Workbench, 256, 192, 4, 0)
             .expect("Workbench render_still failed");
         let wb_bytes = fs::read(&wb_png).expect("Workbench PNG missing");
         println!(
@@ -2385,12 +2404,12 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
 
         // 8. Guarded exec_bpy escape hatch + save_blend
         let exec_blend = tmp_dir.join("exec_saved.blend");
-        let exec_out = bridge
-            .exec_bpy(
-                "print('SCENE_OBJS:', len(bpy.data.objects), 'RIGS:', len(bpy.data.armatures))",
-                Some(&exec_blend),
-            )
-            .expect("exec_bpy failed");
+        let mut code = String::new();
+        if bridge.is_oneshot() {
+            code.push_str(&format!("bpy.ops.wm.open_mainfile(filepath={})\n", json!(blend_path)));
+        }
+        code.push_str("print('SCENE_OBJS:', len(bpy.data.objects), 'RIGS:', len(bpy.data.armatures))");
+        let exec_out = bridge.exec_bpy(&code, Some(&exec_blend)).expect("exec_bpy failed");
         println!("exec_bpy stdout: {}", exec_out.trim());
         assert!(exec_out.contains("SCENE_OBJS:"));
         assert!(exec_out.contains("RIGS: 1"));
@@ -2399,7 +2418,12 @@ printf '{"id":1,"ok":true,"result":{"blender_version":"fake 5","gpu_available":f
         // 9. Clean shutdown
         bridge.shutdown().expect("shutdown failed");
         assert!(!sock_path.exists(), "Socket file should be removed after shutdown");
-        assert!(bridge.ping().is_err(), "Ping must fail after daemon shutdown");
+        if cfg!(windows) {
+            assert_eq!(bridge.ping().unwrap().bridge_mode.as_deref(), Some("oneshot"));
+            assert!(!sock_path.exists());
+        } else {
+            assert!(bridge.ping().is_err(), "Ping must fail after daemon shutdown");
+        }
         drop(guard);
     }
 }
